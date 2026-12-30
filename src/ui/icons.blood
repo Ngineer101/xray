@@ -160,7 +160,7 @@ pub fn icon_kill<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     })
 }
 
-/// Network interface signal icon (replaces status dot)
+/// Network interface signal icon (Wi-Fi)
 pub fn icon_wifi<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
         let s = size / 24.0
@@ -169,6 +169,36 @@ pub fn icon_wifi<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
         c.arc(pt(12.0 * s, 19.0 * s), 8.0 * s, PI_F * 1.25, PI_F * 1.75, st)
         c.arc(pt(12.0 * s, 19.0 * s), 4.0 * s, PI_F * 1.25, PI_F * 1.75, st)
         c.line(pt(12.0 * s, 18.5 * s), pt(12.0 * s, 19.8 * s), st)
+    })
+}
+
+/// Shield outline icon for VPN / tunnel interfaces
+pub fn icon_shield<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        c.line(pt(12.0 * s, 2.5 * s), pt(20.0 * s, 6.0 * s), st)
+        c.line(pt(20.0 * s, 6.0 * s), pt(20.0 * s, 12.0 * s), st)
+        c.line(pt(20.0 * s, 12.0 * s), pt(12.0 * s, 21.5 * s), st)
+        c.line(pt(12.0 * s, 21.5 * s), pt(4.0 * s, 12.0 * s), st)
+        c.line(pt(4.0 * s, 12.0 * s), pt(4.0 * s, 6.0 * s), st)
+        c.line(pt(4.0 * s, 6.0 * s), pt(12.0 * s, 2.5 * s), st)
+    })
+}
+
+/// Ethernet port outline icon for wired interfaces
+pub fn icon_ethernet<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        draw_rect_outline(mut c, 3.5 * s, 4.0 * s, 17.0 * s, 13.0 * s, st)
+        c.line(pt(7.5 * s, 4.0 * s), pt(7.5 * s, 9.0 * s), st)
+        c.line(pt(10.5 * s, 4.0 * s), pt(10.5 * s, 9.0 * s), st)
+        c.line(pt(13.5 * s, 4.0 * s), pt(13.5 * s, 9.0 * s), st)
+        c.line(pt(16.5 * s, 4.0 * s), pt(16.5 * s, 9.0 * s), st)
+        c.line(pt(9.0 * s, 17.0 * s), pt(9.0 * s, 20.5 * s), st)
+        c.line(pt(15.0 * s, 17.0 * s), pt(15.0 * s, 20.5 * s), st)
+        c.line(pt(9.0 * s, 20.5 * s), pt(15.0 * s, 20.5 * s), st)
     })
 }
 

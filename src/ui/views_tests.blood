@@ -42,10 +42,12 @@ priv layer FakeProbe: xray.sys.SystemProbe {
                 xray.sys.RawCore { id: 3, active: 10, total: 100 }
             ]
             disks: [
-                xray.sys.RawDisk { mount: "/", device: "/dev/disk3s1", fstype: "apfs", total_bytes: 1_000_000_000_000, used_bytes: 420_000_000_000, avail_bytes: 580_000_000_000 }
+                xray.sys.RawDisk { mount: "/", device: "/dev/disk3s1", fstype: "apfs", total_bytes: 1_000_000_000_000, used_bytes: 420_000_000_000, avail_bytes: 580_000_000_000, label: "Macintosh HD", is_system: false, is_readonly: false }
+                xray.sys.RawDisk { mount: "/Library/Developer/CoreSimulator/Volumes/iOS_23F77", device: "/dev/disk5s1", fstype: "apfs", total_bytes: 16_800_000_000, used_bytes: 16_400_000_000, avail_bytes: 400_000_000, label: "iOS_23F77", is_system: true, is_readonly: true }
             ]
             nets: [
-                xray.sys.RawNet { iface: "en0", rx_bytes: 20_000_000, tx_bytes: 4_000_000, is_up: true }
+                xray.sys.RawNet { iface: "en0", rx_bytes: 20_000_000, tx_bytes: 4_000_000, is_up: true, label: "Wi-Fi", kind: "wifi", ipv4: "192.168.1.42" }
+                xray.sys.RawNet { iface: "anpi0", rx_bytes: 0, tx_bytes: 0, is_up: true, label: "Thunderbolt Link", kind: "virtual", ipv4: "" }
             ]
             gpus: [
                 xray.sys.RawGpu { name: "Apple M3 Max GPU", util_pct: 34, vram_used_bytes: 4 * 1024 * 1024 * 1024, vram_total_bytes: 16 * 1024 * 1024 * 1024, temp_c_x10: 540 }
@@ -101,12 +103,21 @@ test "ui renders overview, hardware tab, and kill confirmation modal cleanly" {
         assert s.pending_kill is .None
         assert s.toast is .Some(t) && !t.is_error
 
-        // Switch to Hardware tab and render full sensors view
+        // Switch to Hardware tab and render full sensors view (default clean + toggled expanded)
         handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
         v.begin()
         step_draw(s, mut v)
         v.finish_build()
-        assert v.decl.len() > 30
+        let base_nodes = v.decl.len()
+        assert base_nodes > 30
+
+        handle_msg(mut s, .ToggleSystemDisks, mut cmds)
+        handle_msg(mut s, .ToggleIdleNets, mut cmds)
+        assert s.show_system_disks && s.show_idle_nets
+        v.begin()
+        step_draw(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > base_nodes
     }
 }
 

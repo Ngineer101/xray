@@ -43,6 +43,9 @@ pub struct DiskView {
     pub used_bytes: u64 = 0
     pub avail_bytes: u64 = 0
     pub used_pct: f32 = 0.0
+    pub label: str = ""
+    pub is_system: bool = false
+    pub is_readonly: bool = false
 }
 
 pub struct NetView {
@@ -52,6 +55,9 @@ pub struct NetView {
     pub rx_bps: u64 = 0
     pub tx_bps: u64 = 0
     pub is_up: bool = false
+    pub label: str = ""
+    pub kind: str = ""
+    pub ipv4: str = ""
 }
 
 pub struct GpuView {
@@ -241,34 +247,88 @@ priv fn is_virtual_iface_name(iface: str) -> bool {
     false
 }
 
+/// Returns true when a network interface has an assigned IP, live traffic,
+/// or session traffic on a non-virtual link.
+pub fn is_net_active(n: NetView) -> bool {
+    if !n.ipv4.is_empty() { return true }
+    if n.rx_bps + n.tx_bps > 0 { return true }
+    let is_virt = n.kind == "virtual" || is_virtual_iface_name(n.iface)
+    (n.rx_bytes + n.tx_bytes > 0) && !is_virt
+}
+
+priv fn net_sort_tier(n: NetView) -> u32 {
+    let is_virt = n.kind == "virtual" || is_virtual_iface_name(n.iface)
+    if n.is_up && is_net_active(n) && !is_virt && n.kind != "vpn" {
+        0u32
+    } else if is_net_active(n) {
+        1u32
+    } else if n.rx_bytes + n.tx_bytes > 0 {
+        2u32
+    } else {
+        3u32
+    }
+}
+
+priv fn compare_nets(a: NetView, b: NetView) -> Ordering {
+    let ta = net_sort_tier(a)
+    let tb = net_sort_tier(b)
+    if ta != tb { return ta.cmp(tb) }
+    let ra = a.rx_bps + a.tx_bps
+    let rb = b.rx_bps + b.tx_bps
+    if ra != rb { return rb.cmp(ra) }
+    let tot_a = a.rx_bytes + a.tx_bytes
+    let tot_b = b.rx_bytes + b.tx_bytes
+    if tot_a != tot_b { return tot_b.cmp(tot_a) }
+    a.iface.cmp(b.iface)
+}
+
+priv fn compare_disks(a: DiskView, b: DiskView) -> Ordering {
+    let a_root = a.mount == "/"
+    let b_root = b.mount == "/"
+    if a_root && !b_root { return .Less }
+    if !a_root && b_root { return .Greater }
+    if !a.is_system && b.is_system { return .Less }
+    if a.is_system && !b.is_system { return .Greater }
+    if a.total_bytes != b.total_bytes { return b.total_bytes.cmp(a.total_bytes) }
+    a.mount.cmp(b.mount)
+}
+
 /// Picks the best active interface name for the summary card:
-/// prefers up physical interfaces over virtual/tunnel ones, ranking by live rate then total bytes.
+/// prefers up physical interfaces over virtual/tunnel ones, ranking by IPv4, live rate, then total bytes.
 pub fn primary_net_iface(nets: Vec<NetView>) -> str {
     let found_phys = false
     let phys_name = ""
+    let phys_has_ip = false
     let phys_rate: u64 = 0
     let phys_total: u64 = 0
 
     let found_any = false
     let any_name = ""
+    let any_has_ip = false
     let any_rate: u64 = 0
     let any_total: u64 = 0
 
     for i in 0..nets.len() {
         let n = nets[i]
         if !n.is_up { continue }
+        let has_ip = !n.ipv4.is_empty()
         let rate = n.rx_bps + n.tx_bps
         let total = n.rx_bytes + n.tx_bytes
-        if !found_any || rate > any_rate || (rate == any_rate && total > any_total) {
+        let better_any = !found_any || (has_ip && !any_has_ip) || (has_ip == any_has_ip && (rate > any_rate || (rate == any_rate && total > any_total)))
+        if better_any {
             found_any = true
             any_name = n.iface.clone()
+            any_has_ip = has_ip
             any_rate = rate
             any_total = total
         }
-        if !is_virtual_iface_name(n.iface) {
-            if !found_phys || rate > phys_rate || (rate == phys_rate && total > phys_total) {
+        let is_virt = n.kind == "virtual" || is_virtual_iface_name(n.iface)
+        if !is_virt {
+            let better_phys = !found_phys || (has_ip && !phys_has_ip) || (has_ip == phys_has_ip && (rate > phys_rate || (rate == phys_rate && total > phys_total)))
+            if better_phys {
                 found_phys = true
                 phys_name = n.iface.clone()
+                phys_has_ip = has_ip
                 phys_rate = rate
                 phys_total = total
             }
@@ -281,6 +341,22 @@ pub fn primary_net_iface(nets: Vec<NetView>) -> str {
     } else {
         "offline"
     }
+}
+
+/// Human-friendly badge for the Overview Network card, e.g. "Wi-Fi · en0".
+pub fn primary_net_label(nets: Vec<NetView>) -> str {
+    let iface = primary_net_iface(nets)
+    if iface == "offline" { return "offline" }
+    for i in 0..nets.len() {
+        let n = nets[i]
+        if n.iface == iface {
+            if !n.label.is_empty() && n.label != n.iface {
+                return truncate_text("${n.label} · ${n.iface}", 24)
+            }
+            return n.iface.clone()
+        }
+    }
+    iface
 }
 
 pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample) -> Snapshot {
@@ -341,6 +417,7 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
     let disks = Vec.with_capacity<DiskView>(raw.disks.len())
     for i in 0..raw.disks.len() {
         let d = raw.disks[i]
+        let lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
         disks.push(DiskView {
             mount: d.mount.clone()
             device: d.device.clone()
@@ -349,8 +426,12 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             used_bytes: d.used_bytes
             avail_bytes: d.avail_bytes
             used_pct: ratio_pct(d.used_bytes, d.total_bytes)
+            label: move lbl
+            is_system: d.is_system
+            is_readonly: d.is_readonly
         })
     }
+    disks.sort_by { a, b => compare_disks(a, b) }
 
     // Network I/O rates & per-iface views
     let net_rx_bps: u64 = 0
@@ -372,6 +453,7 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             }
         }
         next_nets.insert(n.iface.clone(), PrevNet { rx: n.rx_bytes, tx: n.tx_bytes })
+        let nlbl = if n.label.is_empty() { n.iface.clone() } else { n.label.clone() }
         nets.push(NetView {
             iface: n.iface.clone()
             rx_bytes: n.rx_bytes
@@ -379,8 +461,12 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             rx_bps: irx_bps
             tx_bps: itx_bps
             is_up: n.is_up
+            label: move nlbl
+            kind: n.kind.clone()
+            ipv4: n.ipv4.clone()
         })
     }
+    nets.sort_by { a, b => compare_nets(a, b) }
 
     // GPUs
     let gpus = Vec.with_capacity<GpuView>(raw.gpus.len())

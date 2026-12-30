@@ -124,7 +124,7 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
 
         // 4. Network card
         v.col("net_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            let net_iface_lbl = xray.model.primary_net_iface(s.snap.nets)
+            let net_iface_lbl = xray.model.primary_net_label(s.snap.nets)
             v.row("net_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.row("net_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                     icon_network(mut v, "net_ico", 13.0, ink_icon())
@@ -467,6 +467,17 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
         radius: 8.0
         pad: ui.Insets.xy(10.0, 8.0)
     })
+    let tag_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        color: .Some(ink_muted())
+        font: font_num(10.0, ui.FACE_MEDIUM)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let toggle_disk_st = pill_style(mut v, s.show_system_disks)
+    let toggle_net_st = pill_style(mut v, s.show_idle_nets)
 
     v.scroll("hw_scroll", ui.Box.fill()) { mut v =>
         v.col("hw_body", ui.Box { gap: 12.0 }) { mut v =>
@@ -504,26 +515,55 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
             let two_cols: [ui.GridTrack; 2] = [.Fr(1.0), .Fr(1.0)]
             v.grid("hw_mid_grid", ui.Box { gap: 12.0 }, two_cols) { mut v =>
                 v.col("hw_disks_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
-                    v.row("dh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let sys_disk_cnt: u64 = 0
+                    let vis_disk_cnt: u64 = 0
+                    for i in 0..s.snap.disks.len() {
+                        if s.snap.disks[i].is_system {
+                            sys_disk_cnt += 1
+                            if s.show_system_disks { vis_disk_cnt += 1 }
+                        } else {
+                            vis_disk_cnt += 1
+                        }
+                    }
+                    v.row("dh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                         v.row("dtitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             icon_disk(mut v, "hd_ico", 14.0, ink_icon())
                             v.text("dt", "Storage Volumes", title_st)
                         }
-                        v.text("dio", "R ${xray.model.format_rate(s.snap.disk_read_bps)} · W ${xray.model.format_rate(s.snap.disk_write_bps)}", sub_st)
+                        v.row("d_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("dio", "R ${xray.model.format_rate(s.snap.disk_read_bps)} · W ${xray.model.format_rate(s.snap.disk_write_bps)}", sub_st)
+                            if sys_disk_cnt > 0 {
+                                v.button_styled("btn_sys_disks", "System (${sys_disk_cnt})", toggle_disk_st, .ToggleSystemDisks)
+                            }
+                        }
                     }
                     if s.snap.disks.is_empty() {
                         v.text("no_disks", "No mounted storage volumes detected", dim_st)
+                    } else if vis_disk_cnt == 0 {
+                        v.text("no_user_disks", "No user volumes (${sys_disk_cnt} system mounts hidden)", dim_st)
                     }
                     for i in 0..s.snap.disks.len() {
                         let d = s.snap.disks[i]
+                        if d.is_system && !s.show_system_disks { continue }
+                        let muted_vol = d.is_readonly || d.is_system
+                        let bar_col = if muted_vol { bar_secondary() } else { bar_usage_color(d.used_pct) }
+                        let pct_st = if muted_vol { dim_st } else { val_st }
+                        let title_lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
                         v.col_ix(i, ui.Box { style: core_cell_st, gap: 5.0 }) { mut v =>
-                            v.row("dr1", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                                v.text("dm", "${d.mount}  (${d.fstype})", val_st)
-                                v.text("dp", xray.model.format_pct(d.used_pct), val_st)
+                            v.row("dr1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                v.row("dm_grp", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                    v.text("dm", xray.model.truncate_text(title_lbl, 34), if muted_vol { sub_st } else { val_st })
+                                    if d.is_readonly {
+                                        v.text("dro", "read-only", tag_st)
+                                    } else if d.is_system {
+                                        v.text("dsys", "system", tag_st)
+                                    }
+                                }
+                                v.text("dp", xray.model.format_pct(d.used_pct), pct_st)
                             }
-                            draw_meter_bar(mut v, "dbar", 380.0, 5.0, d.used_pct, bar_usage_color(d.used_pct))
-                            v.row("dr2", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                                v.text("dd", xray.model.truncate_text(d.device, 30), dim_st)
+                            draw_meter_bar(mut v, "dbar", 380.0, 5.0, d.used_pct, bar_col)
+                            v.row("dr2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                v.text("dd", xray.model.truncate_text("${d.mount} · ${d.fstype} · ${d.device}", 38), dim_st)
                                 v.text("du", "${xray.model.format_bytes(d.used_bytes)} / ${xray.model.format_bytes(d.total_bytes)} (${xray.model.format_bytes(d.avail_bytes)} free)", dim_st)
                             }
                         }
@@ -531,28 +571,67 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                 }
 
                 v.col("hw_nets_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
-                    v.row("nh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let idle_net_cnt: u64 = 0
+                    let vis_net_cnt: u64 = 0
+                    for i in 0..s.snap.nets.len() {
+                        if xray.model.is_net_active(s.snap.nets[i]) {
+                            vis_net_cnt += 1
+                        } else {
+                            idle_net_cnt += 1
+                            if s.show_idle_nets { vis_net_cnt += 1 }
+                        }
+                    }
+                    v.row("nh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                         v.row("ntitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             icon_network(mut v, "hn_ico", 14.0, ink_icon())
                             v.text("nt", "Network Interfaces", title_st)
                         }
-                        v.text("nio", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)} · ↑ ${xray.model.format_rate(s.snap.net_tx_bps)}", sub_st)
+                        v.row("n_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("nio", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)} · ↑ ${xray.model.format_rate(s.snap.net_tx_bps)}", sub_st)
+                            if idle_net_cnt > 0 {
+                                v.button_styled("btn_idle_nets", "Idle (${idle_net_cnt})", toggle_net_st, .ToggleIdleNets)
+                            }
+                        }
                     }
                     if s.snap.nets.is_empty() {
                         v.text("no_nets", "No network interfaces detected", dim_st)
+                    } else if vis_net_cnt == 0 {
+                        v.text("no_act_nets", "No active network interfaces (${idle_net_cnt} idle)", dim_st)
                     }
                     for i in 0..s.snap.nets.len() {
                         let n = s.snap.nets[i]
-                        let n_col = if n.is_up { accent_ice() } else { ink_muted() }
+                        let active = xray.model.is_net_active(n)
+                        if !active && !s.show_idle_nets { continue }
+                        let n_col = if active && n.is_up { accent_ice() } else { ink_muted() }
+                        let title_lbl = if n.label.is_empty() { n.iface.clone() } else { n.label.clone() }
                         v.col_ix(i, ui.Box { style: core_cell_st, gap: 4.0 }) { mut v =>
-                            v.row("nr1", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.row("nr1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                                 v.row("ni", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                                    icon_wifi(mut v, "nico", 13.0, n_col)
-                                    v.text("nname", n.iface, val_st)
+                                    if n.kind == "wifi" {
+                                        icon_wifi(mut v, "nico", 13.0, n_col)
+                                    } else if n.kind == "vpn" {
+                                        icon_shield(mut v, "nico", 13.0, n_col)
+                                    } else if n.kind == "eth" {
+                                        icon_ethernet(mut v, "nico", 13.0, n_col)
+                                    } else {
+                                        icon_network(mut v, "nico", 13.0, n_col)
+                                    }
+                                    v.text("nname", xray.model.truncate_text(title_lbl, 22), if active { val_st } else { sub_st })
+                                    if title_lbl != n.iface {
+                                        v.text("nbsd", n.iface, tag_st)
+                                    }
+                                    if !n.ipv4.is_empty() {
+                                        v.text("nip", n.ipv4, tag_st)
+                                    }
                                 }
                                 v.text("nrate", "↓ ${xray.model.format_rate(n.rx_bps)} · ↑ ${xray.model.format_rate(n.tx_bps)}", sub_st)
                             }
-                            v.text("ntot", "Session totals: ↓ ${xray.model.format_bytes(n.rx_bytes)} · ↑ ${xray.model.format_bytes(n.tx_bytes)}", dim_st)
+                            let foot = if n.rx_bytes == 0 && n.tx_bytes == 0 && n.ipv4.is_empty() {
+                                "Idle · no traffic"
+                            } else {
+                                "Session totals: ↓ ${xray.model.format_bytes(n.rx_bytes)} · ↑ ${xray.model.format_bytes(n.tx_bytes)}"
+                            }
+                            v.text("ntot", foot, dim_st)
                         }
                     }
                 }

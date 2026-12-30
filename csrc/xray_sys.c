@@ -21,6 +21,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#endif
+
 #if defined(__linux__)
 #include <dirent.h>
 #include <dlfcn.h>
@@ -31,6 +37,7 @@
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/storage/IOBlockStorageDriver.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
@@ -111,6 +118,43 @@ static int64_t out_finish(const OutBuf *o) {
     if (o->overflow) return XRAY_SYS_OVERFLOW;
     return (int64_t)o->len;
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+typedef struct {
+    char name[64];
+    char ipv4[INET_ADDRSTRLEN];
+} IfaceIpEntry;
+
+static int collect_iface_ipv4s(IfaceIpEntry *entries, int max_entries) {
+    int n = 0;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap) return 0;
+    for (struct ifaddrs *ifa = ifap; ifa && n < max_entries; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        bool dup = false;
+        for (int i = 0; i < n; i++) {
+            if (strcmp(entries[i].name, ifa->ifa_name) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        char ip[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
+            snprintf(entries[n].name, sizeof(entries[n].name), "%s", ifa->ifa_name);
+            snprintf(entries[n].ipv4, sizeof(entries[n].ipv4), "%s", ip);
+            n++;
+        }
+    }
+    freeifaddrs(ifap);
+    return n;
+}
+
+static const char *find_iface_ipv4(const IfaceIpEntry *entries, int count, const char *name) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(entries[i].name, name) == 0) return entries[i].ipv4;
+    }
+    return "";
+}
+#endif
 
 /* ---- Small UID -> username cache ---- */
 
@@ -539,17 +583,38 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
             snprintf(seen_dev[seen_n], sizeof(seen_dev[seen_n]), "%s", dev);
             seen_n++;
         }
+        bool is_root = (strcmp(mnt, "/") == 0);
+        int is_ro = (!is_root && (sv.f_flag & ST_RDONLY) != 0) ? 1 : 0;
+        int is_sys = 0;
+        if (!is_root) {
+            if (is_ro ||
+                strcmp(mnt, "/boot") == 0 ||
+                strncmp(mnt, "/boot/", 6) == 0 ||
+                strcmp(mnt, "/efi") == 0 ||
+                strncmp(mnt, "/snap/", 6) == 0 ||
+                strncmp(mnt, "/var/snap/", 10) == 0 ||
+                (strncmp(mnt, "/run/", 5) == 0 && strncmp(mnt, "/run/media/", 11) != 0)) {
+                is_sys = 1;
+            }
+        }
+        const char *lbl = "Root";
+        if (!is_root) {
+            const char *slash = strrchr(mnt, '/');
+            lbl = (slash && slash[1] != '\0') ? (slash + 1) : mnt;
+        }
         if (!out_append_clean(&o, mnt, 200)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, dev, 120)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, fs, 40)) break;
-        if (!out_printf(&o, "\t%llu\t%llu\t%llu\n",
+        if (!out_printf(&o, "\t%llu\t%llu\t%llu\t",
                         (unsigned long long)total,
                         (unsigned long long)used,
                         (unsigned long long)avail)) {
             break;
         }
+        if (!out_append_clean(&o, lbl, 96)) break;
+        if (!out_printf(&o, "\t%d\t%d\n", is_sys, is_ro)) break;
     }
     fclose(f);
     return out_finish(&o);
@@ -558,6 +623,9 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
 int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
+    IfaceIpEntry ips[64];
+    int ip_cnt = collect_iface_ipv4s(ips, 64);
+
     FILE *f = fopen("/proc/net/dev", "r");
     if (!f) return 0;
     char line[512];
@@ -583,10 +651,36 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
             trim_trailing_ws(op_buf);
             if (strcmp(op_buf, "up") == 0 || strcmp(op_buf, "unknown") == 0) is_up = 1;
         }
+        const char *label = name;
+        const char *kind = "other";
+        char wpath[256];
+        struct stat wst;
+        snprintf(wpath, sizeof(wpath), "/sys/class/net/%s/wireless", name);
+        if (stat(wpath, &wst) == 0 || strncmp(name, "wl", 2) == 0) {
+            label = "Wi-Fi";
+            kind = "wifi";
+        } else if (strncmp(name, "wg", 2) == 0 || strncmp(name, "tun", 3) == 0 ||
+                   strncmp(name, "tailscale", 9) == 0) {
+            label = "VPN / Tunnel";
+            kind = "vpn";
+        } else if (linux_is_virtual_iface(name)) {
+            label = "Virtual / Bridge";
+            kind = "virtual";
+        } else if (strncmp(name, "en", 2) == 0 || strncmp(name, "eth", 3) == 0) {
+            label = "Ethernet";
+            kind = "eth";
+        }
+        const char *ipv4 = find_iface_ipv4(ips, ip_cnt, name);
         if (!out_append_clean(&o, name, 64)) break;
-        if (!out_printf(&o, "\t%llu\t%llu\t%d\n", (unsigned long long)rx, (unsigned long long)tx, is_up)) {
+        if (!out_printf(&o, "\t%llu\t%llu\t%d\t", (unsigned long long)rx, (unsigned long long)tx, is_up)) {
             break;
         }
+        if (!out_append_clean(&o, label, 64)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, kind, 16)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, ipv4, 32)) break;
+        if (!out_append_mem(&o, "\n", 1)) break;
     }
     fclose(f);
     return out_finish(&o);
@@ -1210,12 +1304,104 @@ int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
     return out_finish(&o);
 }
 
+static bool mac_extract_disk_base(const char *dev, char out[32]) {
+    out[0] = '\0';
+    if (strncmp(dev, "/dev/disk", 9) != 0) return false;
+    size_t i = 9;
+    while (isdigit((unsigned char)dev[i])) i++;
+    if (i == 9) return false;
+    size_t n = i - 5; /* "disk" + digits */
+    if (n >= 32) n = 31;
+    memcpy(out, dev + 5, n);
+    out[n] = '\0';
+    return true;
+}
+
+static void mac_volume_label(const char *mp, bool query_cf, char out[128]) {
+    out[0] = '\0';
+    if (query_cf) {
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault, (const UInt8 *)mp, (CFIndex)strlen(mp), true);
+        if (url) {
+            CFStringRef vname = NULL;
+            if (CFURLCopyResourcePropertyForKey(url, kCFURLVolumeNameKey, &vname, NULL) && vname) {
+                if (CFGetTypeID(vname) == CFStringGetTypeID()) {
+                    CFStringGetCString(vname, out, 128, kCFStringEncodingUTF8);
+                }
+                CFRelease(vname);
+            }
+            CFRelease(url);
+        }
+    }
+    if (out[0] == '\0') {
+        if (strcmp(mp, "/") == 0) {
+            snprintf(out, 128, "Macintosh HD");
+        } else {
+            const char *slash = strrchr(mp, '/');
+            const char *base = (slash && slash[1] != '\0') ? (slash + 1) : mp;
+            snprintf(out, 128, "%s", base);
+        }
+    }
+}
+
+typedef struct {
+    char bsd[32];
+    char label[96];
+    char kind[16];
+} MacScIface;
+
+static int mac_collect_sc_ifaces(MacScIface *out, int max_out) {
+    int count = 0;
+    CFArrayRef arr = SCNetworkInterfaceCopyAll();
+    if (!arr) return 0;
+    CFIndex total = CFArrayGetCount(arr);
+    for (CFIndex i = 0; i < total && count < max_out; i++) {
+        SCNetworkInterfaceRef iface = (SCNetworkInterfaceRef)CFArrayGetValueAtIndex(arr, i);
+        if (!iface) continue;
+        CFStringRef bsd_ref = SCNetworkInterfaceGetBSDName(iface);
+        if (!bsd_ref) continue;
+        char bsd[32] = "";
+        if (!CFStringGetCString(bsd_ref, bsd, sizeof(bsd), kCFStringEncodingUTF8) || bsd[0] == '\0') {
+            continue;
+        }
+        char disp[96] = "";
+        CFStringRef disp_ref = SCNetworkInterfaceGetLocalizedDisplayName(iface);
+        if (disp_ref) {
+            CFStringGetCString(disp_ref, disp, sizeof(disp), kCFStringEncodingUTF8);
+        }
+        const char *kind = "other";
+        CFStringRef type_ref = SCNetworkInterfaceGetInterfaceType(iface);
+        if (type_ref) {
+            if (CFEqual(type_ref, kSCNetworkInterfaceTypeIEEE80211)) {
+                kind = "wifi";
+            } else if (CFEqual(type_ref, kSCNetworkInterfaceTypeEthernet)) {
+                kind = "eth";
+            }
+        }
+        snprintf(out[count].bsd, sizeof(out[count].bsd), "%s", bsd);
+        snprintf(out[count].label, sizeof(out[count].label), "%s", disp[0] ? disp : bsd);
+        snprintf(out[count].kind, sizeof(out[count].kind), "%s", kind);
+        count++;
+    }
+    CFRelease(arr);
+    return count;
+}
+
 int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
     struct statfs *mnts = NULL;
     int n = getmntinfo(&mnts, MNT_NOWAIT);
     if (n <= 0 || !mnts) return 0;
+
+    char root_disk_base[32] = "";
+    for (int i = 0; i < n; i++) {
+        if (strcmp(mnts[i].f_mntonname, "/") == 0) {
+            mac_extract_disk_base(mnts[i].f_mntfromname, root_disk_base);
+            break;
+        }
+    }
+
     for (int i = 0; i < n; i++) {
         const char *fs = mnts[i].f_fstypename;
         const char *mp = mnts[i].f_mntonname;
@@ -1228,15 +1414,42 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
         uint64_t free_all = (uint64_t)mnts[i].f_bfree * bsize;
         uint64_t used = (total > free_all) ? (total - free_all) : 0;
         if (total < 16ULL * 1024ULL * 1024ULL) continue;
+
+        bool is_root = (strcmp(mp, "/") == 0);
+        int is_ro = (!is_root && (mnts[i].f_flags & MNT_RDONLY) != 0) ? 1 : 0;
+        int is_sys = 0;
+        if (!is_root) {
+            char base_dev[32];
+            bool same_root_container = (root_disk_base[0] != '\0' &&
+                mac_extract_disk_base(mnts[i].f_mntfromname, base_dev) &&
+                strcmp(base_dev, root_disk_base) == 0);
+            if (is_ro ||
+                (mnts[i].f_flags & MNT_DONTBROWSE) != 0 ||
+                same_root_container ||
+                strcmp(fs, "devicefs") == 0 ||
+                strcmp(fs, "lifs") == 0 ||
+                strcmp(mp, "/Volumes/Recovery") == 0 ||
+                strncmp(mp, "/Library/", 9) == 0 ||
+                strncmp(mp, "/private/", 9) == 0 ||
+                strncmp(mp, "/System/", 8) == 0 ||
+                strstr(mp, "/Library/Developer/") != NULL) {
+                is_sys = 1;
+            }
+        }
+        char label[128];
+        mac_volume_label(mp, is_sys == 0, label);
+
         if (!out_append_clean(&o, mp, 200)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, mnts[i].f_mntfromname, 120)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, fs, 40)) break;
-        if (!out_printf(&o, "\t%llu\t%llu\t%llu\n",
+        if (!out_printf(&o, "\t%llu\t%llu\t%llu\t",
                         (unsigned long long)total, (unsigned long long)used, (unsigned long long)avail)) {
             break;
         }
+        if (!out_append_clean(&o, label, 96)) break;
+        if (!out_printf(&o, "\t%d\t%d\n", is_sys, is_ro)) break;
     }
     return out_finish(&o);
 }
@@ -1247,6 +1460,11 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
     char *ifbuf = NULL;
     size_t len = 0;
     if (!mac_fetch_iflist2(&ifbuf, &len)) return 0;
+
+    MacScIface sc_ifaces[64];
+    int sc_cnt = mac_collect_sc_ifaces(sc_ifaces, 64);
+    IfaceIpEntry ips[64];
+    int ip_cnt = collect_iface_ipv4s(ips, 64);
 
     const char *next = ifbuf;
     const char *lim = ifbuf + len;
@@ -1268,13 +1486,64 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
                         next = msg_end;
                         continue;
                     }
+                    const char *label = NULL;
+                    const char *kind = NULL;
+                    for (int s = 0; s < sc_cnt; s++) {
+                        if (strcmp(sc_ifaces[s].bsd, ifname) == 0) {
+                            label = sc_ifaces[s].label;
+                            kind = sc_ifaces[s].kind;
+                            break;
+                        }
+                    }
+                    if (!label) {
+                        if (strncmp(ifname, "utun", 4) == 0 || strncmp(ifname, "ipsec", 5) == 0) {
+                            label = "VPN / Tunnel";
+                            kind = "vpn";
+                        } else if (strncmp(ifname, "anpi", 4) == 0) {
+                            label = "Thunderbolt Link";
+                            kind = "virtual";
+                        } else if (strncmp(ifname, "awdl", 4) == 0) {
+                            label = "AirDrop (AWDL)";
+                            kind = "virtual";
+                        } else if (strncmp(ifname, "llw", 3) == 0) {
+                            label = "Low-Latency Wi-Fi";
+                            kind = "virtual";
+                        } else if (strncmp(ifname, "ap", 2) == 0 && isdigit((unsigned char)ifname[2])) {
+                            label = "Wi-Fi Hotspot";
+                            kind = "virtual";
+                        } else if (strncmp(ifname, "bridge", 6) == 0) {
+                            label = "Thunderbolt Bridge";
+                            kind = "virtual";
+                        } else if (strncmp(ifname, "pdp_ip", 6) == 0) {
+                            label = "Cellular";
+                            kind = "eth";
+                        } else if (mac_is_virtual_iface(ifname)) {
+                            label = "System Virtual";
+                            kind = "virtual";
+                        } else if (strncmp(ifname, "en", 2) == 0) {
+                            label = "Ethernet";
+                            kind = "eth";
+                        } else {
+                            label = ifname;
+                            kind = "other";
+                        }
+                    } else if (mac_is_virtual_iface(ifname) && strcmp(kind, "vpn") != 0) {
+                        kind = "virtual";
+                    }
+                    const char *ipv4 = find_iface_ipv4(ips, ip_cnt, ifname);
                     if (!out_append_clean(&o, ifname, 64)) break;
-                    if (!out_printf(&o, "\t%llu\t%llu\t%d\n",
+                    if (!out_printf(&o, "\t%llu\t%llu\t%d\t",
                                     (unsigned long long)rx,
                                     (unsigned long long)tx,
                                     is_up)) {
                         break;
                     }
+                    if (!out_append_clean(&o, label, 64)) break;
+                    if (!out_append_mem(&o, "\t", 1)) break;
+                    if (!out_append_clean(&o, kind, 16)) break;
+                    if (!out_append_mem(&o, "\t", 1)) break;
+                    if (!out_append_clean(&o, ipv4, 32)) break;
+                    if (!out_append_mem(&o, "\n", 1)) break;
                 }
             }
         }

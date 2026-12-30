@@ -13,7 +13,7 @@ Package {
             include_dirs: ["csrc"]
         }
         macos: Link {
-            frameworks: ["IOKit", "CoreFoundation"]
+            frameworks: ["IOKit", "CoreFoundation", "SystemConfiguration"]
         }
         linux: Link {
             libs: ["dl"]

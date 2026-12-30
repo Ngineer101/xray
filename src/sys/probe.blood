@@ -56,6 +56,9 @@ pub struct RawDisk {
     pub total_bytes: u64 = 0
     pub used_bytes: u64 = 0
     pub avail_bytes: u64 = 0
+    pub label: str = ""
+    pub is_system: bool = false
+    pub is_readonly: bool = false
 }
 
 @derive(Eq)
@@ -64,6 +67,9 @@ pub struct RawNet {
     pub rx_bytes: u64 = 0
     pub tx_bytes: u64 = 0
     pub is_up: bool = false
+    pub label: str = ""
+    pub kind: str = ""
+    pub ipv4: str = ""
 }
 
 @derive(Eq)
@@ -185,6 +191,9 @@ pub fn parse_disks(text: str) -> Vec<RawDisk> {
         if line.is_empty() { continue }
         let cols = line.split("\t")
         if cols.len() < 6 { continue }
+        let lbl = if cols.len() >= 7 && !cols[6].is_empty() { cols[6].clone() } else { cols[0].clone() }
+        let is_sys = if cols.len() >= 8 { parse_u64_or_zero(cols[7]) != 0 } else { false }
+        let is_ro = if cols.len() >= 9 { parse_u64_or_zero(cols[8]) != 0 } else { false }
         out.push(RawDisk {
             mount: cols[0].clone()
             device: cols[1].clone()
@@ -192,6 +201,9 @@ pub fn parse_disks(text: str) -> Vec<RawDisk> {
             total_bytes: parse_u64_or_zero(cols[3])
             used_bytes: parse_u64_or_zero(cols[4])
             avail_bytes: parse_u64_or_zero(cols[5])
+            label: move lbl
+            is_system: is_sys
+            is_readonly: is_ro
         })
     }
     out
@@ -203,11 +215,17 @@ pub fn parse_nets(text: str) -> Vec<RawNet> {
         if line.is_empty() { continue }
         let cols = line.split("\t")
         if cols.len() < 4 { continue }
+        let lbl = if cols.len() >= 5 && !cols[4].is_empty() { cols[4].clone() } else { cols[0].clone() }
+        let knd = if cols.len() >= 6 { cols[5].clone() } else { "" }
+        let ip = if cols.len() >= 7 { cols[6].clone() } else { "" }
         out.push(RawNet {
             iface: cols[0].clone()
             rx_bytes: parse_u64_or_zero(cols[1])
             tx_bytes: parse_u64_or_zero(cols[2])
             is_up: parse_u64_or_zero(cols[3]) != 0
+            label: move lbl
+            kind: move knd
+            ipv4: move ip
         })
     }
     out

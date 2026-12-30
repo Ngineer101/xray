@@ -113,25 +113,51 @@ test "process grouping aggregates memory and expands children" {
 
 test "primary_net_iface prefers active physical interface over virtual interfaces" {
     let mac_nets: Vec<NetView> = [
-        NetView { iface: "anpi0", rx_bytes: 0, tx_bytes: 0, rx_bps: 0, tx_bps: 0, is_up: true }
-        NetView { iface: "utun4", rx_bytes: 50_000_000, tx_bytes: 10_000_000, rx_bps: 5000, tx_bps: 1000, is_up: true }
-        NetView { iface: "en0", rx_bytes: 80_000_000, tx_bytes: 20_000_000, rx_bps: 2000, tx_bps: 500, is_up: true }
+        NetView { iface: "anpi0", rx_bytes: 0, tx_bytes: 0, rx_bps: 0, tx_bps: 0, is_up: true, label: "Thunderbolt Link", kind: "virtual" }
+        NetView { iface: "utun4", rx_bytes: 50_000_000, tx_bytes: 10_000_000, rx_bps: 5000, tx_bps: 1000, is_up: true, label: "VPN / Tunnel", kind: "vpn" }
+        NetView { iface: "en0", rx_bytes: 80_000_000, tx_bytes: 20_000_000, rx_bps: 2000, tx_bps: 500, is_up: true, label: "Wi-Fi", kind: "wifi", ipv4: "192.168.1.42" }
     ]
     assert primary_net_iface(mac_nets) == "en0"
+    assert primary_net_label(mac_nets) == "Wi-Fi · en0"
+    assert !is_net_active(mac_nets[0])
+    assert is_net_active(mac_nets[1])
+    assert is_net_active(mac_nets[2])
 
     let multi_phys: Vec<NetView> = [
-        NetView { iface: "en0", rx_bytes: 100_000, tx_bytes: 100_000, rx_bps: 0, tx_bps: 0, is_up: true }
-        NetView { iface: "en1", rx_bytes: 50_000, tx_bytes: 50_000, rx_bps: 12_000, tx_bps: 3_000, is_up: true }
+        NetView { iface: "en0", rx_bytes: 100_000, tx_bytes: 100_000, rx_bps: 0, tx_bps: 0, is_up: true, label: "Wi-Fi", kind: "wifi" }
+        NetView { iface: "en1", rx_bytes: 50_000, tx_bytes: 50_000, rx_bps: 12_000, tx_bps: 3_000, is_up: true, label: "Ethernet", kind: "eth" }
     ]
     assert primary_net_iface(multi_phys) == "en1"
 
     let only_virt: Vec<NetView> = [
-        NetView { iface: "utun0", rx_bytes: 1024, tx_bytes: 512, rx_bps: 100, tx_bps: 50, is_up: true }
+        NetView { iface: "utun0", rx_bytes: 1024, tx_bytes: 512, rx_bps: 100, tx_bps: 50, is_up: true, label: "VPN / Tunnel", kind: "vpn" }
     ]
     assert primary_net_iface(only_virt) == "utun0"
 
     let down_nets: Vec<NetView> = [
-        NetView { iface: "en0", rx_bytes: 1024, tx_bytes: 512, rx_bps: 0, tx_bps: 0, is_up: false }
+        NetView { iface: "en0", rx_bytes: 1024, tx_bytes: 512, rx_bps: 0, tx_bps: 0, is_up: false, label: "Wi-Fi", kind: "wifi" }
     ]
     assert primary_net_iface(down_nets) == "offline"
+    assert primary_net_label(down_nets) == "offline"
+}
+
+test "ingest sorts disks with user volumes first and nets with active links first" {
+    let eng = TelemetryEngine.new()
+    let raw = xray.sys.RawSample {
+        timestamp_ns: 1_000_000_000
+        header: xray.sys.RawHeader { cpu_count: 2, mem_total_bytes: 1024 }
+        disks: [
+            xray.sys.RawDisk { mount: "/Library/Developer/CoreSimulator/Volumes/iOS_23F77", device: "/dev/disk5s1", fstype: "apfs", total_bytes: 16_000, used_bytes: 15_500, avail_bytes: 500, label: "iOS_23F77", is_system: true, is_readonly: true }
+            xray.sys.RawDisk { mount: "/", device: "/dev/disk3s1s1", fstype: "apfs", total_bytes: 900_000, used_bytes: 500_000, avail_bytes: 400_000, label: "Macintosh HD", is_system: false, is_readonly: false }
+        ]
+        nets: [
+            xray.sys.RawNet { iface: "anpi0", rx_bytes: 0, tx_bytes: 0, is_up: true, label: "Thunderbolt Link", kind: "virtual", ipv4: "" }
+            xray.sys.RawNet { iface: "en0", rx_bytes: 500_000, tx_bytes: 100_000, is_up: true, label: "Wi-Fi", kind: "wifi", ipv4: "192.168.1.42" }
+        ]
+    }
+    let snap = eng.ingest(raw)
+    assert snap.disks[0].mount == "/" && !snap.disks[0].is_system
+    assert snap.disks[1].is_system && snap.disks[1].is_readonly
+    assert snap.nets[0].iface == "en0" && snap.nets[0].label == "Wi-Fi"
+    assert snap.nets[1].iface == "anpi0"
 }

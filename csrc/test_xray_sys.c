@@ -383,28 +383,33 @@ static void test_disks_and_nets(void) {
                 size_t copy = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
                 memcpy(line, p, copy);
                 line[copy] = '\0';
-                char *cols[8];
+                char *cols[12];
                 int nc = 0;
                 char *cur = line;
-                while (nc < 8) {
+                while (nc < 12) {
                     cols[nc++] = cur;
                     char *tab = strchr(cur, '\t');
                     if (!tab) break;
                     *tab = '\0';
                     cur = tab + 1;
                 }
-                CHECK(nc >= 6, "disk row has fewer than 6 columns");
-                if (nc >= 6) {
+                CHECK(nc >= 9, "disk row has fewer than 9 columns (%d)", nc);
+                if (nc >= 9) {
                     uint64_t tot = strtoull(cols[3], NULL, 10);
                     uint64_t used = strtoull(cols[4], NULL, 10);
                     uint64_t avail = strtoull(cols[5], NULL, 10);
+                    int is_sys = atoi(cols[7]);
+                    int is_ro = atoi(cols[8]);
                     CHECK(tot > 0 && used <= tot && avail <= tot,
                           "invalid disk sizes for %s: tot=%llu used=%llu avail=%llu",
                           cols[0], (unsigned long long)tot,
                           (unsigned long long)used, (unsigned long long)avail);
+                    CHECK(cols[6][0] != '\0', "disk %s missing friendly label", cols[0]);
                     if (strcmp(cols[0], "/") == 0) {
                         saw_root = true;
                         root_total = tot;
+                        CHECK(is_sys == 0 && is_ro == 0,
+                              "root volume / must not be flagged system=%d readonly=%d", is_sys, is_ro);
                     }
                     if (strcmp(cols[0], "/System/Volumes/Data") == 0) {
                         saw_dup_data = true;
@@ -443,20 +448,22 @@ static void test_disks_and_nets(void) {
                 size_t copy = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
                 memcpy(line, p, copy);
                 line[copy] = '\0';
-                char *cols[6];
+                char *cols[10];
                 int nc = 0;
                 char *cur = line;
-                while (nc < 6) {
+                while (nc < 10) {
                     cols[nc++] = cur;
                     char *tab = strchr(cur, '\t');
                     if (!tab) break;
                     *tab = '\0';
                     cur = tab + 1;
                 }
-                CHECK(nc >= 4, "net row has fewer than 4 columns");
-                if (nc >= 4) {
+                CHECK(nc >= 7, "net row has fewer than 7 columns (%d)", nc);
+                if (nc >= 7) {
                     CHECK(strcmp(cols[0], "lo") != 0 && strcmp(cols[0], "lo0") != 0,
                           "loopback interface %s should be excluded", cols[0]);
+                    CHECK(cols[4][0] != '\0', "net %s missing friendly label", cols[0]);
+                    CHECK(cols[5][0] != '\0', "net %s missing kind", cols[0]);
                     iface_cnt++;
                 }
             }

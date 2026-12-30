@@ -8,12 +8,23 @@ test "parse_cores decodes tab-separated core ticks" {
 }
 
 test "parse_disks decodes mounted volumes" {
-    let disks = parse_disks("/\t/dev/nvme0n1p2\tbtrfs\t500000000000\t200000000000\t300000000000\n")
-    assert disks.len() == 1
+    let disks = parse_disks("/\t/dev/nvme0n1p2\tbtrfs\t500000000000\t200000000000\t300000000000\tMacintosh HD\t0\t0\n/Library/Developer/CoreSimulator/Volumes/iOS_23F77\t/dev/disk5s1\tapfs\t16800000000\t16400000000\t400000000\tiOS_23F77\t1\t1\n")
+    assert disks.len() == 2
     assert disks[0].mount == "/"
     assert disks[0].fstype == "btrfs"
     assert disks[0].total_bytes == 500_000_000_000
     assert disks[0].used_bytes == 200_000_000_000
+    assert disks[0].label == "Macintosh HD"
+    assert !disks[0].is_system && !disks[0].is_readonly
+    assert disks[1].label == "iOS_23F77"
+    assert disks[1].is_system && disks[1].is_readonly
+}
+
+test "parse_nets decodes interface labels, kinds, and ipv4" {
+    let nets = parse_nets("en0\t1000\t2000\t1\tWi-Fi\twifi\t192.168.1.42\nanpi0\t0\t0\t1\tThunderbolt Link\tvirtual\t\n")
+    assert nets.len() == 2
+    assert nets[0].iface == "en0" && nets[0].label == "Wi-Fi" && nets[0].kind == "wifi" && nets[0].ipv4 == "192.168.1.42"
+    assert nets[1].iface == "anpi0" && nets[1].label == "Thunderbolt Link" && nets[1].kind == "virtual" && nets[1].ipv4.is_empty()
 }
 
 test "parse_procs decodes process entries" {

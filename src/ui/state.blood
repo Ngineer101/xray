@@ -35,6 +35,8 @@ pub enum Msg {
     ConfirmKill
     CancelKill
     DismissToast
+    ToggleSystemDisks
+    ToggleIdleNets
 }
 
 pub struct AppState {
@@ -51,6 +53,8 @@ pub struct AppState {
     pub selected_key: Option<str> = .None
     pub pending_kill: Option<PendingKill> = .None
     pub toast: Option<Toast> = .None
+    pub show_system_disks: bool = false
+    pub show_idle_nets: bool = false
 }
 
 pub fn rebuild_rows(mut s: AppState) {
@@ -227,6 +231,12 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .DismissToast => {
             s.toast = .None
+        }
+        .ToggleSystemDisks => {
+            s.show_system_disks = !s.show_system_disks
+        }
+        .ToggleIdleNets => {
+            s.show_idle_nets = !s.show_idle_nets
         }
     }
 }

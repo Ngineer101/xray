@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           clang -O2 -Wall -Wextra -Werror -Icsrc csrc/xray_sys.c csrc/test_xray_sys.c \
-            -framework IOKit -framework CoreFoundation -o "${RUNNER_TEMP}/test_xray_sys"
+            -framework IOKit -framework CoreFoundation -framework SystemConfiguration -o "${RUNNER_TEMP}/test_xray_sys"
           "${RUNNER_TEMP}/test_xray_sys"
 
       - name: Run C ground-truth calibration tests (Linux)
