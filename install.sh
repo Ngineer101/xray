@@ -12,6 +12,8 @@ REPO="${XRAY_REPO:-Ngineer101/xray}"
 VERSION="${XRAY_VERSION:-latest}"
 BIN_DIR="${HOME}/.local/bin"
 SHARE_DIR="${HOME}/.local/share/xray"
+ICON_SVG="${HOME}/.local/share/icons/hicolor/scalable/apps/xray.svg"
+ICON_PNG="${HOME}/.local/share/icons/hicolor/256x256/apps/xray.png"
 DESKTOP_FILE="${HOME}/.local/share/applications/xray.desktop"
 MAC_APP="${HOME}/Applications/xray.app"
 
@@ -19,7 +21,7 @@ say() { printf '%s\n' "$*"; }
 die() { printf 'xray-install: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = "--uninstall" ]; then
-  rm -f "${BIN_DIR}/xray" "${DESKTOP_FILE}"
+  rm -f "${BIN_DIR}/xray" "${DESKTOP_FILE}" "${ICON_SVG}" "${ICON_PNG}"
   rm -rf "${SHARE_DIR}" "${MAC_APP}"
   say "Uninstalled xray."
   exit 0
@@ -90,6 +92,18 @@ exec "${SHARE_DIR}/xray-bin" "\$@"
 EOF
   chmod +x "${BIN_DIR}/xray"
 
+  if [ -f "${TMP}/unpack/assets/xray.svg" ]; then
+    mkdir -p "$(dirname "$ICON_SVG")"
+    cp "${TMP}/unpack/assets/xray.svg" "$ICON_SVG"
+  fi
+  if [ -f "${TMP}/unpack/assets/xray-256.png" ]; then
+    mkdir -p "$(dirname "$ICON_PNG")"
+    cp "${TMP}/unpack/assets/xray-256.png" "$ICON_PNG"
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
+  fi
+
   mkdir -p "$(dirname "$DESKTOP_FILE")"
   cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
@@ -97,6 +111,7 @@ Type=Application
 Name=xray
 Comment=Minimalist resource viewer and task manager
 Exec=${BIN_DIR}/xray
+Icon=xray
 Terminal=false
 Categories=System;Monitor;
 EOF
@@ -106,8 +121,11 @@ else
   cp "${TMP}/unpack/xray" "${BIN_DIR}/xray"
   chmod +x "${BIN_DIR}/xray"
 
-  mkdir -p "${MAC_APP}/Contents/MacOS"
+  mkdir -p "${MAC_APP}/Contents/MacOS" "${MAC_APP}/Contents/Resources"
   ln -sf "${BIN_DIR}/xray" "${MAC_APP}/Contents/MacOS/xray"
+  if [ -f "${TMP}/unpack/assets/xray.icns" ]; then
+    cp "${TMP}/unpack/assets/xray.icns" "${MAC_APP}/Contents/Resources/xray.icns"
+  fi
   cat > "${MAC_APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -119,6 +137,7 @@ else
   <key>CFBundleVersion</key><string>${VERSION#v}</string>
   <key>CFBundleShortVersionString</key><string>${VERSION#v}</string>
   <key>CFBundleExecutable</key><string>xray</string>
+  <key>CFBundleIconFile</key><string>xray</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

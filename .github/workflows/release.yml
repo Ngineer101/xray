@@ -121,6 +121,10 @@ jobs:
           set -euo pipefail
           ARCHIVE="xray-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
           cp README.md dist/README.md
+          mkdir -p dist/assets
+          cp assets/xray.svg dist/assets/xray.svg
+          cp assets/xray-256.png dist/assets/xray-256.png
+          cp assets/xray.icns dist/assets/xray.icns
           tar -czf "${ARCHIVE}" -C dist .
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 

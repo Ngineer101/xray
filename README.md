@@ -1,6 +1,12 @@
-# xray
+<p align="center">
+  <img src="assets/xray.svg" width="88" height="88" alt="xray logo" />
+</p>
 
-Minimalist monochrome dark native resource viewer and task manager for macOS and Linux, built in [Blood](https://github.com/anomalyco/blood).
+<h1 align="center">xray</h1>
+
+<p align="center">
+  Minimalist monochrome dark native resource viewer and task manager for macOS and Linux, built in <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
 
 ## Install
 
