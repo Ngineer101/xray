@@ -1,7 +1,7 @@
 #!/bin/sh
 # Minimalist installer for xray (macOS Apple Silicon & Linux x86_64/arm64).
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Ngineer101/xray/main/install.sh | sh
+#   curl -fsSL https://xray.minimalizt.dev/install.sh | sh
 # Options:
 #   XRAY_VERSION=v0.1.0   Install a specific release tag (default: latest)
 #   XRAY_REPO=owner/repo  Override GitHub repo (default: Ngineer101/xray)
