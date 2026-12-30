@@ -1,0 +1,112 @@
+namespace xray.model
+
+test "formatters render readable units" {
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(1536) == "1.5 KB"
+    assert format_bytes(256 * 1024 * 1024) == "256.0 MB"
+    assert format_bytes(16 * 1024 * 1024 * 1024) == "16.0 GB"
+    assert format_rate(1024 * 1024) == "1.0 MB/s"
+    assert format_pct(42.36) == "42.4%"
+    assert format_temp(543) == "54.3°C"
+    assert format_load(105) == "1.05"
+    assert format_uptime(90061) == "1d 1h 1m"
+}
+
+test "ring history keeps bounded capacity" {
+    let h = RingHistory.new(3)
+    h.push(10.0)
+    h.push(25.0)
+    h.push(15.0)
+    h.push(40.0)
+    assert h.values.len() == 3
+    assert h.values[0] == 25.0
+    assert h.values[2] == 40.0
+    assert h.max_val(10.0) == 40.0
+}
+
+test "telemetry engine computes cpu, disk, net, and process deltas" {
+    let eng = TelemetryEngine.new()
+    let s1 = xray.sys.RawSample {
+        timestamp_ns: 1_000_000_000
+        header: xray.sys.RawHeader {
+            cpu_count: 4
+            cpu_total_user: 100
+            cpu_total_sys: 50
+            cpu_total_idle: 850
+            mem_total_bytes: 16 * 1024 * 1024 * 1024
+            mem_used_bytes: 8 * 1024 * 1024 * 1024
+            disk_read_bytes: 1000
+            disk_write_bytes: 2000
+            net_rx_bytes: 5000
+            net_tx_bytes: 1000
+            clk_tck: 100
+        }
+        hostname: "devbox"
+        cpu_brand: "Test CPU"
+        os_label: "Linux"
+        cores: [xray.sys.RawCore { id: 0, active: 20, total: 100 }]
+        procs: [
+            xray.sys.RawProc { pid: 100, rss_bytes: 512 * 1024 * 1024, cpu_ticks: 10, user: "alice", name: "browser", cmdline: "browser --main" }
+        ]
+    }
+    let _ = eng.ingest(s1)
+
+    let s2 = xray.sys.RawSample {
+        timestamp_ns: 2_000_000_000
+        header: xray.sys.RawHeader {
+            cpu_count: 4
+            cpu_total_user: 140
+            cpu_total_sys: 60
+            cpu_total_idle: 900
+            mem_total_bytes: 16 * 1024 * 1024 * 1024
+            mem_used_bytes: 8 * 1024 * 1024 * 1024
+            disk_read_bytes: 1_049_576
+            disk_write_bytes: 526_288
+            net_rx_bytes: 105_000
+            net_tx_bytes: 51_000
+            clk_tck: 100
+        }
+        hostname: "devbox"
+        cpu_brand: "Test CPU"
+        os_label: "Linux"
+        cores: [xray.sys.RawCore { id: 0, active: 70, total: 200 }]
+        procs: [
+            xray.sys.RawProc { pid: 100, rss_bytes: 512 * 1024 * 1024, cpu_ticks: 35, user: "alice", name: "browser", cmdline: "browser --main" }
+        ]
+    }
+    let snap = eng.ingest(s2)
+    // Total delta = 40 user + 10 sys + 50 idle = 100 -> 50% active
+    assert snap.cpu_total_pct > 49.5 && snap.cpu_total_pct < 50.5
+    assert snap.core_pcts.len() == 1 && snap.core_pcts[0] > 49.5 && snap.core_pcts[0] < 50.5
+    assert snap.mem_pct > 49.5 && snap.mem_pct < 50.5
+    assert snap.net_rx_bps == 100_000
+    assert snap.net_tx_bps == 50_000
+    assert snap.procs.len() == 1 && snap.procs[0].cpu_pct > 24.5 && snap.procs[0].cpu_pct < 25.5
+    assert snap.high_ram_count == 1
+}
+
+test "process grouping aggregates memory and expands children" {
+    let mem_total: u64 = 16 * 1024 * 1024 * 1024
+    let procs: Vec<ProcItem> = [
+        ProcItem { pid: 10, rss_bytes: 200 * 1024 * 1024, mem_pct: 1.2, cpu_pct: 5.0, user: "alice", name: "chrome", cmdline: "chrome --type=renderer" }
+        ProcItem { pid: 11, rss_bytes: 400 * 1024 * 1024, mem_pct: 2.5, cpu_pct: 7.5, user: "alice", name: "chrome", cmdline: "chrome --browser" }
+        ProcItem { pid: 20, rss_bytes: 50 * 1024 * 1024, mem_pct: 0.3, cpu_pct: 1.0, user: "alice", name: "zsh", cmdline: "-zsh" }
+    ]
+    let exp: Set<str> = Set.new()
+    let collapsed = build_display_rows(procs, mem_total, RowFilter {}, exp)
+    assert collapsed.len() == 2
+    assert collapsed[0].name == "chrome"
+    assert collapsed[0].is_group && collapsed[0].proc_count == 2
+    assert collapsed[0].rss_bytes == 600 * 1024 * 1024
+    assert collapsed[0].is_high_ram
+
+    exp.insert("chrome")
+    let expanded = build_display_rows(procs, mem_total, RowFilter {}, exp)
+    assert expanded.len() == 4
+    assert expanded[0].expanded
+    assert expanded[1].is_child && expanded[1].pid_label == "11"
+    assert expanded[2].is_child && expanded[2].pid_label == "10"
+
+    let filtered = build_display_rows(procs, mem_total, RowFilter { query: "zsh" }, exp)
+    assert filtered.len() == 1 && filtered[0].name == "zsh"
+}

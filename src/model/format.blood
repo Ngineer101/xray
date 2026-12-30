@@ -1,0 +1,123 @@
+namespace xray.model
+
+priv fn format_scaled_1dp(num: u64, unit_div: u64, suffix: str) -> str {
+    let scaled = (num * 10 + unit_div / 2) / unit_div
+    let whole = scaled / 10
+    let frac = scaled % 10
+    "${whole}.${frac} ${suffix}"
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    let tib: u64 = gib * 1024
+    if bytes >= tib {
+        format_scaled_1dp(bytes, tib, "TB")
+    } else if bytes >= gib {
+        format_scaled_1dp(bytes, gib, "GB")
+    } else if bytes >= mib {
+        format_scaled_1dp(bytes, mib, "MB")
+    } else if bytes >= kib {
+        format_scaled_1dp(bytes, kib, "KB")
+    } else {
+        "${bytes} B"
+    }
+}
+
+pub fn format_bytes_compact(bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if bytes >= gib {
+        let scaled = (bytes * 10 + gib / 2) / gib
+        "${scaled / 10}.${scaled % 10}G"
+    } else if bytes >= mib {
+        let whole = (bytes + mib / 2) / mib
+        "${whole}M"
+    } else if bytes >= kib {
+        let whole = (bytes + kib / 2) / kib
+        "${whole}K"
+    } else {
+        "${bytes}B"
+    }
+}
+
+pub fn format_rate(bytes_per_sec: u64) -> str {
+    "${format_bytes(bytes_per_sec)}/s"
+}
+
+pub fn format_pct(pct: f32) -> str {
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 999.9 { 999.9 } else { pct }
+    let x10 = (clamped * 10.0 + 0.5).to_u64()
+    "${x10 / 10}.${x10 % 10}%"
+}
+
+pub fn format_pct_int(pct: f32) -> str {
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    let whole = (clamped + 0.5).to_u64()
+    "${whole}%"
+}
+
+pub fn format_temp(temp_c_x10: u32) -> str {
+    let whole = temp_c_x10 / 10
+    let frac = temp_c_x10 % 10
+    "${whole}.${frac}°C"
+}
+
+pub fn format_load(val_x100: u32) -> str {
+    let whole = val_x100 / 100
+    let frac = val_x100 % 100
+    if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+pub fn format_uptime(secs: u64) -> str {
+    let days = secs / 86400
+    let rem_d = secs % 86400
+    let hours = rem_d / 3600
+    let mins = (rem_d % 3600) / 60
+    if days > 0 {
+        "${days}d ${hours}h ${mins}m"
+    } else if hours > 0 {
+        "${hours}h ${mins}m"
+    } else {
+        "${mins}m"
+    }
+}
+
+pub fn format_battery_state(state: u32) -> str {
+    if state == 1 {
+        "Charging"
+    } else if state == 2 {
+        "Discharging"
+    } else if state == 3 {
+        "Full"
+    } else if state == 4 {
+        "AC Power"
+    } else {
+        "Unknown"
+    }
+}
+
+pub fn format_mins(mins: u32) -> str {
+    if mins == 0 { return "" }
+    let h = mins / 60
+    let m = mins % 60
+    if h > 0 {
+        "${h}h ${m}m left"
+    } else {
+        "${m}m left"
+    }
+}
+
+pub fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 3 { return s[0..s.floor_char_boundary(max_bytes)] }
+    let cut = s.floor_char_boundary(max_bytes - 1)
+    let prefix: view str = s[0..cut]
+    "${prefix}…"
+}
