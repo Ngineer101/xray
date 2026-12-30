@@ -1,58 +1,28 @@
 (() => {
-  const INSTALL_CMD = "curl -fsSL https://xray.minimalizt.dev/install.sh | sh";
-
-  // 1. Copy install CTA
-  const copyBtn = document.getElementById("copy-btn");
-  const copyLabel = document.getElementById("copy-label");
-  copyBtn.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(INSTALL_CMD);
-      copyLabel.textContent = "Copied";
-      setTimeout(() => (copyLabel.textContent = "Copy"), 1800);
-    } catch (_) {
-      const range = document.createRange();
-      range.selectNodeContents(document.getElementById("install-cmd"));
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-  });
-
-  // 2. OS platform switcher + inline install.sh inspector
-  const osNote = document.getElementById("os-note");
-  const osNotes = {
-    macos: 'Apple Silicon · installs <code>~/.local/bin/xray</code> + <code>~/Applications/xray.app</code>',
-    linux: 'x86_64 &amp; arm64 · installs <code>~/.local/bin/xray</code> + <code>xray.desktop</code> + bundled <code>wgpu-native</code>',
-  };
-  document.querySelectorAll(".os-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".os-btn").forEach((b) => b.setAttribute("aria-pressed", "false"));
-      btn.setAttribute("aria-pressed", "true");
-      osNote.innerHTML = osNotes[btn.dataset.os];
+  // 1. Copy buttons (hero + how-to sheet + bottom CTA)
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const text = btn.dataset.copy;
+      const labelEl = btn.querySelector("span") || btn;
+      const orig = labelEl.textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        labelEl.textContent = "Copied";
+        setTimeout(() => (labelEl.textContent = orig), 1600);
+      } catch (_) {
+        const code = btn.parentElement && btn.parentElement.querySelector("code");
+        if (code) {
+          const range = document.createRange();
+          range.selectNodeContents(code);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
     });
   });
 
-  const inspectBtn = document.getElementById("inspect-btn");
-  const drawer = document.getElementById("script-drawer");
-  const scriptCode = document.getElementById("script-code");
-  let scriptLoaded = false;
-  inspectBtn.addEventListener("click", async () => {
-    const opening = !drawer.classList.contains("open");
-    drawer.classList.toggle("open", opening);
-    drawer.setAttribute("aria-hidden", String(!opening));
-    inspectBtn.textContent = opening ? "Hide install.sh" : "Inspect install.sh";
-    if (opening && !scriptLoaded) {
-      try {
-        const r = await fetch("/install.sh");
-        scriptCode.textContent = await r.text();
-        scriptLoaded = true;
-      } catch (_) {
-        scriptCode.textContent = "# Could not load /install.sh preview; open Raw link above.";
-      }
-    }
-  });
-
-  // 3. Bento card subtle cursor light
+  // 2. Bento card subtle cursor light
   document.querySelectorAll(".bento-card").forEach((card) => {
     card.addEventListener("mousemove", (e) => {
       const rect = card.getBoundingClientRect();
