@@ -13,16 +13,17 @@ priv fn draw_rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, 
     c.line(pt(x, y + h), pt(x, y), st)
 }
 
-/// Brand pulse waveform icon (`xray`)
+/// Brand pulse waveform icon (`xray` Option A — Pulse Line)
 pub fn icon_pulse<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
         let s = size / 24.0
         let st = ui.canvas.StrokeStyle { width: 1.75, ink }
         c.line(pt(2.0 * s, 12.0 * s), pt(6.0 * s, 12.0 * s), st)
         c.line(pt(6.0 * s, 12.0 * s), pt(9.0 * s, 4.0 * s), st)
-        c.line(pt(9.0 * s, 4.0 * s), pt(15.0 * s, 20.0 * s), st)
-        c.line(pt(15.0 * s, 20.0 * s), pt(18.0 * s, 12.0 * s), st)
-        c.line(pt(18.0 * s, 12.0 * s), pt(22.0 * s, 12.0 * s), st)
+        c.line(pt(9.0 * s, 4.0 * s), pt(14.0 * s, 20.0 * s), st)
+        c.line(pt(14.0 * s, 20.0 * s), pt(17.0 * s, 9.0 * s), st)
+        c.line(pt(17.0 * s, 9.0 * s), pt(19.0 * s, 12.0 * s), st)
+        c.line(pt(19.0 * s, 12.0 * s), pt(22.0 * s, 12.0 * s), st)
     })
 }
 
