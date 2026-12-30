@@ -1,0 +1,9 @@
+.blood/
+/xray
+/xray-dev
+*.o
+*.d
+*.a
+*.so
+*.dylib
+/vendor/
