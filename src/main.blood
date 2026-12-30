@@ -1,0 +1,31 @@
+namespace xray
+
+pub fn main() -> u8 {
+    provide { xray.sys.XraySys, xray.sys.SystemProbe.Live, ui.WindowHost } {
+        let state = xray.ui.init_state()
+        let r = ui.app.Runner.open<ui.app.Main, xray.ui.Msg>()
+        defer r.close()
+        let opened = false
+        while r.next(
+            mut state,
+            { _s, mut sh =>
+                sh.window_with(ui.app.MAIN, "xray — Resource Monitor", ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.Size { w: 1140.0, h: 760.0 }
+                        min: .Some(ui.Size { w: 880.0, h: 580.0 })
+                    }
+                    theme: .Dark
+                    capacity: 4096u64
+                })
+                sh.every("sample", std.time.millis(xray.ui.REFRESH_MS), .Tick)
+            },
+            { _wid, s, mut v => xray.ui.draw_app(s, mut v) },
+            { mut s, move msg, mut cmds => xray.ui.handle_msg(mut s, move msg, mut cmds) },
+        ) {
+            if !opened && r.is_open(ui.app.MAIN) {
+                opened = true
+            }
+        }
+        if !opened && r.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+    }
+}

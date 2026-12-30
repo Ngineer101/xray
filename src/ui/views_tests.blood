@@ -1,0 +1,122 @@
+namespace xray.ui
+
+priv layer FakeProbe: xray.sys.SystemProbe {
+    fn sample() -> xray.sys.RawSample {
+        xray.sys.RawSample {
+            timestamp_ns: 2_000_000_000
+            header: xray.sys.RawHeader {
+                uptime_secs: 93_600
+                load_1m_x100: 145
+                load_5m_x100: 120
+                load_15m_x100: 98
+                cpu_count: 8
+                cpu_total_user: 400
+                cpu_total_sys: 100
+                cpu_total_idle: 1500
+                mem_total_bytes: 32 * 1024 * 1024 * 1024
+                mem_used_bytes: 18 * 1024 * 1024 * 1024
+                mem_cached_bytes: 6 * 1024 * 1024 * 1024
+                mem_available_bytes: 14 * 1024 * 1024 * 1024
+                swap_total_bytes: 8 * 1024 * 1024 * 1024
+                swap_used_bytes: 512 * 1024 * 1024
+                disk_read_bytes: 10_000_000
+                disk_write_bytes: 5_000_000
+                net_rx_bytes: 20_000_000
+                net_tx_bytes: 4_000_000
+                battery_present: 1
+                battery_pct_x10: 840
+                battery_state: 2
+                battery_power_mw: 12500
+                battery_mins_left: 245
+                os_kind: 1
+                clk_tck: 100
+                proc_total_count: 3
+            }
+            hostname: "workstation"
+            cpu_brand: "Apple M3 Max"
+            os_label: "macOS"
+            cores: [
+                xray.sys.RawCore { id: 0, active: 50, total: 100 }
+                xray.sys.RawCore { id: 1, active: 25, total: 100 }
+                xray.sys.RawCore { id: 2, active: 80, total: 100 }
+                xray.sys.RawCore { id: 3, active: 10, total: 100 }
+            ]
+            disks: [
+                xray.sys.RawDisk { mount: "/", device: "/dev/disk3s1", fstype: "apfs", total_bytes: 1_000_000_000_000, used_bytes: 420_000_000_000, avail_bytes: 580_000_000_000 }
+            ]
+            nets: [
+                xray.sys.RawNet { iface: "en0", rx_bytes: 20_000_000, tx_bytes: 4_000_000, is_up: true }
+            ]
+            gpus: [
+                xray.sys.RawGpu { name: "Apple M3 Max GPU", util_pct: 34, vram_used_bytes: 4 * 1024 * 1024 * 1024, vram_total_bytes: 16 * 1024 * 1024 * 1024, temp_c_x10: 540 }
+            ]
+            thermals: [
+                xray.sys.RawThermal { label: "CPU Package", temp_c_x10: 615 }
+                xray.sys.RawThermal { label: "GPU Die", temp_c_x10: 540 }
+            ]
+            procs: [
+                xray.sys.RawProc { pid: 1001, ppid: 1, uid: 501, rss_bytes: 1_200_000_000, cpu_ticks: 400, state: "R", user: "dev", name: "chrome", cmdline: "/Applications/Chrome --main" }
+                xray.sys.RawProc { pid: 1002, ppid: 1001, uid: 501, rss_bytes: 800_000_000, cpu_ticks: 200, state: "S", user: "dev", name: "chrome", cmdline: "/Applications/Chrome --type=renderer" }
+                xray.sys.RawProc { pid: 2005, ppid: 1, uid: 0, rss_bytes: 40_000_000, cpu_ticks: 10, state: "S", user: "root", name: "daemon", cmdline: "/usr/sbin/daemon" }
+            ]
+        }
+    }
+
+    fn kill_pid(pid: i32) -> xray.sys.SignalOutcome {
+        if pid == 2005 { .PermissionDenied } else { .Ok }
+    }
+}
+
+priv fn step_draw(s: AppState, mut v: ui.View<Msg>) {
+    draw_app(s, mut v)
+}
+
+test "ui renders overview, hardware tab, and kill confirmation modal cleanly" {
+    provide { FakeProbe } {
+        let s = init_state()
+        assert s.rows.len() == 2
+        assert s.rows[0].name == "chrome" && s.rows[0].is_group && s.rows[0].proc_count == 2
+
+        // Build overview view tree
+        let v = ui.View.new<Msg>(4096, 1140.0, 760.0)
+        v.begin()
+        step_draw(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > 40
+
+        // Select chrome group and open kill modal
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SelectRow { row_key: "g:chrome" }, mut cmds)
+        assert s.selected_key is .Some(_)
+        handle_msg(mut s, .RequestKill, mut cmds)
+        assert s.pending_kill is .Some(_)
+
+        v.begin()
+        step_draw(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > 50
+
+        // Confirm kill -> sends SIGKILL to both chrome PIDs & sets success toast
+        handle_msg(mut s, .ConfirmKill, mut cmds)
+        assert s.pending_kill is .None
+        assert s.toast is .Some(t) && !t.is_error
+
+        // Switch to Hardware tab and render full sensors view
+        handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+        v.begin()
+        step_draw(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > 30
+    }
+}
+
+test "permission denied kill reports error toast" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SelectRow { row_key: "p:2005" }, mut cmds)
+        handle_msg(mut s, .RequestKill, mut cmds)
+        handle_msg(mut s, .ConfirmKill, mut cmds)
+        assert s.toast is .Some(t) && t.is_error
+    }
+}

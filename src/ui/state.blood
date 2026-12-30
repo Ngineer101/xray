@@ -1,0 +1,232 @@
+namespace xray.ui
+
+pub const REFRESH_MS: i64 = 5000
+
+@derive(Copy, Eq)
+pub enum ViewTab {
+    Overview
+    Hardware
+}
+
+pub struct PendingKill {
+    pub name: str = ""
+    pub pids: Vec<i32> = []
+    pub rss_bytes: u64 = 0
+}
+
+pub struct Toast {
+    pub message: str = ""
+    pub is_error: bool = false
+    pub ttl: u8 = 0
+}
+
+pub enum Msg {
+    Tick
+    SetTab { tab: ViewTab }
+    SetQuery { text: str }
+    ClearQuery
+    ToggleGrouped
+    ToggleHighRam
+    SetSort { key: xray.model.SortKey }
+    SelectRow { row_key: str }
+    ToggleExpand { group_name: str }
+    ClearSelection
+    RequestKill
+    ConfirmKill
+    CancelKill
+    DismissToast
+}
+
+pub struct AppState {
+    pub engine: xray.model.TelemetryEngine = xray.model.TelemetryEngine {}
+    pub snap: xray.model.Snapshot = xray.model.Snapshot {}
+    pub rows: Vec<xray.model.DisplayRow> = []
+    pub tab: ViewTab = .Overview
+    pub query: str = ""
+    pub grouped: bool = true
+    pub high_ram_only: bool = false
+    pub sort_key: xray.model.SortKey = .Memory
+    pub sort_desc: bool = true
+    pub expanded_groups: Set<str> = Set.new()
+    pub selected_key: Option<str> = .None
+    pub pending_kill: Option<PendingKill> = .None
+    pub toast: Option<Toast> = .None
+}
+
+pub fn rebuild_rows(mut s: AppState) {
+    s.rows = xray.model.build_display_rows(
+        s.snap.procs,
+        s.snap.mem_total_bytes,
+        xray.model.RowFilter {
+            query: s.query.clone()
+            grouped: s.grouped
+            high_ram_only: s.high_ram_only
+            sort_key: s.sort_key
+            sort_desc: s.sort_desc
+        },
+        s.expanded_groups,
+    )
+    if s.selected_key is .Some(sel) {
+        let found = for i in 0..s.rows.len() {
+            if s.rows[i].row_key == sel {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { s.selected_key = .None }
+    }
+}
+
+pub fn sample_now(mut s: AppState) needs { xray.sys.SystemProbe } {
+    let raw = xray.sys.SystemProbe.sample()
+    s.snap = s.engine.ingest(raw)
+    rebuild_rows(mut s)
+}
+
+pub fn init_state() -> AppState needs { xray.sys.SystemProbe } {
+    let s = AppState { engine: xray.model.TelemetryEngine.new() }
+    sample_now(mut s)
+    s
+}
+
+pub fn find_selected_row(s: AppState) -> Option<xray.model.DisplayRow> {
+    if s.selected_key is .Some(sel) {
+        for i in 0..s.rows.len() {
+            if s.rows[i].row_key == sel {
+                return .Some(s.rows[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn execute_pending_kill(mut s: AppState, pk: PendingKill) needs { xray.sys.SystemProbe } {
+    let ok_count: u64 = 0
+    let denied_count: u64 = 0
+    let gone_count: u64 = 0
+    let fail_count: u64 = 0
+    for i in 0..pk.pids.len() {
+        let res = xray.sys.SystemProbe.kill_pid(pk.pids[i])
+        match res {
+            .Ok => ok_count += 1
+            .PermissionDenied => denied_count += 1
+            .NotFound => gone_count += 1
+            .InvalidTarget | .Failed { .. } => fail_count += 1
+        }
+    }
+    let ram = xray.model.format_bytes(pk.rss_bytes)
+    if ok_count > 0 && denied_count == 0 && fail_count == 0 {
+        let noun = if ok_count == 1 { "process" } else { "processes" }
+        s.toast = .Some(Toast {
+            message: "Killed ${pk.name} (${ok_count} ${noun}, ~${ram} freed)"
+            is_error: false
+            ttl: 5
+        })
+    } else if denied_count > 0 {
+        s.toast = .Some(Toast {
+            message: "Permission denied for ${pk.name} (${denied_count} protected; run with elevated privileges)"
+            is_error: true
+            ttl: 6
+        })
+    } else if gone_count > 0 && ok_count == 0 {
+        s.toast = .Some(Toast {
+            message: "${pk.name} had already exited"
+            is_error: false
+            ttl: 4
+        })
+    } else {
+        s.toast = .Some(Toast {
+            message: "Could not kill ${pk.name} (protected or invalid PID)"
+            is_error: true
+            ttl: 5
+        })
+    }
+    sample_now(mut s)
+}
+
+pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { xray.sys.SystemProbe } {
+    match move msg {
+        .Tick => {
+            if std.mem.replace(mut s.toast, .None) is .Some(t) {
+                if t.ttl > 1 {
+                    s.toast = .Some(Toast { message: move t.message, is_error: t.is_error, ttl: t.ttl - 1 })
+                }
+            }
+            sample_now(mut s)
+        }
+        .SetTab { tab } => {
+            s.tab = tab
+        }
+        .SetQuery { text } => {
+            s.query = move text
+            rebuild_rows(mut s)
+        }
+        .ClearQuery => {
+            s.query = ""
+            rebuild_rows(mut s)
+        }
+        .ToggleGrouped => {
+            s.grouped = !s.grouped
+            rebuild_rows(mut s)
+        }
+        .ToggleHighRam => {
+            s.high_ram_only = !s.high_ram_only
+            rebuild_rows(mut s)
+        }
+        .SetSort { key } => {
+            if s.sort_key == key {
+                s.sort_desc = !s.sort_desc
+            } else {
+                s.sort_key = key
+                s.sort_desc = match key {
+                    .Name | .Pid => false
+                    .Memory | .Cpu => true
+                }
+            }
+            rebuild_rows(mut s)
+        }
+        .SelectRow { row_key } => {
+            if s.selected_key is .Some(cur) && cur == row_key {
+                s.selected_key = .None
+            } else {
+                s.selected_key = .Some(move row_key)
+            }
+        }
+        .ToggleExpand { group_name } => {
+            if s.expanded_groups.contains(group_name) {
+                let _ = s.expanded_groups.remove(group_name)
+            } else {
+                let _ = s.expanded_groups.insert(move group_name)
+            }
+            rebuild_rows(mut s)
+        }
+        .ClearSelection => {
+            if s.pending_kill is .Some(_) {
+                s.pending_kill = .None
+            } else {
+                s.selected_key = .None
+            }
+        }
+        .RequestKill => {
+            if find_selected_row(s) is .Some(row) {
+                s.pending_kill = .Some(PendingKill {
+                    name: row.name
+                    pids: row.target_pids
+                    rss_bytes: row.rss_bytes
+                })
+            }
+        }
+        .ConfirmKill => {
+            if std.mem.replace(mut s.pending_kill, .None) is .Some(pk) {
+                execute_pending_kill(mut s, pk)
+            }
+        }
+        .CancelKill => {
+            s.pending_kill = .None
+        }
+        .DismissToast => {
+            s.toast = .None
+        }
+    }
+}
