@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>xray — Minimalist Resource Monitor for macOS &amp; Linux</title>
-  <meta name="description" content="A minimalist dark native resource viewer and task manager for macOS and Linux. Inspect CPU, memory, disk, network, GPU, battery, and thermals — and kill RAM hogs cleanly." />
+  <meta name="description" content="A calm, minimalist desktop monitor for macOS and Linux. Track CPU, memory, disk, network, GPU, battery, and thermals in one place — and stop runaway apps cleanly." />
   <meta property="og:title" content="xray — Minimalist Resource Monitor for macOS &amp; Linux" />
-  <meta property="og:description" content="See every system resource at a glance and kill RAM-hungry tasks cleanly. Native Metal &amp; Vulkan desktop app written in Blood." />
+  <meta property="og:description" content="See every system resource at a glance and stop runaway RAM hogs cleanly. Native desktop monitor for macOS and Linux." />
   <meta property="og:image" content="https://xray.minimalizt.dev/screenshots/overview.png" />
   <meta property="og:url" content="https://xray.minimalizt.dev" />
   <meta name="theme-color" content="#0A0B0E" />
@@ -25,8 +25,8 @@
         <span>xray</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#preview">Live Demo</a>
-        <a href="#architecture">Architecture</a>
+        <a href="#preview">Preview</a>
+        <a href="#features">Features</a>
         <a href="#how-to">Install</a>
         <a class="nav-gh" href="https://github.com/Ngineer101/xray" target="_blank" rel="noreferrer">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.69 1.25 3.34.95.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
@@ -42,7 +42,7 @@
         <h1>See every resource.<br />Kill what's eating RAM.</h1>
 
         <p class="lead">
-          A native, monochrome dark resource monitor for macOS and Linux. Inspect CPU, memory, disk, network, GPU, battery, and thermals — without Electron bloat.
+          A calm, minimalist desktop monitor for macOS and Linux. Track CPU, memory, disk, network, GPU, battery, and thermals in one place — and stop runaway apps cleanly.
         </p>
 
         <div class="install-wrap">
@@ -306,108 +306,106 @@
     </section>
   </div>
 
-  <!-- HARD NUMBERS STRIP -->
+  <!-- HIGHLIGHTS STRIP -->
   <section class="stats-strip">
     <div class="wrap">
       <div class="stats-grid reveal">
         <div class="stat-item">
           <div class="stat-num tnum">1.1<span> MB</span></div>
-          <div class="stat-desc">Native macOS arm64 release archive</div>
+          <div class="stat-desc">Tiny native desktop download</div>
         </div>
         <div class="stat-item">
-          <div class="stat-num tnum">~2<span> ms</span></div>
-          <div class="stat-desc">Full OS snapshot via direct C probes</div>
+          <div class="stat-num tnum">7</div>
+          <div class="stat-desc">Live views, from CPU to thermals</div>
         </div>
         <div class="stat-item">
-          <div class="stat-num tnum">0<span> MB</span></div>
-          <div class="stat-desc">Electron runtime or GC heap bloat</div>
+          <div class="stat-num tnum">1<span> click</span></div>
+          <div class="stat-desc">Stop an entire app and its helpers</div>
         </div>
         <div class="stat-item">
           <div class="stat-num tnum">5<span>s</span></div>
-          <div class="stat-desc">Calm refresh cadence, flat RAM</div>
+          <div class="stat-desc">Calm auto-refresh, flat memory</div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- ASYMMETRIC BENTO ARCHITECTURE SECTION -->
-  <section class="section" id="architecture">
+  <!-- FEATURES BENTO SECTION -->
+  <section class="section" id="features">
     <div class="wrap">
       <div class="section-head reveal">
-        <h2>Engineered to stay out of the way.</h2>
-        <p>A system monitor shouldn't be the top row in its own process table. Every layer of xray is native, bounded, and direct.</p>
+        <h2>Everything you need to keep your machine fast.</h2>
+        <p>No crowded tabs, no noisy charts, no guesswork. Just clear answers when your fans spin up.</p>
       </div>
 
       <div class="bento">
-        <!-- Wide 1: Footprint comparison -->
+        <!-- Wide 1: Grouped App Explorer -->
         <article class="bento-card span-7 reveal">
           <div class="bento-copy">
-            <h3>Native footprint, not another browser window</h3>
-            <p>Compiled directly to native Metal (macOS) and Wayland/X11 + Vulkan (Linux) with deterministic Blood memory ownership. No V8, no Chromium, no GC pauses.</p>
-          </div>
-          <div class="bento-visual tnum">
-            <div class="cmp-row">
-              <div class="cmp-label"><span><strong style="color:var(--ink-primary);">xray</strong> (macOS release)</span><span style="color:var(--accent-ice);">1.1 MB</span></div>
-              <div class="cmp-track"><div class="cmp-fill-xray"></div></div>
-            </div>
-            <div class="cmp-row">
-              <div class="cmp-label"><span style="color:var(--ink-secondary);">Typical Electron system monitor</span><span style="color:var(--ink-muted);">180+ MB</span></div>
-              <div class="cmp-track"><div class="cmp-fill-electron"></div></div>
-            </div>
-          </div>
-        </article>
-
-        <!-- Narrow 2: Direct SIGKILL & Guards -->
-        <article class="bento-card span-5 reveal">
-          <div class="bento-copy">
-            <h3>Direct SIGKILL, guarded by default</h3>
-            <p>When you manually kill a task, you want it gone immediately — with hard C-level guardrails against accidents.</p>
-          </div>
-          <div class="bento-visual">
-            <div class="guard-list">
-              <div class="guard-row"><span>PID &le; 1 (init / launchd)</span><span class="guard-tag">Refused</span></div>
-              <div class="guard-row"><span>Self-PID protection</span><span class="guard-tag">Refused</span></div>
-              <div class="guard-row"><span>Selected app / group</span><span class="guard-tag danger">Confirm → SIGKILL</span></div>
-            </div>
-          </div>
-        </article>
-
-        <!-- Narrow 3: Direct OS Probes -->
-        <article class="bento-card span-5 reveal">
-          <div class="bento-copy">
-            <h3>Zero subprocess spawns</h3>
-            <p>No shelling out to <code>ps</code>, <code>top</code>, or <code>df</code> every tick. One C FFI shim reads kernel counters directly on both platforms.</p>
-          </div>
-          <div class="bento-visual">
-            <div class="pipe-flow">
-              <span class="pipe-node">/proc · Mach · IOKit</span>
-              <span class="pipe-arrow">→</span>
-              <span class="pipe-node">C FFI</span>
-              <span class="pipe-arrow">→</span>
-              <span class="pipe-node accent">Blood UI</span>
-            </div>
-            <div style="font-size:11.5px;color:var(--ink-muted);" class="tnum">60-sample bounded ring buffers · ~1.7 KB history total</div>
-          </div>
-        </article>
-
-        <!-- Wide 4: Grouped App Explorer -->
-        <article class="bento-card span-7 reveal">
-          <div class="bento-copy">
-            <h3>See what an app actually costs</h3>
-            <p>Modern apps hide behind dozens of helper processes. xray groups instances by executable name so Chrome, VS Code, and language servers show their real combined RAM — and can be expanded or killed as one unit.</p>
+            <h3>See what an app actually uses</h3>
+            <p>Browsers, editors, and dev tools spread memory across dozens of background helpers. xray rolls them into one row so you see the true total — and can expand or stop the whole app at once.</p>
           </div>
           <div class="bento-visual tnum" style="gap:7px;">
             <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:8px;background:var(--accent-ice-bg);border:1px solid var(--accent-ice-border);font-size:12px;">
-              <span>▾ <strong>chrome</strong> <span style="color:var(--ink-muted);">· 8 procs</span></span>
+              <span>▾ <strong>chrome</strong> <span style="color:var(--ink-muted);">· 8 tasks</span></span>
               <span style="color:var(--accent-danger-text);font-weight:600;">3.8 GB · 11.9%</span>
             </div>
             <div style="display:flex;justify-content:space-between;padding:5px 10px 5px 24px;border-radius:6px;background:var(--bg-elevated);font-size:11.5px;color:var(--ink-secondary);">
-              <span>--type=renderer · PID 4821</span>
+              <span>Tab renderer · PID 4821</span>
               <span style="color:var(--accent-danger-text);">1.4 GB</span>
             </div>
             <div style="display:flex;justify-content:space-between;padding:5px 10px 5px 24px;border-radius:6px;background:var(--bg-elevated);font-size:11.5px;color:var(--ink-secondary);">
-              <span>--type=gpu-process · PID 4712</span>
+              <span>GPU helper · PID 4712</span>
               <span style="color:var(--accent-danger-text);">920 MB</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Narrow 2: Safe Force-Quit -->
+        <article class="bento-card span-5 reveal">
+          <div class="bento-copy">
+            <h3>Stop frozen apps immediately</h3>
+            <p>When a task hangs or eats gigabytes of RAM, force-quit it in one confirmation — with built-in safeguards so critical system processes stay untouched.</p>
+          </div>
+          <div class="bento-visual">
+            <div class="guard-list">
+              <div class="guard-row"><span>Core OS &amp; system tasks</span><span class="guard-tag">Protected</span></div>
+              <div class="guard-row"><span>xray itself</span><span class="guard-tag">Protected</span></div>
+              <div class="guard-row"><span>Selected app or group</span><span class="guard-tag danger">Confirm → Kill</span></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Narrow 3: Hardware & Sensors -->
+        <article class="bento-card span-5 reveal">
+          <div class="bento-copy">
+            <h3>Every sensor, one click away</h3>
+            <p>Switch to Hardware to check per-core CPU load, drive space, active network interfaces, GPU usage, battery health, and temperatures.</p>
+          </div>
+          <div class="bento-visual">
+            <div class="sensor-pills tnum">
+              <div class="sensor-pill"><span>CPU</span><strong>16 cores</strong></div>
+              <div class="sensor-pill"><span>Storage</span><strong>2 drives</strong></div>
+              <div class="sensor-pill"><span>GPU</span><strong>34% · 54°C</strong></div>
+              <div class="sensor-pill"><span>Battery</span><strong>84% · 4h left</strong></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Wide 4: Lightweight Footprint -->
+        <article class="bento-card span-7 reveal">
+          <div class="bento-copy">
+            <h3>A monitor that stays out of your way</h3>
+            <p>Built as a native desktop app rather than wrapping a web browser. It launches instantly, stays quiet in the background, and barely registers in its own process list.</p>
+          </div>
+          <div class="bento-visual tnum">
+            <div class="cmp-row">
+              <div class="cmp-label"><span><strong style="color:var(--ink-primary);">xray</strong> (native desktop app)</span><span style="color:var(--accent-ice);">1.1 MB</span></div>
+              <div class="cmp-track"><div class="cmp-fill-xray"></div></div>
+            </div>
+            <div class="cmp-row">
+              <div class="cmp-label"><span style="color:var(--ink-secondary);">Typical browser-based monitor</span><span style="color:var(--ink-muted);">180+ MB</span></div>
+              <div class="cmp-track"><div class="cmp-fill-electron"></div></div>
             </div>
           </div>
         </article>
@@ -419,15 +417,15 @@
   <section class="section" id="how-to">
     <div class="wrap">
       <div class="section-head reveal">
-        <h2>Ten seconds from terminal to desktop.</h2>
-        <p>SHA-256 verified binaries for macOS (Apple Silicon) and Linux (x86_64 &amp; arm64).</p>
+        <h2>Up and running in seconds.</h2>
+        <p>One installer for macOS and Linux, with native desktop icons included.</p>
       </div>
 
       <div class="howto-sheet reveal">
         <div class="howto-row">
           <div class="howto-copy">
             <h3>Install</h3>
-            <p>Detects your platform, verifies the SHA-256 checksum, installs to <code>~/.local/bin/xray</code>, and registers the native desktop icon.</p>
+            <p>Downloads the right build for your machine, adds <code>xray</code> to your terminal, and sets up the app icon.</p>
           </div>
           <div class="cmd-box">
             <code><span class="prompt">$</span>curl -fsSL https://xray.minimalizt.dev/install.sh | sh</code>
@@ -438,7 +436,7 @@
         <div class="howto-row">
           <div class="howto-copy">
             <h3>Launch</h3>
-            <p>Run <code>xray</code> from your shell, open <code>xray.app</code> via Spotlight on macOS, or launch it from your Linux application menu.</p>
+            <p>Run <code>xray</code> in your terminal, open it via Spotlight on macOS, or pick it from your Linux application menu.</p>
           </div>
           <div class="cmd-box">
             <code><span class="prompt">$</span>xray</code>
@@ -448,8 +446,8 @@
 
         <div class="howto-row">
           <div class="howto-copy">
-            <h3>Upgrade or remove</h3>
-            <p>Re-run the installer anytime to update to the latest release, or pass <code>--uninstall</code> to cleanly remove every file it placed.</p>
+            <h3>Update or uninstall</h3>
+            <p>Re-run the installer anytime to update to the latest version, or pass <code>--uninstall</code> to remove it cleanly.</p>
           </div>
           <div class="cmd-box">
             <code><span class="prompt">$</span>curl -fsSL https://xray.minimalizt.dev/install.sh | sh -s -- --uninstall</code>
@@ -464,46 +462,64 @@
   <section class="section">
     <div class="wrap">
       <div class="bottom-cta reveal">
-        <svg class="cta-wave" viewBox="0 0 1120 260" fill="none" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="cta-wave-grad" x1="0" y1="0" x2="1" y2="0">
-              <stop offset="0%" stop-color="#7CB3D9" stop-opacity="0" />
-              <stop offset="28%" stop-color="#7CB3D9" stop-opacity="0.22" />
-              <stop offset="52%" stop-color="#D8DEE9" stop-opacity="0.34" />
-              <stop offset="76%" stop-color="#7CB3D9" stop-opacity="0.14" />
-              <stop offset="100%" stop-color="#7CB3D9" stop-opacity="0" />
-            </linearGradient>
-          </defs>
-          <path d="M0 175 H340 L392 175 L438 56 L496 222 L542 114 L574 175 H1120" stroke="url(#cta-wave-grad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-
         <div class="cta-left">
           <div class="cta-mark">
-            <img src="/xray.svg" alt="xray logo" width="38" height="38" />
+            <img src="/xray.svg" alt="xray logo" width="34" height="34" />
             <span>xray</span>
           </div>
-          <h2>Open source. Built in Blood.</h2>
-          <p>Read the direct C probes, inspect the monochrome UI, or build from source — no telemetry, no accounts, no runtime bloat.</p>
+          <h2>Take back your RAM.</h2>
+          <p>Free, open source, and native on macOS and Linux. Install in one command and see what's really slowing your machine down.</p>
           <div class="cta-actions">
-            <a class="btn-primary" href="https://github.com/Ngineer101/xray" target="_blank" rel="noreferrer">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.69 1.25 3.34.95.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+            <button class="btn-primary" type="button" data-copy="curl -fsSL https://xray.minimalizt.dev/install.sh | sh">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span>Copy install command</span>
+            </button>
+            <a class="btn-secondary" href="https://github.com/Ngineer101/xray" target="_blank" rel="noreferrer">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.69 1.25 3.34.95.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
               <span>View on GitHub</span>
             </a>
-            <a class="btn-secondary" href="https://github.com/Ngineer101/xray/releases" target="_blank" rel="noreferrer">Releases · v0.1.1</a>
           </div>
         </div>
 
-        <div class="cta-panel">
-          <div class="cta-panel-cmd">
-            <code><span class="prompt">$</span>curl -fsSL https://xray.minimalizt.dev/install.sh | sh</code>
-            <button class="cmd-copy" type="button" data-copy="curl -fsSL https://xray.minimalizt.dev/install.sh | sh">Copy</button>
+        <div class="cta-vignette" aria-hidden="true">
+          <div class="vig-head tnum">
+            <span class="vig-lbl">MEMORY RECLAIMED</span>
+            <span class="vig-delta">−3.8 GB freed</span>
           </div>
-          <dl class="cta-specs tnum">
-            <div><dt>Release</dt><dd>v0.1.1</dd></div>
-            <div><dt>Stack</dt><dd>Blood · C11 · wgpu</dd></div>
-            <div><dt>Targets</dt><dd>macOS arm64 · Linux x64 / arm64</dd></div>
-            <div><dt>Integrity</dt><dd>SHA-256 verified</dd></div>
-          </dl>
+          <div class="vig-nums tnum">
+            <span class="vig-before">14.6 GB</span>
+            <span class="vig-arrow">→</span>
+            <span class="vig-after">10.8 GB</span>
+            <span class="vig-cap">/ 32.0 GB</span>
+          </div>
+          <svg class="vig-chart" viewBox="0 0 360 88" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="vig-fill-hi" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#E56B7A" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#E56B7A" stop-opacity="0.01" />
+              </linearGradient>
+              <linearGradient id="vig-fill-ok" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#7CB3D9" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#7CB3D9" stop-opacity="0.01" />
+              </linearGradient>
+            </defs>
+            <line x1="0" y1="26" x2="360" y2="26" stroke="#22252E" stroke-dasharray="3 4" />
+            <line x1="0" y1="62" x2="360" y2="62" stroke="#22252E" stroke-dasharray="3 4" />
+            <!-- Before kill (elevated plateau) -->
+            <path d="M0,88 L0,28 L34,25 L68,26 L102,21 L136,19 L174,17 L186,18 L186,88 Z" fill="url(#vig-fill-hi)" />
+            <polyline points="0,28 34,25 68,26 102,21 136,19 174,17 186,18" fill="none" stroke="#E56B7A" stroke-width="1.8" stroke-linejoin="round" />
+            <!-- Drop event line -->
+            <line x1="186" y1="10" x2="186" y2="86" stroke="#2F3442" stroke-width="1" />
+            <!-- After kill (calm low line) -->
+            <path d="M186,88 L186,18 L198,62 L236,61 L276,63 L318,61 L360,62 L360,88 Z" fill="url(#vig-fill-ok)" />
+            <polyline points="186,18 198,62 236,61 276,63 318,61 360,62" fill="none" stroke="#7CB3D9" stroke-width="1.8" stroke-linejoin="round" />
+            <circle cx="186" cy="18" r="3.5" fill="#0A0B0E" stroke="#E56B7A" stroke-width="1.8" />
+            <circle cx="198" cy="62" r="3.5" fill="#0A0B0E" stroke="#7CB3D9" stroke-width="1.8" />
+          </svg>
+          <div class="vig-foot tnum">
+            <span>chrome · 8 tasks stopped</span>
+            <span class="vig-ok">Calm · 33.8% used</span>
+          </div>
         </div>
       </div>
     </div>
