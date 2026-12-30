@@ -218,6 +218,71 @@ pub fn is_high_ram(rss_bytes: u64, mem_pct: f32) -> bool {
     rss_bytes >= HIGH_RAM_BYTES || mem_pct >= HIGH_RAM_PCT
 }
 
+priv fn str_has_prefix(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let cut = s.floor_char_boundary(prefix.len())
+    if cut != prefix.len() { return false }
+    let head: view str = s[0..cut]
+    "${head}" == prefix
+}
+
+priv fn is_virtual_iface_name(iface: str) -> bool {
+    let low = std.text.ascii_lower_str(iface)
+    if low == "lo" || str_has_prefix(low, "lo0") { return true }
+    if str_has_prefix(low, "anpi") || str_has_prefix(low, "awdl") || str_has_prefix(low, "llw") { return true }
+    if str_has_prefix(low, "utun") || str_has_prefix(low, "bridge") || str_has_prefix(low, "gif") { return true }
+    if str_has_prefix(low, "stf") || str_has_prefix(low, "ipsec") || str_has_prefix(low, "pktap") { return true }
+    if str_has_prefix(low, "feth") || str_has_prefix(low, "vmenet") || str_has_prefix(low, "xhc") { return true }
+    if str_has_prefix(low, "ap0") || str_has_prefix(low, "ap1") || str_has_prefix(low, "veth") { return true }
+    if str_has_prefix(low, "docker") || str_has_prefix(low, "br-") || str_has_prefix(low, "virbr") { return true }
+    if str_has_prefix(low, "tun") || str_has_prefix(low, "tap") || str_has_prefix(low, "wg") { return true }
+    if str_has_prefix(low, "tailscale") || str_has_prefix(low, "cni") || str_has_prefix(low, "flannel") { return true }
+    if str_has_prefix(low, "cali") || str_has_prefix(low, "podman") { return true }
+    false
+}
+
+/// Picks the best active interface name for the summary card:
+/// prefers up physical interfaces over virtual/tunnel ones, ranking by live rate then total bytes.
+pub fn primary_net_iface(nets: Vec<NetView>) -> str {
+    let found_phys = false
+    let phys_name = ""
+    let phys_rate: u64 = 0
+    let phys_total: u64 = 0
+
+    let found_any = false
+    let any_name = ""
+    let any_rate: u64 = 0
+    let any_total: u64 = 0
+
+    for i in 0..nets.len() {
+        let n = nets[i]
+        if !n.is_up { continue }
+        let rate = n.rx_bps + n.tx_bps
+        let total = n.rx_bytes + n.tx_bytes
+        if !found_any || rate > any_rate || (rate == any_rate && total > any_total) {
+            found_any = true
+            any_name = n.iface.clone()
+            any_rate = rate
+            any_total = total
+        }
+        if !is_virtual_iface_name(n.iface) {
+            if !found_phys || rate > phys_rate || (rate == phys_rate && total > phys_total) {
+                found_phys = true
+                phys_name = n.iface.clone()
+                phys_rate = rate
+                phys_total = total
+            }
+        }
+    }
+    if found_phys {
+        phys_name
+    } else if found_any {
+        any_name
+    } else {
+        "offline"
+    }
+}
+
 pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample) -> Snapshot {
     let dt_ns: u64 = if eng.has_prev && raw.timestamp_ns > eng.prev_ts_ns {
         raw.timestamp_ns - eng.prev_ts_ns

@@ -26,13 +26,16 @@ test "parse_procs decodes process entries" {
     assert procs[0].cmdline == "/usr/bin/firefox --new-window"
 }
 
-test "live linux probe collects real system metrics" {
+test "live system probe collects complete and consistent metrics" {
     provide { XraySys, SystemProbe.Live } {
         let s = SystemProbe.sample()
         assert s.header.cpu_count >= 1
         assert s.header.mem_total_bytes > 0
-        assert s.cores.len() >= 1
+        assert s.header.mem_used_bytes > 0 && s.header.mem_used_bytes <= s.header.mem_total_bytes
+        assert s.cores.len().to_u32() == s.header.cpu_count
+        assert s.header.proc_total_count >= 1
         assert s.procs.len() >= 1
+        assert (s.procs.len() * 2).to_u32() >= s.header.proc_total_count
         assert !s.hostname.is_empty()
         // PID 1 kill must be safely refused by C guard
         assert SystemProbe.kill_pid(1) is .InvalidTarget

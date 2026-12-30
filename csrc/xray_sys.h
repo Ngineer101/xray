@@ -46,6 +46,9 @@ typedef struct XraySystemHeader {
     uint32_t reserved;
 } XraySystemHeader;
 
+/* Returned by buffer-filling functions when the caller's buffer is too small. */
+#define XRAY_SYS_OVERFLOW (-2)
+
 int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_cap);
 int64_t xray_sys_cores(uint8_t *buf, size_t cap);
 int64_t xray_sys_disks(uint8_t *buf, size_t cap);

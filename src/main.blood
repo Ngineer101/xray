@@ -15,7 +15,7 @@ pub fn main() -> u8 {
                         min: .Some(ui.Size { w: 880.0, h: 580.0 })
                     }
                     theme: .Dark
-                    capacity: 4096u64
+                    capacity: 8192u64
                 })
                 sh.every("sample", std.time.millis(xray.ui.REFRESH_MS), .Tick)
             },

@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+
+jobs:
+  verify:
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-15
+            os: macos
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+            wgpu_arch: x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI dependencies and wgpu-native
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 unzip \
+            libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev
+
+          WGPU_ZIP="wgpu-linux-${{ matrix.wgpu_arch }}-release.zip"
+          WGPU_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/${WGPU_ZIP}"
+          WGPU_DIR="${RUNNER_TEMP}/wgpu-native"
+          mkdir -p "$WGPU_DIR"
+          curl -fsSL "$WGPU_URL" -o "${RUNNER_TEMP}/${WGPU_ZIP}"
+          unzip -q "${RUNNER_TEMP}/${WGPU_ZIP}" -d "$WGPU_DIR"
+
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -R "${WGPU_DIR}/include/"* /usr/local/include/
+          sudo cp -L "${WGPU_DIR}/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
+          sudo ldconfig
+
+          cat > "${RUNNER_TEMP}/wgpu-clang" <<'EOF'
+          #!/bin/sh
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 "$@"
+          EOF
+          chmod +x "${RUNNER_TEMP}/wgpu-clang"
+          echo "BLOOD_CC=${RUNNER_TEMP}/wgpu-clang" >> "$GITHUB_ENV"
+          echo "WGPU_LIB_DIR=/usr/local/lib" >> "$GITHUB_ENV"
+
+      - name: Run C ground-truth calibration tests (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -O2 -Wall -Wextra -Werror -Icsrc csrc/xray_sys.c csrc/test_xray_sys.c \
+            -framework IOKit -framework CoreFoundation -o "${RUNNER_TEMP}/test_xray_sys"
+          "${RUNNER_TEMP}/test_xray_sys"
+
+      - name: Run C ground-truth calibration tests (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang-19 -O2 -Wall -Wextra -Werror -Icsrc csrc/xray_sys.c csrc/test_xray_sys.c \
+            -ldl -o "${RUNNER_TEMP}/test_xray_sys"
+          "${RUNNER_TEMP}/test_xray_sys"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "${RUNNER_TEMP}/blood-install.sh"
+          sh "${RUNNER_TEMP}/blood-install.sh" --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Lock, check, test, and lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg lock
+          blood check src/
+          blood test src/
+          blood lint src/

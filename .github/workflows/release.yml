@@ -86,6 +86,24 @@ jobs:
           echo "BLOOD_CC=${RUNNER_TEMP}/wgpu-clang" >> "$GITHUB_ENV"
           echo "WGPU_LIB_DIR=/usr/local/lib" >> "$GITHUB_ENV"
 
+      - name: Run C ground-truth calibration tests (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -O2 -Wall -Wextra -Werror -Icsrc csrc/xray_sys.c csrc/test_xray_sys.c \
+            -framework IOKit -framework CoreFoundation -o "${RUNNER_TEMP}/test_xray_sys"
+          "${RUNNER_TEMP}/test_xray_sys"
+
+      - name: Run C ground-truth calibration tests (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang-19 -O2 -Wall -Wextra -Werror -Icsrc csrc/xray_sys.c csrc/test_xray_sys.c \
+            -ldl -o "${RUNNER_TEMP}/test_xray_sys"
+          "${RUNNER_TEMP}/test_xray_sys"
+
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
         run: |

@@ -78,7 +78,7 @@ test "ui renders overview, hardware tab, and kill confirmation modal cleanly" {
         assert s.rows[0].name == "chrome" && s.rows[0].is_group && s.rows[0].proc_count == 2
 
         // Build overview view tree
-        let v = ui.View.new<Msg>(4096, 1140.0, 760.0)
+        let v = ui.View.new<Msg>(8192, 1140.0, 760.0)
         v.begin()
         step_draw(s, mut v)
         v.finish_build()
@@ -119,4 +119,11 @@ test "permission denied kill reports error toast" {
         handle_msg(mut s, .ConfirmKill, mut cmds)
         assert s.toast is .Some(t) && t.is_error
     }
+}
+
+test "sort_footer_label names the active sort column and direction" {
+    assert sort_footer_label(.Memory, true) == "Sorted by RAM ↓"
+    assert sort_footer_label(.Cpu, false) == "Sorted by CPU ↑"
+    assert sort_footer_label(.Name, false) == "Sorted by Name ↑"
+    assert sort_footer_label(.Pid, true) == "Sorted by PID ↓"
 }

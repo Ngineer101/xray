@@ -31,17 +31,20 @@
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/storage/IOBlockStorageDriver.h>
-#include <ifaddrs.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
+#include <mach/mach_time.h>
 #include <mach/processor_info.h>
 #include <mach/vm_map.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/route.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/proc_info.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #endif
@@ -52,16 +55,22 @@ typedef struct {
     uint8_t *buf;
     size_t cap;
     size_t len;
+    bool overflow;
 } OutBuf;
 
 static void out_init(OutBuf *o, uint8_t *buf, size_t cap) {
     o->buf = buf;
     o->cap = cap;
     o->len = 0;
+    o->overflow = false;
 }
 
 static bool out_append_mem(OutBuf *o, const char *s, size_t n) {
-    if (!o->buf || o->len + n > o->cap) return false;
+    if (o->overflow) return false;
+    if (!o->buf || o->len + n > o->cap) {
+        o->overflow = true;
+        return false;
+    }
     memcpy(o->buf + o->len, s, n);
     o->len += n;
     return true;
@@ -80,15 +89,27 @@ static bool out_append_clean(OutBuf *o, const char *s, size_t max_len) {
 }
 
 static bool out_printf(OutBuf *o, const char *fmt, ...) {
-    if (!o->buf || o->len >= o->cap) return false;
+    if (o->overflow) return false;
+    if (!o->buf || o->len >= o->cap) {
+        o->overflow = true;
+        return false;
+    }
     size_t avail = o->cap - o->len;
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf((char *)(o->buf + o->len), avail, fmt, ap);
     va_end(ap);
-    if (n < 0 || (size_t)n >= avail) return false;
+    if (n < 0 || (size_t)n >= avail) {
+        o->overflow = true;
+        return false;
+    }
     o->len += (size_t)n;
     return true;
+}
+
+static int64_t out_finish(const OutBuf *o) {
+    if (o->overflow) return XRAY_SYS_OVERFLOW;
+    return (int64_t)o->len;
 }
 
 /* ---- Small UID -> username cache ---- */
@@ -212,11 +233,30 @@ static void linux_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
     fclose(f);
 }
 
+static bool linux_is_virtual_iface(const char *name) {
+    return strcmp(name, "lo") == 0 ||
+           strncmp(name, "veth", 4) == 0 ||
+           strncmp(name, "docker", 6) == 0 ||
+           strncmp(name, "br-", 3) == 0 ||
+           strncmp(name, "virbr", 5) == 0 ||
+           strncmp(name, "tun", 3) == 0 ||
+           strncmp(name, "tap", 3) == 0 ||
+           strncmp(name, "wg", 2) == 0 ||
+           strncmp(name, "tailscale", 9) == 0 ||
+           strncmp(name, "cni", 3) == 0 ||
+           strncmp(name, "flannel", 7) == 0 ||
+           strncmp(name, "cali", 4) == 0 ||
+           strncmp(name, "podman", 6) == 0;
+}
+
 static void linux_read_net_totals(uint64_t *rx_bytes, uint64_t *tx_bytes) {
     *rx_bytes = 0;
     *tx_bytes = 0;
     FILE *f = fopen("/proc/net/dev", "r");
     if (!f) return;
+    uint64_t phys_rx = 0, phys_tx = 0;
+    uint64_t all_rx = 0, all_tx = 0;
+    bool has_phys = false;
     char line[512];
     int row = 0;
     while (fgets(line, sizeof(line), f)) {
@@ -232,11 +272,23 @@ static void linux_read_net_totals(uint64_t *rx_bytes, uint64_t *tx_bytes) {
         unsigned long long tx = 0;
         if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
                    &rx, &rx_pkts, &rx_err, &rx_drop, &rx_fifo, &rx_frame, &rx_comp, &rx_mcast, &tx) >= 9) {
-            *rx_bytes += (uint64_t)rx;
-            *tx_bytes += (uint64_t)tx;
+            all_rx += (uint64_t)rx;
+            all_tx += (uint64_t)tx;
+            if (!linux_is_virtual_iface(name)) {
+                has_phys = true;
+                phys_rx += (uint64_t)rx;
+                phys_tx += (uint64_t)tx;
+            }
         }
     }
     fclose(f);
+    if (has_phys) {
+        *rx_bytes = phys_rx;
+        *tx_bytes = phys_tx;
+    } else {
+        *rx_bytes = all_rx;
+        *tx_bytes = all_tx;
+    }
 }
 
 static void linux_read_battery(XraySystemHeader *hdr) {
@@ -440,7 +492,7 @@ int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
         }
     }
     fclose(f);
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 static bool linux_is_virtual_fs(const char *fs) {
@@ -500,7 +552,7 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
         }
     }
     fclose(f);
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
@@ -537,7 +589,7 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
         }
     }
     fclose(f);
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 static bool linux_probe_nvml(OutBuf *o) {
@@ -668,7 +720,7 @@ int64_t xray_sys_gpus(uint8_t *buf, size_t cap) {
         closedir(d);
     }
     linux_probe_nvml(&o);
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
@@ -732,7 +784,7 @@ int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
             closedir(td);
         }
     }
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
@@ -815,13 +867,111 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (!out_append_mem(&o, "\n", 1)) break;
     }
     closedir(d);
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 /* ============================================================================
  * MACOS IMPLEMENTATION
  * ============================================================================ */
 #elif defined(__APPLE__)
+
+static uint64_t mac_mach_ticks_to_ns(uint64_t ticks) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.denom == 0) {
+            tb.numer = 1;
+            tb.denom = 1;
+        }
+    }
+    if (tb.numer == tb.denom) return ticks;
+    uint64_t q = ticks / (uint64_t)tb.denom;
+    uint64_t r = ticks % (uint64_t)tb.denom;
+    return q * (uint64_t)tb.numer + (r * (uint64_t)tb.numer) / (uint64_t)tb.denom;
+}
+
+static bool mac_is_virtual_iface(const char *name) {
+    if (strncmp(name, "lo", 2) == 0 && (name[2] == '\0' || isdigit((unsigned char)name[2]))) return true;
+    if (strncmp(name, "ap", 2) == 0 && isdigit((unsigned char)name[2])) return true;
+    return strncmp(name, "utun", 4) == 0 ||
+           strncmp(name, "awdl", 4) == 0 ||
+           strncmp(name, "llw", 3) == 0 ||
+           strncmp(name, "anpi", 4) == 0 ||
+           strncmp(name, "bridge", 6) == 0 ||
+           strncmp(name, "gif", 3) == 0 ||
+           strncmp(name, "stf", 3) == 0 ||
+           strncmp(name, "ipsec", 5) == 0 ||
+           strncmp(name, "pktap", 5) == 0 ||
+           strncmp(name, "feth", 4) == 0 ||
+           strncmp(name, "vmenet", 6) == 0 ||
+           strncmp(name, "XHC", 3) == 0;
+}
+
+static bool mac_extract_ifname(const struct if_msghdr2 *if2m, const char *lim, char out[IFNAMSIZ]) {
+    out[0] = '\0';
+    const char *sdl_ptr = (const char *)(if2m + 1);
+    if (sdl_ptr + offsetof(struct sockaddr_dl, sdl_data) <= lim) {
+        const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)sdl_ptr;
+        if (sdl->sdl_family == AF_LINK && sdl->sdl_nlen > 0) {
+            size_t n = (size_t)sdl->sdl_nlen;
+            if (n >= IFNAMSIZ) n = IFNAMSIZ - 1;
+            if (sdl->sdl_data + n <= lim) {
+                memcpy(out, sdl->sdl_data, n);
+                out[n] = '\0';
+                return true;
+            }
+        }
+    }
+    if (if_indextoname((unsigned int)if2m->ifm_index, out) != NULL && out[0] != '\0') {
+        return true;
+    }
+    return false;
+}
+
+static bool mac_fetch_iflist2(char **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t len = 0;
+        if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0) return false;
+        size_t alloc_len = len + 4096;
+        char *buf = (char *)malloc(alloc_len);
+        if (!buf) return false;
+        size_t got = alloc_len;
+        if (sysctl(mib, 6, buf, &got, NULL, 0) == 0) {
+            *out_buf = buf;
+            *out_len = got;
+            return true;
+        }
+        int err = errno;
+        free(buf);
+        if (err != ENOMEM) return false;
+    }
+    return false;
+}
+
+static bool mac_fetch_kinfo_procs(struct kinfo_proc **out_list, size_t *out_count) {
+    *out_list = NULL;
+    *out_count = 0;
+    int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t len = 0;
+        if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len == 0) return false;
+        size_t alloc_len = len + (len / 4) + 64 * sizeof(struct kinfo_proc);
+        struct kinfo_proc *list = (struct kinfo_proc *)malloc(alloc_len);
+        if (!list) return false;
+        size_t got = alloc_len;
+        if (sysctl(mib, 3, list, &got, NULL, 0) == 0) {
+            *out_list = list;
+            *out_count = got / sizeof(struct kinfo_proc);
+            return true;
+        }
+        int err = errno;
+        free(list);
+        if (err != ENOMEM) return false;
+    }
+    return false;
+}
 
 static void mac_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
     *read_bytes = 0;
@@ -852,17 +1002,49 @@ static void mac_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
 static void mac_read_net_totals(uint64_t *rx_bytes, uint64_t *tx_bytes) {
     *rx_bytes = 0;
     *tx_bytes = 0;
-    struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) != 0 || !ifap) return;
-    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
-        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
-        if (!ifa->ifa_data) continue;
-        const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
-        *rx_bytes += (uint64_t)ifd->ifi_ibytes;
-        *tx_bytes += (uint64_t)ifd->ifi_obytes;
+    char *buf = NULL;
+    size_t len = 0;
+    if (!mac_fetch_iflist2(&buf, &len)) return;
+
+    uint64_t phys_rx = 0, phys_tx = 0;
+    uint64_t all_rx = 0, all_tx = 0;
+    bool has_phys = false;
+
+    const char *next = buf;
+    const char *lim = buf + len;
+    while (next + sizeof(struct if_msghdr) <= lim) {
+        const struct if_msghdr *ifm = (const struct if_msghdr *)next;
+        if (ifm->ifm_msglen == 0) break;
+        const char *msg_end = next + ifm->ifm_msglen;
+        if (msg_end > lim) break;
+        if (ifm->ifm_type == RTM_IFINFO2 &&
+            next + sizeof(struct if_msghdr2) <= msg_end) {
+            const struct if_msghdr2 *if2m = (const struct if_msghdr2 *)ifm;
+            if ((if2m->ifm_flags & IFF_LOOPBACK) == 0) {
+                char ifname[IFNAMSIZ];
+                if (mac_extract_ifname(if2m, msg_end, ifname)) {
+                    uint64_t rx = (uint64_t)if2m->ifm_data.ifi_ibytes;
+                    uint64_t tx = (uint64_t)if2m->ifm_data.ifi_obytes;
+                    all_rx += rx;
+                    all_tx += tx;
+                    if (!mac_is_virtual_iface(ifname)) {
+                        has_phys = true;
+                        phys_rx += rx;
+                        phys_tx += tx;
+                    }
+                }
+            }
+        }
+        next = msg_end;
     }
-    freeifaddrs(ifap);
+    free(buf);
+    if (has_phys) {
+        *rx_bytes = phys_rx;
+        *tx_bytes = phys_tx;
+    } else {
+        *rx_bytes = all_rx;
+        *tx_bytes = all_tx;
+    }
 }
 
 static void mac_read_battery(XraySystemHeader *hdr) {
@@ -910,7 +1092,7 @@ int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_ca
     if (!hdr) return -1;
     memset(hdr, 0, sizeof(*hdr));
     hdr->os_kind = 2;
-    hdr->clk_tck = 1000000000ULL; /* proc_pidinfo CPU time is in nanoseconds */
+    hdr->clk_tck = 1000000000ULL; /* macOS process CPU times are normalized to ns via mach_timebase_info */
 
     int ncpu = 1;
     size_t sz = sizeof(ncpu);
@@ -983,8 +1165,9 @@ int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_ca
     mac_read_net_totals(&hdr->net_rx_bytes, &hdr->net_tx_bytes);
     mac_read_battery(hdr);
 
-    int nbytes = proc_listallpids(NULL, 0);
-    if (nbytes > 0) hdr->proc_total_count = (uint32_t)(nbytes / (int)sizeof(pid_t));
+    /* proc_listallpids returns the number of PIDs (not a byte count). */
+    int nprocs = proc_listallpids(NULL, 0);
+    if (nprocs > 0) hdr->proc_total_count = (uint32_t)nprocs;
 
     OutBuf o;
     out_init(&o, meta_buf, meta_cap);
@@ -1024,7 +1207,7 @@ int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
         }
     }
     vm_deallocate(mach_task_self(), (vm_address_t)info, (vm_size_t)(info_cnt * sizeof(integer_t)));
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
@@ -1037,7 +1220,8 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
         const char *fs = mnts[i].f_fstypename;
         const char *mp = mnts[i].f_mntonname;
         if (strcmp(fs, "devfs") == 0 || strcmp(fs, "autofs") == 0 || strcmp(fs, "nullfs") == 0) continue;
-        if (strncmp(mp, "/System/Volumes/", 16) == 0 && strcmp(mp, "/System/Volumes/Data") != 0) continue;
+        /* Skip /System/Volumes submounts (including Data, which shares the same APFS container as /). */
+        if (strncmp(mp, "/System/Volumes/", 16) == 0) continue;
         uint64_t bsize = (uint64_t)mnts[i].f_bsize;
         uint64_t total = (uint64_t)mnts[i].f_blocks * bsize;
         uint64_t avail = (uint64_t)mnts[i].f_bavail * bsize;
@@ -1054,36 +1238,59 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
             break;
         }
     }
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
-    struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) != 0 || !ifap) return 0;
-    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
-        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
-        if (!ifa->ifa_data) continue;
-        const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
-        if (ifd->ifi_ibytes == 0 && ifd->ifi_obytes == 0 && (ifa->ifa_flags & IFF_UP) == 0) continue;
-        int is_up = (ifa->ifa_flags & IFF_UP) ? 1 : 0;
-        if (!out_append_clean(&o, ifa->ifa_name, 64)) break;
-        if (!out_printf(&o, "\t%llu\t%llu\t%d\n",
-                        (unsigned long long)ifd->ifi_ibytes,
-                        (unsigned long long)ifd->ifi_obytes,
-                        is_up)) {
-            break;
+    char *ifbuf = NULL;
+    size_t len = 0;
+    if (!mac_fetch_iflist2(&ifbuf, &len)) return 0;
+
+    const char *next = ifbuf;
+    const char *lim = ifbuf + len;
+    while (next + sizeof(struct if_msghdr) <= lim) {
+        const struct if_msghdr *ifm = (const struct if_msghdr *)next;
+        if (ifm->ifm_msglen == 0) break;
+        const char *msg_end = next + ifm->ifm_msglen;
+        if (msg_end > lim) break;
+        if (ifm->ifm_type == RTM_IFINFO2 &&
+            next + sizeof(struct if_msghdr2) <= msg_end) {
+            const struct if_msghdr2 *if2m = (const struct if_msghdr2 *)ifm;
+            if ((if2m->ifm_flags & IFF_LOOPBACK) == 0) {
+                char ifname[IFNAMSIZ];
+                if (mac_extract_ifname(if2m, msg_end, ifname)) {
+                    uint64_t rx = (uint64_t)if2m->ifm_data.ifi_ibytes;
+                    uint64_t tx = (uint64_t)if2m->ifm_data.ifi_obytes;
+                    int is_up = ((if2m->ifm_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)) ? 1 : 0;
+                    if (rx == 0 && tx == 0 && !is_up) {
+                        next = msg_end;
+                        continue;
+                    }
+                    if (!out_append_clean(&o, ifname, 64)) break;
+                    if (!out_printf(&o, "\t%llu\t%llu\t%d\n",
+                                    (unsigned long long)rx,
+                                    (unsigned long long)tx,
+                                    is_up)) {
+                        break;
+                    }
+                }
+            }
         }
+        next = msg_end;
     }
-    freeifaddrs(ifap);
-    return (int64_t)o.len;
+    free(ifbuf);
+    return out_finish(&o);
 }
 
 int64_t xray_sys_gpus(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
+    uint64_t unified_mem = 0;
+    size_t umsz = sizeof(unified_mem);
+    sysctlbyname("hw.memsize", &unified_mem, &umsz, NULL, 0);
+
     io_iterator_t iter = 0;
     CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
     if (!match) return 0;
@@ -1100,21 +1307,34 @@ int64_t xray_sys_gpus(uint8_t *buf, size_t cap) {
                 CFStringGetCString(model, gname, sizeof(gname), kCFStringEncodingUTF8);
             }
             uint64_t util = 0, vram_used = 0, vram_total = 0;
+            uint64_t in_use_sys = 0, alloc_sys = 0, discrete_free = 0;
+            bool has_discrete_used = false, has_discrete_free = false;
             CFDictionaryRef perf = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("PerformanceStatistics"));
             if (perf && CFGetTypeID(perf) == CFDictionaryGetTypeID()) {
                 int64_t v = 0;
                 CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("Device Utilization %"));
                 if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) util = (uint64_t)v;
                 n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("In use system memory"));
-                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) vram_used = (uint64_t)v;
-                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("vramUsedBytes"));
-                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) vram_used = (uint64_t)v;
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) in_use_sys = (uint64_t)v;
                 n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("Alloc system memory"));
-                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) vram_total = (uint64_t)v;
-                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("vramFreeBytes"));
-                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0 && vram_used > 0) {
-                    vram_total = vram_used + (uint64_t)v;
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) alloc_sys = (uint64_t)v;
+                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("vramUsedBytes"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) {
+                    vram_used = (uint64_t)v;
+                    has_discrete_used = true;
                 }
+                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("vramFreeBytes"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) {
+                    discrete_free = (uint64_t)v;
+                    has_discrete_free = true;
+                }
+            }
+            if (has_discrete_used && has_discrete_free) {
+                vram_total = vram_used + discrete_free;
+            } else if (!has_discrete_used && (in_use_sys > 0 || alloc_sys > 0)) {
+                /* Apple Silicon unified memory: report active GPU working set over unified RAM. */
+                vram_used = (in_use_sys > 0) ? in_use_sys : alloc_sys;
+                vram_total = (unified_mem > 0) ? unified_mem : alloc_sys;
             }
             if (!out_append_clean(&o, gname, 80)) { CFRelease(props); IOObjectRelease(entry); break; }
             if (!out_printf(&o, "\t%llu\t%llu\t%llu\t0\n",
@@ -1131,7 +1351,7 @@ int64_t xray_sys_gpus(uint8_t *buf, size_t cap) {
         IOObjectRelease(entry);
     }
     IOObjectRelease(iter);
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
@@ -1154,56 +1374,80 @@ int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
         if (temp) CFRelease(temp);
         IOObjectRelease(svc);
     }
-    return (int64_t)o.len;
+    return out_finish(&o);
 }
 
 int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
-    int est = proc_listallpids(NULL, 0);
-    if (est <= 0) return 0;
-    size_t max_pids = (size_t)(est / (int)sizeof(pid_t)) + 128;
-    pid_t *pids = (pid_t *)malloc(max_pids * sizeof(pid_t));
-    if (!pids) return 0;
-    int actual_bytes = proc_listallpids(pids, (int)(max_pids * sizeof(pid_t)));
-    int count = (actual_bytes > 0) ? (actual_bytes / (int)sizeof(pid_t)) : 0;
 
-    for (int i = 0; i < count; i++) {
-        pid_t pid = pids[i];
+    struct kinfo_proc *kprocs = NULL;
+    size_t count = 0;
+    if (!mac_fetch_kinfo_procs(&kprocs, &count)) return 0;
+
+    for (size_t i = 0; i < count; i++) {
+        const struct kinfo_proc *kp = &kprocs[i];
+        pid_t pid = kp->kp_proc.p_pid;
         if (pid <= 0) continue;
-        struct proc_taskinfo ti;
-        struct proc_bsdinfo bi;
-        int has_ti = (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti));
-        int has_bi = (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == (int)sizeof(bi));
-        if (!has_bi && !has_ti) continue;
 
-        uint64_t rss = has_ti ? (uint64_t)ti.pti_resident_size : 0;
-        uint64_t cpu_ns = has_ti ? ((uint64_t)ti.pti_total_user + (uint64_t)ti.pti_total_system) : 0;
-        int ppid = has_bi ? (int)bi.pbi_ppid : 0;
-        uid_t uid = has_bi ? bi.pbi_uid : 0;
-        char state = 'S';
-        if (has_bi) {
-            if (bi.pbi_status == SRUN) state = 'R';
-            else if (bi.pbi_status == SZOMB) state = 'Z';
-            else if (bi.pbi_status == SSTOP) state = 'T';
+        int ppid = (int)kp->kp_eproc.e_ppid;
+        uid_t uid = kp->kp_eproc.e_ucred.cr_uid;
+
+        /* Prefer proc_pid_rusage for Activity Monitor-accurate physical footprint
+           (includes compressed pages + GPU/IOSurface) and Mach-tick CPU times. */
+        struct rusage_info_v2 ri;
+        bool has_ri = (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0);
+        uint64_t mem_bytes = has_ri ? (uint64_t)ri.ri_phys_footprint : 0;
+        uint64_t cpu_ticks = has_ri ? ((uint64_t)ri.ri_user_time + (uint64_t)ri.ri_system_time) : 0;
+
+        if (!has_ri || mem_bytes == 0) {
+            struct proc_taskinfo ti;
+            if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
+                if (mem_bytes == 0) mem_bytes = (uint64_t)ti.pti_resident_size;
+                if (!has_ri) cpu_ticks = (uint64_t)ti.pti_total_user + (uint64_t)ti.pti_total_system;
+            }
         }
-        char name[128] = "";
-        if (has_bi && bi.pbi_name[0] != '\0') snprintf(name, sizeof(name), "%s", bi.pbi_name);
-        else if (has_bi && bi.pbi_comm[0] != '\0') snprintf(name, sizeof(name), "%s", bi.pbi_comm);
-        else proc_name(pid, name, sizeof(name));
-        if (name[0] == '\0') snprintf(name, sizeof(name), "pid-%d", (int)pid);
+        uint64_t cpu_ns = mac_mach_ticks_to_ns(cpu_ticks);
+
+        struct proc_bsdinfo bi;
+        bool has_bi = (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == (int)sizeof(bi));
+        if (has_bi) {
+            ppid = (int)bi.pbi_ppid;
+            uid = bi.pbi_uid;
+        }
+
+        char state = 'S';
+        int pstat = has_bi ? (int)bi.pbi_status : (int)kp->kp_proc.p_stat;
+        if (pstat == SRUN) state = 'R';
+        else if (pstat == SZOMB) state = 'Z';
+        else if (pstat == SSTOP) state = 'T';
 
         char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
         pathbuf[0] = '\0';
-        if (proc_pidpath(pid, pathbuf, sizeof(pathbuf)) <= 0) {
-            snprintf(pathbuf, sizeof(pathbuf), "%s", name);
+        bool has_path = (proc_pidpath(pid, pathbuf, sizeof(pathbuf)) > 0 && pathbuf[0] != '\0');
+
+        char name[128] = "";
+        if (has_bi && bi.pbi_name[0] != '\0') {
+            snprintf(name, sizeof(name), "%s", bi.pbi_name);
+        } else if (has_bi && bi.pbi_comm[0] != '\0') {
+            snprintf(name, sizeof(name), "%s", bi.pbi_comm);
+        } else if (has_path) {
+            const char *slash = strrchr(pathbuf, '/');
+            const char *base = (slash && slash[1] != '\0') ? (slash + 1) : pathbuf;
+            snprintf(name, sizeof(name), "%s", base);
+        } else if (kp->kp_proc.p_comm[0] != '\0') {
+            snprintf(name, sizeof(name), "%.*s", (int)sizeof(kp->kp_proc.p_comm), kp->kp_proc.p_comm);
+        } else {
+            proc_name(pid, name, sizeof(name));
         }
+        if (name[0] == '\0') snprintf(name, sizeof(name), "pid-%d", (int)pid);
+        if (!has_path) snprintf(pathbuf, sizeof(pathbuf), "%s", name);
 
         char uid_fb[32];
         const char *uname = lookup_uid_name(uid, uid_fb);
         if (!out_printf(&o, "%d\t%d\t%u\t%llu\t%llu\t%c\t",
                         (int)pid, ppid, (unsigned)uid,
-                        (unsigned long long)rss,
+                        (unsigned long long)mem_bytes,
                         (unsigned long long)cpu_ns,
                         state)) {
             break;
@@ -1215,8 +1459,8 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, pathbuf, 128)) break;
         if (!out_append_mem(&o, "\n", 1)) break;
     }
-    free(pids);
-    return (int64_t)o.len;
+    free(kprocs);
+    return out_finish(&o);
 }
 
 #else

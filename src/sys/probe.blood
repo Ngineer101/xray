@@ -265,11 +265,98 @@ pub fn parse_procs(text: str) -> Vec<RawProc> {
     out
 }
 
+priv const OVERFLOW_CODE: i64 = -2
+priv const MAX_BUF_CAP: u64 = 16 * 1024 * 1024
+
 priv fn bytes_to_str(buf: Vec<u8>, n: i64) -> str {
     if n <= 0 { return "" }
     let len = n.to_u64()
     let clamped = if len > buf.len() { buf.len() } else { len }
     std.text.from_utf8_lossy(buf.view_of()[0..clamped])
+}
+
+priv fn read_cores_text() -> str needs { XraySys } {
+    let cap: u64 = 16384
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = XraySys.cores(mut buf.items.slice_mut(0, cap))
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
+}
+
+priv fn read_disks_text() -> str needs { XraySys } {
+    let cap: u64 = 16384
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = XraySys.disks(mut buf.items.slice_mut(0, cap))
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
+}
+
+priv fn read_nets_text() -> str needs { XraySys } {
+    let cap: u64 = 16384
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = XraySys.nets(mut buf.items.slice_mut(0, cap))
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
+}
+
+priv fn read_gpus_text() -> str needs { XraySys } {
+    let cap: u64 = 8192
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = XraySys.gpus(mut buf.items.slice_mut(0, cap))
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
+}
+
+priv fn read_thermals_text() -> str needs { XraySys } {
+    let cap: u64 = 8192
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = XraySys.thermals(mut buf.items.slice_mut(0, cap))
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
+}
+
+priv fn read_procs_text() -> str needs { XraySys } {
+    let cap: u64 = 262144
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = XraySys.procs(mut buf.items.slice_mut(0, cap))
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
 }
 
 pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
@@ -279,29 +366,12 @@ pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
         let meta_n = XraySys.header(mut hdr, mut meta_buf.items.slice_mut(0, 512))
         let (hostname, cpu_brand, os_label) = parse_meta(bytes_to_str(meta_buf, meta_n))
 
-        let core_buf = Vec.filled<u8>(16384, 0u8)
-        let core_n = XraySys.cores(mut core_buf.items.slice_mut(0, 16384))
-        let cores = parse_cores(bytes_to_str(core_buf, core_n))
-
-        let disk_buf = Vec.filled<u8>(16384, 0u8)
-        let disk_n = XraySys.disks(mut disk_buf.items.slice_mut(0, 16384))
-        let disks = parse_disks(bytes_to_str(disk_buf, disk_n))
-
-        let net_buf = Vec.filled<u8>(16384, 0u8)
-        let net_n = XraySys.nets(mut net_buf.items.slice_mut(0, 16384))
-        let nets = parse_nets(bytes_to_str(net_buf, net_n))
-
-        let gpu_buf = Vec.filled<u8>(8192, 0u8)
-        let gpu_n = XraySys.gpus(mut gpu_buf.items.slice_mut(0, 8192))
-        let gpus = parse_gpus(bytes_to_str(gpu_buf, gpu_n))
-
-        let therm_buf = Vec.filled<u8>(8192, 0u8)
-        let therm_n = XraySys.thermals(mut therm_buf.items.slice_mut(0, 8192))
-        let thermals = parse_thermals(bytes_to_str(therm_buf, therm_n))
-
-        let proc_buf = Vec.filled<u8>(262144, 0u8)
-        let proc_n = XraySys.procs(mut proc_buf.items.slice_mut(0, 262144))
-        let procs = parse_procs(bytes_to_str(proc_buf, proc_n))
+        let cores = parse_cores(read_cores_text())
+        let disks = parse_disks(read_disks_text())
+        let nets = parse_nets(read_nets_text())
+        let gpus = parse_gpus(read_gpus_text())
+        let thermals = parse_thermals(read_thermals_text())
+        let procs = parse_procs(read_procs_text())
 
         RawSample {
             timestamp_ns: std.perf.now_ns()

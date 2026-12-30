@@ -1,6 +1,6 @@
 namespace xray.ui
 
-priv const MAX_VISIBLE_ROWS: u64 = 120
+priv const MAX_VISIBLE_ROWS: u64 = 200
 
 priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style {
@@ -124,20 +124,13 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
 
         // 4. Network card
         v.col("net_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            let up_ifaces: u64 = 0
-            let first_iface = "net"
-            for i in 0..s.snap.nets.len() {
-                if s.snap.nets[i].is_up {
-                    if up_ifaces == 0 { first_iface = s.snap.nets[i].iface.clone() }
-                    up_ifaces += 1
-                }
-            }
+            let net_iface_lbl = xray.model.primary_net_iface(s.snap.nets)
             v.row("net_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.row("net_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                     icon_network(mut v, "net_ico", 13.0, ink_icon())
                     v.text("net_lbl", "NETWORK", lbl_st)
                 }
-                v.text("net_iface", if up_ifaces > 0 { first_iface } else { "offline" }, dim_st)
+                v.text("net_iface", net_iface_lbl, dim_st)
             }
             v.row("net_val_row", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
                 v.text("net_val", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)}", big_val_st)
@@ -222,12 +215,26 @@ priv fn draw_hardware_strip(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+pub fn sort_key_name(key: xray.model.SortKey) -> str {
+    match key {
+        .Memory => "RAM"
+        .Cpu => "CPU"
+        .Name => "Name"
+        .Pid => "PID"
+    }
+}
+
 priv fn sort_label(base: str, key: xray.model.SortKey, active_key: xray.model.SortKey, desc: bool) -> str {
     if key == active_key {
         if desc { "${base} ↓" } else { "${base} ↑" }
     } else {
         base
     }
+}
+
+pub fn sort_footer_label(key: xray.model.SortKey, desc: bool) -> str {
+    let dir = if desc { "↓" } else { "↑" }
+    "Sorted by ${sort_key_name(key)} ${dir}"
 }
 
 priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
@@ -264,10 +271,16 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
 
     v.col("proc_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 9.0 }) { mut v =>
         // Toolbar
+        let shown_limit = if s.rows.len() > MAX_VISIBLE_ROWS { MAX_VISIBLE_ROWS } else { s.rows.len() }
+        let proc_count_lbl = if s.rows.len() > MAX_VISIBLE_ROWS {
+            "top ${shown_limit} of ${s.rows.len()} · ${s.snap.proc_total_count} total"
+        } else {
+            "${s.rows.len()} shown · ${s.snap.proc_total_count} total"
+        }
         v.row("proc_toolbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
             v.row("proc_title_grp", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                 v.text("proc_title", "Tasks & Processes", title_st)
-                v.text("proc_count", "${s.rows.len()} shown · ${s.snap.proc_total_count} total", dim_st)
+                v.text("proc_count", proc_count_lbl, dim_st)
             }
             v.row("proc_controls", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.row("search_wrap", ui.Box { style: search_wrap_st, w: .Fixed(214.0), h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
@@ -397,6 +410,11 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
                 }
+                if s.rows.len() > limit {
+                    v.col("trunc_state", ui.Box { pad: ui.Insets.xy(12.0, 10.0), align: .Center }) { mut v =>
+                        v.text("trunc_txt", "Showing top ${limit} of ${s.rows.len()} matching rows · use Filter to narrow", dim_st)
+                    }
+                }
             }
         }
 
@@ -428,7 +446,7 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
         } else {
             v.row("action_hint", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.text("hint_l", "Select a process or app group to kill · Esc clears selection", dim_st)
-                v.text("hint_r", "Sorted by ${sort_label("", s.sort_key, s.sort_key, s.sort_desc)}", dim_st)
+                v.text("hint_r", sort_footer_label(s.sort_key, s.sort_desc), dim_st)
             }
         }
     }
