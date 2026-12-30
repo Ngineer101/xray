@@ -1,0 +1,40 @@
+namespace xray.sys
+
+test "parse_cores decodes tab-separated core ticks" {
+    let cores = parse_cores("0\t100\t400\n1\t250\t500\n")
+    assert cores.len() == 2
+    assert cores[0].id == 0 && cores[0].active == 100 && cores[0].total == 400
+    assert cores[1].id == 1 && cores[1].active == 250 && cores[1].total == 500
+}
+
+test "parse_disks decodes mounted volumes" {
+    let disks = parse_disks("/\t/dev/nvme0n1p2\tbtrfs\t500000000000\t200000000000\t300000000000\n")
+    assert disks.len() == 1
+    assert disks[0].mount == "/"
+    assert disks[0].fstype == "btrfs"
+    assert disks[0].total_bytes == 500_000_000_000
+    assert disks[0].used_bytes == 200_000_000_000
+}
+
+test "parse_procs decodes process entries" {
+    let procs = parse_procs("4242\t1\t1000\t134217728\t512\tS\talice\tfirefox\t/usr/bin/firefox --new-window\n")
+    assert procs.len() == 1
+    assert procs[0].pid == 4242
+    assert procs[0].rss_bytes == 134_217_728
+    assert procs[0].user == "alice"
+    assert procs[0].name == "firefox"
+    assert procs[0].cmdline == "/usr/bin/firefox --new-window"
+}
+
+test "live linux probe collects real system metrics" {
+    provide { XraySys, SystemProbe.Live } {
+        let s = SystemProbe.sample()
+        assert s.header.cpu_count >= 1
+        assert s.header.mem_total_bytes > 0
+        assert s.cores.len() >= 1
+        assert s.procs.len() >= 1
+        assert !s.hostname.is_empty()
+        // PID 1 kill must be safely refused by C guard
+        assert SystemProbe.kill_pid(1) is .InvalidTarget
+    }
+}

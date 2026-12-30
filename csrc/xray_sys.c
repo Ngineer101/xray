@@ -1,0 +1,1231 @@
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
+#include "xray_sys.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/sysinfo.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/ps/IOPSKeys.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/storage/IOBlockStorageDriver.h>
+#include <ifaddrs.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/processor_info.h>
+#include <mach/vm_map.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/proc_info.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#endif
+
+/* ---- Buffer writer helper ---- */
+
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+} OutBuf;
+
+static void out_init(OutBuf *o, uint8_t *buf, size_t cap) {
+    o->buf = buf;
+    o->cap = cap;
+    o->len = 0;
+}
+
+static bool out_append_mem(OutBuf *o, const char *s, size_t n) {
+    if (!o->buf || o->len + n > o->cap) return false;
+    memcpy(o->buf + o->len, s, n);
+    o->len += n;
+    return true;
+}
+
+static bool out_append_clean(OutBuf *o, const char *s, size_t max_len) {
+    if (!s) return true;
+    size_t i = 0;
+    while (s[i] != '\0' && i < max_len) {
+        unsigned char c = (unsigned char)s[i];
+        char ch = (c == '\t' || c == '\n' || c == '\r' || c < 0x20) ? ' ' : (char)c;
+        if (!out_append_mem(o, &ch, 1)) return false;
+        i++;
+    }
+    return true;
+}
+
+static bool out_printf(OutBuf *o, const char *fmt, ...) {
+    if (!o->buf || o->len >= o->cap) return false;
+    size_t avail = o->cap - o->len;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf((char *)(o->buf + o->len), avail, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= avail) return false;
+    o->len += (size_t)n;
+    return true;
+}
+
+/* ---- Small UID -> username cache ---- */
+
+typedef struct {
+    uid_t uid;
+    bool valid;
+    char name[48];
+} UidCacheEntry;
+
+#define UID_CACHE_SIZE 64
+static UidCacheEntry g_uid_cache[UID_CACHE_SIZE];
+
+static const char *lookup_uid_name(uid_t uid, char fallback[32]) {
+    size_t slot = (size_t)uid % UID_CACHE_SIZE;
+    if (g_uid_cache[slot].valid && g_uid_cache[slot].uid == uid) {
+        return g_uid_cache[slot].name;
+    }
+    struct passwd pwd;
+    struct passwd *res = NULL;
+    char pbuf[1024];
+    if (getpwuid_r(uid, &pwd, pbuf, sizeof(pbuf), &res) == 0 && res && res->pw_name) {
+        g_uid_cache[slot].uid = uid;
+        g_uid_cache[slot].valid = true;
+        snprintf(g_uid_cache[slot].name, sizeof(g_uid_cache[slot].name), "%s", res->pw_name);
+        return g_uid_cache[slot].name;
+    }
+    snprintf(fallback, 32, "%u", (unsigned)uid);
+    return fallback;
+}
+
+/* ---- Shared POSIX signal helper ---- */
+
+int32_t xray_sys_kill(int32_t pid) {
+    /* Never signal init/launchd (1), kernel (0), or negative process groups. */
+    if (pid <= 1) return EINVAL;
+    if (pid == (int32_t)getpid()) return EPERM;
+    if (kill((pid_t)pid, SIGKILL) == 0) return 0;
+    return errno ? errno : EPERM;
+}
+
+/* ============================================================================
+ * LINUX IMPLEMENTATION
+ * ============================================================================ */
+#if defined(__linux__)
+
+static bool read_small_file(const char *path, char *dst, size_t cap) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    size_t n = fread(dst, 1, cap - 1, f);
+    fclose(f);
+    dst[n] = '\0';
+    return n > 0;
+}
+
+static bool read_u64_file(const char *path, uint64_t *out) {
+    char buf[64];
+    if (!read_small_file(path, buf, sizeof(buf))) return false;
+    char *end = NULL;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (end == buf) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool read_i64_file(const char *path, int64_t *out) {
+    char buf[64];
+    if (!read_small_file(path, buf, sizeof(buf))) return false;
+    char *end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf) return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+static void trim_trailing_ws(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = '\0';
+    }
+}
+
+static bool is_whole_block_device(const char *name) {
+    /* Accept nvme0n1 (not nvme0n1p1), sda (not sda1), vda (not vda1), mmcblk0 (not mmcblk0p1), dm-0 */
+    if (strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0 || strncmp(name, "zram", 4) == 0) {
+        return false;
+    }
+    if (strncmp(name, "nvme", 4) == 0 || strncmp(name, "mmcblk", 6) == 0) {
+        return strchr(name, 'p') == NULL;
+    }
+    if (strncmp(name, "sd", 2) == 0 || strncmp(name, "vd", 2) == 0 || strncmp(name, "hd", 2) == 0 ||
+        strncmp(name, "xvd", 3) == 0) {
+        size_t len = strlen(name);
+        return len > 0 && !isdigit((unsigned char)name[len - 1]);
+    }
+    if (strncmp(name, "dm-", 3) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static void linux_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
+    *read_bytes = 0;
+    *write_bytes = 0;
+    FILE *f = fopen("/proc/diskstats", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned int major = 0, minor = 0;
+        char dev[64];
+        unsigned long long rd_ios = 0, rd_merges = 0, rd_sectors = 0, rd_ticks = 0;
+        unsigned long long wr_ios = 0, wr_merges = 0, wr_sectors = 0;
+        int n = sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu",
+                       &major, &minor, dev, &rd_ios, &rd_merges, &rd_sectors, &rd_ticks,
+                       &wr_ios, &wr_merges, &wr_sectors);
+        if (n >= 10 && is_whole_block_device(dev)) {
+            *read_bytes += (uint64_t)rd_sectors * 512ULL;
+            *write_bytes += (uint64_t)wr_sectors * 512ULL;
+        }
+    }
+    fclose(f);
+}
+
+static void linux_read_net_totals(uint64_t *rx_bytes, uint64_t *tx_bytes) {
+    *rx_bytes = 0;
+    *tx_bytes = 0;
+    FILE *f = fopen("/proc/net/dev", "r");
+    if (!f) return;
+    char line[512];
+    int row = 0;
+    while (fgets(line, sizeof(line), f)) {
+        row++;
+        if (row <= 2) continue;
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *name = line;
+        while (*name == ' ' || *name == '\t') name++;
+        if (strcmp(name, "lo") == 0) continue;
+        unsigned long long rx = 0, rx_pkts = 0, rx_err = 0, rx_drop = 0, rx_fifo = 0, rx_frame = 0, rx_comp = 0, rx_mcast = 0;
+        unsigned long long tx = 0;
+        if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &rx, &rx_pkts, &rx_err, &rx_drop, &rx_fifo, &rx_frame, &rx_comp, &rx_mcast, &tx) >= 9) {
+            *rx_bytes += (uint64_t)rx;
+            *tx_bytes += (uint64_t)tx;
+        }
+    }
+    fclose(f);
+}
+
+static void linux_read_battery(XraySystemHeader *hdr) {
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char path[512];
+        char type_buf[64];
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type", ent->d_name);
+        if (!read_small_file(path, type_buf, sizeof(type_buf))) continue;
+        trim_trailing_ws(type_buf);
+        if (strcmp(type_buf, "Battery") != 0) continue;
+
+        uint64_t cap = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", ent->d_name);
+        if (!read_u64_file(path, &cap)) continue;
+
+        hdr->battery_present = 1;
+        hdr->battery_pct_x10 = (uint32_t)(cap > 100 ? 1000 : cap * 10);
+
+        char status_buf[64];
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/status", ent->d_name);
+        if (read_small_file(path, status_buf, sizeof(status_buf))) {
+            trim_trailing_ws(status_buf);
+            if (strcmp(status_buf, "Charging") == 0) hdr->battery_state = 1;
+            else if (strcmp(status_buf, "Discharging") == 0) hdr->battery_state = 2;
+            else if (strcmp(status_buf, "Full") == 0) hdr->battery_state = 3;
+            else hdr->battery_state = 4;
+        }
+
+        uint64_t power_uw = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/power_now", ent->d_name);
+        if (!read_u64_file(path, &power_uw)) {
+            uint64_t cur_ua = 0, volt_uv = 0;
+            snprintf(path, sizeof(path), "/sys/class/power_supply/%s/current_now", ent->d_name);
+            bool has_c = read_u64_file(path, &cur_ua);
+            snprintf(path, sizeof(path), "/sys/class/power_supply/%s/voltage_now", ent->d_name);
+            bool has_v = read_u64_file(path, &volt_uv);
+            if (has_c && has_v) power_uw = (cur_ua / 1000ULL) * (volt_uv / 1000ULL);
+        }
+        hdr->battery_power_mw = (uint32_t)(power_uw / 1000ULL);
+
+        uint64_t energy_now = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_now", ent->d_name);
+        if (read_u64_file(path, &energy_now) && power_uw > 0 && hdr->battery_state == 2) {
+            hdr->battery_mins_left = (uint32_t)((energy_now * 60ULL) / power_uw);
+        }
+        break;
+    }
+    closedir(d);
+}
+
+static uint32_t linux_count_procs(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    uint32_t count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (isdigit((unsigned char)ent->d_name[0])) count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static void linux_read_cpu_brand(char *out, size_t cap) {
+    out[0] = '\0';
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "model name", 10) == 0 || strncmp(line, "Model", 5) == 0) {
+            char *colon = strchr(line, ':');
+            if (colon) {
+                colon++;
+                while (*colon == ' ' || *colon == '\t') colon++;
+                trim_trailing_ws(colon);
+                snprintf(out, cap, "%s", colon);
+                break;
+            }
+        }
+    }
+    fclose(f);
+}
+
+int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_cap) {
+    if (!hdr) return -1;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->os_kind = 1;
+    long tck = sysconf(_SC_CLK_TCK);
+    hdr->clk_tck = (tck > 0) ? (uint64_t)tck : 100ULL;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    hdr->cpu_count = (ncpu > 0) ? (uint32_t)ncpu : 1u;
+
+    /* Uptime */
+    char buf[256];
+    if (read_small_file("/proc/uptime", buf, sizeof(buf))) {
+        double up = 0.0;
+        if (sscanf(buf, "%lf", &up) == 1 && up > 0.0) {
+            hdr->uptime_secs = (uint64_t)up;
+        }
+    }
+
+    /* Load average */
+    if (read_small_file("/proc/loadavg", buf, sizeof(buf))) {
+        double l1 = 0.0, l5 = 0.0, l15 = 0.0;
+        if (sscanf(buf, "%lf %lf %lf", &l1, &l5, &l15) == 3) {
+            hdr->load_1m_x100 = (uint32_t)(l1 * 100.0 + 0.5);
+            hdr->load_5m_x100 = (uint32_t)(l5 * 100.0 + 0.5);
+            hdr->load_15m_x100 = (uint32_t)(l15 * 100.0 + 0.5);
+        }
+    }
+
+    /* CPU total ticks */
+    FILE *f = fopen("/proc/stat", "r");
+    if (f) {
+        char line[512];
+        if (fgets(line, sizeof(line), f) && strncmp(line, "cpu ", 4) == 0) {
+            unsigned long long u = 0, ni = 0, sy = 0, id = 0, io = 0, irq = 0, sirq = 0, st = 0;
+            sscanf(line + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                   &u, &ni, &sy, &id, &io, &irq, &sirq, &st);
+            hdr->cpu_total_user = (uint64_t)u;
+            hdr->cpu_total_nice = (uint64_t)ni;
+            hdr->cpu_total_sys = (uint64_t)(sy + st);
+            hdr->cpu_total_idle = (uint64_t)id;
+            hdr->cpu_total_iowait = (uint64_t)io;
+            hdr->cpu_total_irq = (uint64_t)(irq + sirq);
+        }
+        fclose(f);
+    }
+
+    /* Memory & Swap */
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        uint64_t total_kb = 0, free_kb = 0, avail_kb = 0, buffers_kb = 0, cached_kb = 0, sreclaim_kb = 0;
+        uint64_t swap_total_kb = 0, swap_free_kb = 0;
+        bool has_avail = false;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long val = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &val) == 1) total_kb = val;
+            else if (sscanf(line, "MemFree: %llu kB", &val) == 1) free_kb = val;
+            else if (sscanf(line, "MemAvailable: %llu kB", &val) == 1) { avail_kb = val; has_avail = true; }
+            else if (sscanf(line, "Buffers: %llu kB", &val) == 1) buffers_kb = val;
+            else if (sscanf(line, "Cached: %llu kB", &val) == 1) cached_kb = val;
+            else if (sscanf(line, "SReclaimable: %llu kB", &val) == 1) sreclaim_kb = val;
+            else if (sscanf(line, "SwapTotal: %llu kB", &val) == 1) swap_total_kb = val;
+            else if (sscanf(line, "SwapFree: %llu kB", &val) == 1) swap_free_kb = val;
+        }
+        fclose(f);
+        if (!has_avail) avail_kb = free_kb + buffers_kb + cached_kb;
+        uint64_t used_kb = (total_kb > avail_kb) ? (total_kb - avail_kb) : 0;
+        hdr->mem_total_bytes = total_kb * 1024ULL;
+        hdr->mem_available_bytes = avail_kb * 1024ULL;
+        hdr->mem_used_bytes = used_kb * 1024ULL;
+        hdr->mem_cached_bytes = (buffers_kb + cached_kb + sreclaim_kb) * 1024ULL;
+        hdr->swap_total_bytes = swap_total_kb * 1024ULL;
+        hdr->swap_used_bytes = (swap_total_kb > swap_free_kb) ? ((swap_total_kb - swap_free_kb) * 1024ULL) : 0;
+    }
+
+    linux_read_disk_io(&hdr->disk_read_bytes, &hdr->disk_write_bytes);
+    linux_read_net_totals(&hdr->net_rx_bytes, &hdr->net_tx_bytes);
+    linux_read_battery(hdr);
+    hdr->proc_total_count = linux_count_procs();
+
+    /* Meta: hostname\tcpu_brand\tos_label */
+    OutBuf o;
+    out_init(&o, meta_buf, meta_cap);
+    char host[128] = "linux";
+    gethostname(host, sizeof(host) - 1);
+    host[sizeof(host) - 1] = '\0';
+    char brand[128] = "CPU";
+    linux_read_cpu_brand(brand, sizeof(brand));
+    if (brand[0] == '\0') snprintf(brand, sizeof(brand), "Linux CPU");
+    out_append_clean(&o, host, 120);
+    out_append_mem(&o, "\t", 1);
+    out_append_clean(&o, brand, 120);
+    out_append_mem(&o, "\tLinux", 6);
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "cpu", 3) != 0 || !isdigit((unsigned char)line[3])) continue;
+        unsigned int cid = 0;
+        unsigned long long u = 0, ni = 0, sy = 0, id = 0, io = 0, irq = 0, sirq = 0, st = 0;
+        int n = sscanf(line, "cpu%u %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &cid, &u, &ni, &sy, &id, &io, &irq, &sirq, &st);
+        if (n >= 5) {
+            uint64_t active = (uint64_t)(u + ni + sy + irq + sirq + st);
+            uint64_t total = active + (uint64_t)(id + io);
+            if (!out_printf(&o, "%u\t%llu\t%llu\n", cid, (unsigned long long)active, (unsigned long long)total)) {
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return (int64_t)o.len;
+}
+
+static bool linux_is_virtual_fs(const char *fs) {
+    static const char *const skip[] = {
+        "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "pstore",
+        "securityfs", "debugfs", "tracefs", "configfs", "fusectl", "hugetlbfs", "mqueue",
+        "autofs", "efivarfs", "bpf", "squashfs", "overlay", "ramfs", "nsfs", "rpc_pipefs",
+        "fuse.portal", "fuse.gvfsd-fuse", "binfmt_misc", "selinuxfs", NULL
+    };
+    for (int i = 0; skip[i]; i++) {
+        if (strcmp(fs, skip[i]) == 0) return true;
+    }
+    return false;
+}
+
+int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return 0;
+    char seen_dev[32][128];
+    int seen_n = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char dev[256], mnt[512], fs[64];
+        if (sscanf(line, "%255s %511s %63s", dev, mnt, fs) != 3) continue;
+        if (linux_is_virtual_fs(fs)) continue;
+        if (dev[0] != '/') continue;
+        /* Skip duplicate mounts of the same block device (e.g. btrfs subvolumes) unless root */
+        bool dup = false;
+        for (int i = 0; i < seen_n; i++) {
+            if (strcmp(seen_dev[i], dev) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+        struct statvfs sv;
+        if (statvfs(mnt, &sv) != 0 || sv.f_blocks == 0) continue;
+        uint64_t frsize = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+        uint64_t total = (uint64_t)sv.f_blocks * frsize;
+        uint64_t avail = (uint64_t)sv.f_bavail * frsize;
+        uint64_t free_all = (uint64_t)sv.f_bfree * frsize;
+        uint64_t used = (total > free_all) ? (total - free_all) : 0;
+        if (total < 16ULL * 1024ULL * 1024ULL) continue; /* skip tiny <16MB pseudo mounts */
+        if (seen_n < 32) {
+            snprintf(seen_dev[seen_n], sizeof(seen_dev[seen_n]), "%s", dev);
+            seen_n++;
+        }
+        if (!out_append_clean(&o, mnt, 200)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, dev, 120)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, fs, 40)) break;
+        if (!out_printf(&o, "\t%llu\t%llu\t%llu\n",
+                        (unsigned long long)total,
+                        (unsigned long long)used,
+                        (unsigned long long)avail)) {
+            break;
+        }
+    }
+    fclose(f);
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    FILE *f = fopen("/proc/net/dev", "r");
+    if (!f) return 0;
+    char line[512];
+    int row = 0;
+    while (fgets(line, sizeof(line), f)) {
+        row++;
+        if (row <= 2) continue;
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *name = line;
+        while (*name == ' ' || *name == '\t') name++;
+        if (strcmp(name, "lo") == 0) continue;
+        unsigned long long rx = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0, tx = 0;
+        if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &rx, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &tx) < 9) {
+            continue;
+        }
+        int is_up = 0;
+        char op_path[256], op_buf[32];
+        snprintf(op_path, sizeof(op_path), "/sys/class/net/%s/operstate", name);
+        if (read_small_file(op_path, op_buf, sizeof(op_buf))) {
+            trim_trailing_ws(op_buf);
+            if (strcmp(op_buf, "up") == 0 || strcmp(op_buf, "unknown") == 0) is_up = 1;
+        }
+        if (!out_append_clean(&o, name, 64)) break;
+        if (!out_printf(&o, "\t%llu\t%llu\t%d\n", (unsigned long long)rx, (unsigned long long)tx, is_up)) {
+            break;
+        }
+    }
+    fclose(f);
+    return (int64_t)o.len;
+}
+
+static bool linux_probe_nvml(OutBuf *o) {
+    /* Best-effort NVIDIA NVML via dlopen so zero link dependency on CUDA/NVML. */
+    void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return false;
+    typedef int (*fn_init)(void);
+    typedef int (*fn_shutdown)(void);
+    typedef int (*fn_count)(unsigned int *);
+    typedef int (*fn_get_handle)(unsigned int, void **);
+    typedef int (*fn_get_name)(void *, char *, unsigned int);
+    typedef struct { unsigned int gpu; unsigned int memory; } NvmlUtil;
+    typedef struct { unsigned long long total; unsigned long long free; unsigned long long used; } NvmlMem;
+    typedef int (*fn_get_util)(void *, NvmlUtil *);
+    typedef int (*fn_get_mem)(void *, NvmlMem *);
+    typedef int (*fn_get_temp)(void *, unsigned int, unsigned int *);
+
+    fn_init init_fn = (fn_init)dlsym(lib, "nvmlInit_v2");
+    fn_shutdown shut_fn = (fn_shutdown)dlsym(lib, "nvmlShutdown");
+    fn_count count_fn = (fn_count)dlsym(lib, "nvmlDeviceGetCount_v2");
+    fn_get_handle handle_fn = (fn_get_handle)dlsym(lib, "nvmlDeviceGetHandleByIndex_v2");
+    fn_get_name name_fn = (fn_get_name)dlsym(lib, "nvmlDeviceGetName");
+    fn_get_util util_fn = (fn_get_util)dlsym(lib, "nvmlDeviceGetUtilizationRates");
+    fn_get_mem mem_fn = (fn_get_mem)dlsym(lib, "nvmlDeviceGetMemoryInfo");
+    fn_get_temp temp_fn = (fn_get_temp)dlsym(lib, "nvmlDeviceGetTemperature");
+
+    bool added = false;
+    if (init_fn && shut_fn && count_fn && handle_fn && init_fn() == 0) {
+        unsigned int n = 0;
+        if (count_fn(&n) == 0) {
+            for (unsigned int i = 0; i < n && i < 8; i++) {
+                void *dev = NULL;
+                if (handle_fn(i, &dev) != 0 || !dev) continue;
+                char name[96] = "NVIDIA GPU";
+                if (name_fn) name_fn(dev, name, sizeof(name));
+                NvmlUtil u = {0, 0};
+                if (util_fn) util_fn(dev, &u);
+                NvmlMem m = {0, 0, 0};
+                if (mem_fn) mem_fn(dev, &m);
+                unsigned int temp_c = 0;
+                if (temp_fn) temp_fn(dev, 0, &temp_c);
+                if (!out_append_clean(o, name, 80)) break;
+                if (!out_printf(o, "\t%u\t%llu\t%llu\t%u\n",
+                                u.gpu, (unsigned long long)m.used, (unsigned long long)m.total, temp_c * 10u)) {
+                    break;
+                }
+                added = true;
+            }
+        }
+        shut_fn();
+    }
+    dlclose(lib);
+    return added;
+}
+
+int64_t xray_sys_gpus(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    DIR *d = opendir("/sys/class/drm");
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strncmp(ent->d_name, "card", 4) != 0) continue;
+            if (strchr(ent->d_name, '-') != NULL) continue; /* skip connector entries like card1-DP-1 */
+            char path[512];
+            uint64_t busy = 0;
+            uint64_t vram_used = 0, vram_total = 0;
+            snprintf(path, sizeof(path), "/sys/class/drm/%s/device/gpu_busy_percent", ent->d_name);
+            bool has_busy = read_u64_file(path, &busy);
+            snprintf(path, sizeof(path), "/sys/class/drm/%s/device/mem_info_vram_used", ent->d_name);
+            bool has_vu = read_u64_file(path, &vram_used);
+            snprintf(path, sizeof(path), "/sys/class/drm/%s/device/mem_info_vram_total", ent->d_name);
+            bool has_vt = read_u64_file(path, &vram_total);
+            if (!has_busy && !has_vt) continue;
+
+            char name[128];
+            snprintf(name, sizeof(name), "GPU (%s)", ent->d_name);
+            char prod[128];
+            snprintf(path, sizeof(path), "/sys/class/drm/%s/device/product_name", ent->d_name);
+            if (read_small_file(path, prod, sizeof(prod))) {
+                trim_trailing_ws(prod);
+                if (prod[0] != '\0') snprintf(name, sizeof(name), "%s", prod);
+            } else {
+                char uev[512];
+                snprintf(path, sizeof(path), "/sys/class/drm/%s/device/uevent", ent->d_name);
+                if (read_small_file(path, uev, sizeof(uev))) {
+                    char *drv = strstr(uev, "DRIVER=");
+                    if (drv) {
+                        drv += 7;
+                        char *nl = strchr(drv, '\n');
+                        if (nl) *nl = '\0';
+                        if (strcmp(drv, "amdgpu") == 0) snprintf(name, sizeof(name), "AMD Radeon (%s)", ent->d_name);
+                        else if (strcmp(drv, "i915") == 0 || strcmp(drv, "xe") == 0) snprintf(name, sizeof(name), "Intel GPU (%s)", ent->d_name);
+                        else snprintf(name, sizeof(name), "%s (%s)", drv, ent->d_name);
+                    }
+                }
+            }
+
+            /* Try GPU hwmon temp1_input */
+            uint32_t temp_x10 = 0;
+            snprintf(path, sizeof(path), "/sys/class/drm/%s/device/hwmon", ent->d_name);
+            DIR *hd = opendir(path);
+            if (hd) {
+                struct dirent *he;
+                while ((he = readdir(hd)) != NULL) {
+                    if (strncmp(he->d_name, "hwmon", 5) != 0) continue;
+                    char tpath[640];
+                    snprintf(tpath, sizeof(tpath), "%s/%s/temp1_input", path, he->d_name);
+                    int64_t mc = 0;
+                    if (read_i64_file(tpath, &mc) && mc > 0) {
+                        temp_x10 = (uint32_t)(mc / 100);
+                        break;
+                    }
+                }
+                closedir(hd);
+            }
+
+            if (!has_vu) vram_used = 0;
+            if (!out_append_clean(&o, name, 80)) break;
+            if (!out_printf(&o, "\t%llu\t%llu\t%llu\t%u\n",
+                            (unsigned long long)(busy > 100 ? 100 : busy),
+                            (unsigned long long)vram_used,
+                            (unsigned long long)vram_total,
+                            temp_x10)) {
+                break;
+            }
+        }
+        closedir(d);
+    }
+    linux_probe_nvml(&o);
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    int added = 0;
+
+    /* Prefer /sys/class/hwmon for accurate labeled CPU/GPU/NVMe sensors */
+    DIR *d = opendir("/sys/class/hwmon");
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && added < 24) {
+            if (ent->d_name[0] == '.') continue;
+            char base[320], chip[64];
+            snprintf(base, sizeof(base), "/sys/class/hwmon/%s", ent->d_name);
+            char npath[384];
+            snprintf(npath, sizeof(npath), "%s/name", base);
+            if (!read_small_file(npath, chip, sizeof(chip))) snprintf(chip, sizeof(chip), "%s", ent->d_name);
+            trim_trailing_ws(chip);
+
+            for (int idx = 1; idx <= 8 && added < 24; idx++) {
+                char tpath[384], lpath[384], lbl[64];
+                snprintf(tpath, sizeof(tpath), "%s/temp%d_input", base, idx);
+                int64_t mc = 0;
+                if (!read_i64_file(tpath, &mc) || mc <= 0 || mc > 150000) continue;
+
+                snprintf(lpath, sizeof(lpath), "%s/temp%d_label", base, idx);
+                char full_lbl[128];
+                if (read_small_file(lpath, lbl, sizeof(lbl))) {
+                    trim_trailing_ws(lbl);
+                    snprintf(full_lbl, sizeof(full_lbl), "%s · %s", chip, lbl);
+                } else {
+                    snprintf(full_lbl, sizeof(full_lbl), "%s #%d", chip, idx);
+                }
+                if (!out_append_clean(&o, full_lbl, 80)) break;
+                if (!out_printf(&o, "\t%lld\n", (long long)(mc / 100))) break;
+                added++;
+            }
+        }
+        closedir(d);
+    }
+
+    /* Fallback to /sys/class/thermal if hwmon yielded nothing */
+    if (added == 0) {
+        DIR *td = opendir("/sys/class/thermal");
+        if (td) {
+            struct dirent *ent;
+            while ((ent = readdir(td)) != NULL && added < 16) {
+                if (strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
+                char tpath[384], lpath[384], ztype[64];
+                snprintf(tpath, sizeof(tpath), "/sys/class/thermal/%s/temp", ent->d_name);
+                int64_t mc = 0;
+                if (!read_i64_file(tpath, &mc) || mc <= 0 || mc > 150000) continue;
+                snprintf(lpath, sizeof(lpath), "/sys/class/thermal/%s/type", ent->d_name);
+                if (!read_small_file(lpath, ztype, sizeof(ztype))) snprintf(ztype, sizeof(ztype), "%s", ent->d_name);
+                trim_trailing_ws(ztype);
+                if (!out_append_clean(&o, ztype, 80)) break;
+                if (!out_printf(&o, "\t%lld\n", (long long)(mc / 100))) break;
+                added++;
+            }
+            closedir(td);
+        }
+    }
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    long page_sz = sysconf(_SC_PAGESIZE);
+    uint64_t pg = (page_sz > 0) ? (uint64_t)page_sz : 4096ULL;
+
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        int pid = atoi(ent->d_name);
+        if (pid <= 0) continue;
+
+        char spath[256], sbuf[1024];
+        snprintf(spath, sizeof(spath), "/proc/%d/stat", pid);
+        if (!read_small_file(spath, sbuf, sizeof(sbuf))) continue;
+
+        /* Find last ')' because comm can contain spaces or parens */
+        char *lp = strchr(sbuf, '(');
+        char *rp = strrchr(sbuf, ')');
+        if (!lp || !rp || rp <= lp) continue;
+        char comm[128];
+        size_t clen = (size_t)(rp - lp - 1);
+        if (clen >= sizeof(comm)) clen = sizeof(comm) - 1;
+        memcpy(comm, lp + 1, clen);
+        comm[clen] = '\0';
+
+        char state = '?';
+        int ppid = 0;
+        unsigned long long utime = 0, stime = 0;
+        long long rss_pages = 0;
+        /* Fields after ") ": state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9)
+           minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15)
+           cutime(16) cstime(17) prio(18) nice(19) threads(20) itreal(21) starttime(22) vsize(23) rss(24) */
+        int parsed = sscanf(rp + 2,
+            "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %*d %*d %*d %*u %*u %lld",
+            &state, &ppid, &utime, &stime, &rss_pages);
+        if (parsed < 5) continue;
+        uint64_t rss_bytes = (rss_pages > 0) ? ((uint64_t)rss_pages * pg) : 0;
+
+        /* UID from stat(/proc/<pid>) */
+        struct stat st;
+        uid_t uid = 0;
+        char pdir[64];
+        snprintf(pdir, sizeof(pdir), "/proc/%d", pid);
+        if (stat(pdir, &st) == 0) uid = st.st_uid;
+        char uid_fb[32];
+        const char *uname = lookup_uid_name(uid, uid_fb);
+
+        /* Best-effort cmdline for nicer display */
+        char cpath[256], cmd[160];
+        cmd[0] = '\0';
+        snprintf(cpath, sizeof(cpath), "/proc/%d/cmdline", pid);
+        FILE *cf = fopen(cpath, "r");
+        if (cf) {
+            size_t cn = fread(cmd, 1, sizeof(cmd) - 1, cf);
+            fclose(cf);
+            for (size_t i = 0; i < cn; i++) {
+                if (cmd[i] == '\0') cmd[i] = ' ';
+            }
+            cmd[cn] = '\0';
+            trim_trailing_ws(cmd);
+        }
+
+        if (!out_printf(&o, "%d\t%d\t%u\t%llu\t%llu\t%c\t",
+                        pid, ppid, (unsigned)uid,
+                        (unsigned long long)rss_bytes,
+                        (unsigned long long)(utime + stime),
+                        state)) {
+            break;
+        }
+        if (!out_append_clean(&o, uname, 32)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, comm, 64)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, cmd[0] ? cmd : comm, 128)) break;
+        if (!out_append_mem(&o, "\n", 1)) break;
+    }
+    closedir(d);
+    return (int64_t)o.len;
+}
+
+/* ============================================================================
+ * MACOS IMPLEMENTATION
+ * ============================================================================ */
+#elif defined(__APPLE__)
+
+static void mac_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
+    *read_bytes = 0;
+    *write_bytes = 0;
+    io_iterator_t iter = 0;
+    CFMutableDictionaryRef match = IOServiceMatching(kIOBlockStorageDriverClass);
+    if (!match) return;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return;
+    io_registry_entry_t entry;
+    while ((entry = IOIteratorNext(iter)) != 0) {
+        CFDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(entry, (CFMutableDictionaryRef *)&props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            CFDictionaryRef stats = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR(kIOBlockStorageDriverStatisticsKey));
+            if (stats && CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+                CFNumberRef rnum = (CFNumberRef)CFDictionaryGetValue(stats, CFSTR(kIOBlockStorageDriverStatisticsBytesReadKey));
+                CFNumberRef wnum = (CFNumberRef)CFDictionaryGetValue(stats, CFSTR(kIOBlockStorageDriverStatisticsBytesWrittenKey));
+                int64_t v = 0;
+                if (rnum && CFNumberGetValue(rnum, kCFNumberSInt64Type, &v) && v > 0) *read_bytes += (uint64_t)v;
+                if (wnum && CFNumberGetValue(wnum, kCFNumberSInt64Type, &v) && v > 0) *write_bytes += (uint64_t)v;
+            }
+            CFRelease(props);
+        }
+        IOObjectRelease(entry);
+    }
+    IOObjectRelease(iter);
+}
+
+static void mac_read_net_totals(uint64_t *rx_bytes, uint64_t *tx_bytes) {
+    *rx_bytes = 0;
+    *tx_bytes = 0;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap) return;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
+        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        if (!ifa->ifa_data) continue;
+        const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
+        *rx_bytes += (uint64_t)ifd->ifi_ibytes;
+        *tx_bytes += (uint64_t)ifd->ifi_obytes;
+    }
+    freeifaddrs(ifap);
+}
+
+static void mac_read_battery(XraySystemHeader *hdr) {
+    CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+    if (!blob) return;
+    CFArrayRef list = IOPSCopyPowerSourcesList(blob);
+    if (list) {
+        CFIndex count = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < count; i++) {
+            CFTypeRef ps = CFArrayGetValueAtIndex(list, i);
+            CFDictionaryRef desc = IOPSGetPowerSourceDescription(blob, ps);
+            if (!desc) continue;
+            CFNumberRef cur = (CFNumberRef)CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey));
+            CFNumberRef max = (CFNumberRef)CFDictionaryGetValue(desc, CFSTR(kIOPSMaxCapacityKey));
+            int cur_v = 0, max_v = 0;
+            if (!cur || !max || !CFNumberGetValue(cur, kCFNumberIntType, &cur_v) ||
+                !CFNumberGetValue(max, kCFNumberIntType, &max_v) || max_v <= 0) {
+                continue;
+            }
+            hdr->battery_present = 1;
+            int pct10 = (cur_v * 1000) / max_v;
+            if (pct10 > 1000) pct10 = 1000;
+            if (pct10 < 0) pct10 = 0;
+            hdr->battery_pct_x10 = (uint32_t)pct10;
+
+            CFBooleanRef is_charging = (CFBooleanRef)CFDictionaryGetValue(desc, CFSTR(kIOPSIsChargingKey));
+            CFBooleanRef is_charged = (CFBooleanRef)CFDictionaryGetValue(desc, CFSTR(kIOPSIsChargedKey));
+            if (is_charged && CFBooleanGetValue(is_charged)) hdr->battery_state = 3;
+            else if (is_charging && CFBooleanGetValue(is_charging)) hdr->battery_state = 1;
+            else hdr->battery_state = 2;
+
+            CFNumberRef tte = (CFNumberRef)CFDictionaryGetValue(desc, CFSTR(kIOPSTimeToEmptyKey));
+            int mins = 0;
+            if (tte && CFNumberGetValue(tte, kCFNumberIntType, &mins) && mins > 0 && mins < 10000) {
+                hdr->battery_mins_left = (uint32_t)mins;
+            }
+            break;
+        }
+        CFRelease(list);
+    }
+    CFRelease(blob);
+}
+
+int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_cap) {
+    if (!hdr) return -1;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->os_kind = 2;
+    hdr->clk_tck = 1000000000ULL; /* proc_pidinfo CPU time is in nanoseconds */
+
+    int ncpu = 1;
+    size_t sz = sizeof(ncpu);
+    if (sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0) == 0 && ncpu > 0) {
+        hdr->cpu_count = (uint32_t)ncpu;
+    } else {
+        hdr->cpu_count = 1;
+    }
+
+    /* Uptime */
+    struct timeval boottime;
+    sz = sizeof(boottime);
+    if (sysctlbyname("kern.boottime", &boottime, &sz, NULL, 0) == 0) {
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        if (now.tv_sec > boottime.tv_sec) {
+            hdr->uptime_secs = (uint64_t)(now.tv_sec - boottime.tv_sec);
+        }
+    }
+
+    /* Load average */
+    double loads[3] = {0.0, 0.0, 0.0};
+    if (getloadavg(loads, 3) == 3) {
+        hdr->load_1m_x100 = (uint32_t)(loads[0] * 100.0 + 0.5);
+        hdr->load_5m_x100 = (uint32_t)(loads[1] * 100.0 + 0.5);
+        hdr->load_15m_x100 = (uint32_t)(loads[2] * 100.0 + 0.5);
+    }
+
+    /* CPU total ticks via Mach */
+    host_cpu_load_info_data_t cpuinfo;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpuinfo, &count) == KERN_SUCCESS) {
+        hdr->cpu_total_user = cpuinfo.cpu_ticks[CPU_STATE_USER];
+        hdr->cpu_total_nice = cpuinfo.cpu_ticks[CPU_STATE_NICE];
+        hdr->cpu_total_sys = cpuinfo.cpu_ticks[CPU_STATE_SYSTEM];
+        hdr->cpu_total_idle = cpuinfo.cpu_ticks[CPU_STATE_IDLE];
+    }
+
+    /* Memory & Swap */
+    uint64_t memsize = 0;
+    sz = sizeof(memsize);
+    sysctlbyname("hw.memsize", &memsize, &sz, NULL, 0);
+    hdr->mem_total_bytes = memsize;
+
+    vm_size_t page_size = 4096;
+    host_page_size(mach_host_self(), &page_size);
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vm_count) == KERN_SUCCESS) {
+        uint64_t app_mem = (vm.internal_page_count > vm.purgeable_count)
+            ? (uint64_t)(vm.internal_page_count - vm.purgeable_count) * page_size : 0;
+        uint64_t wired = (uint64_t)vm.wire_count * page_size;
+        uint64_t compressed = (uint64_t)vm.compressor_page_count * page_size;
+        uint64_t cached = (uint64_t)(vm.external_page_count + vm.purgeable_count) * page_size;
+        uint64_t used = app_mem + wired + compressed;
+        if (used > memsize) used = memsize;
+        hdr->mem_used_bytes = used;
+        hdr->mem_cached_bytes = cached;
+        hdr->mem_available_bytes = (memsize > used) ? (memsize - used) : 0;
+    }
+
+    struct xsw_usage xsw;
+    sz = sizeof(xsw);
+    if (sysctlbyname("vm.swapusage", &xsw, &sz, NULL, 0) == 0) {
+        hdr->swap_total_bytes = (uint64_t)xsw.xsu_total;
+        hdr->swap_used_bytes = (uint64_t)xsw.xsu_used;
+    }
+
+    mac_read_disk_io(&hdr->disk_read_bytes, &hdr->disk_write_bytes);
+    mac_read_net_totals(&hdr->net_rx_bytes, &hdr->net_tx_bytes);
+    mac_read_battery(hdr);
+
+    int nbytes = proc_listallpids(NULL, 0);
+    if (nbytes > 0) hdr->proc_total_count = (uint32_t)(nbytes / (int)sizeof(pid_t));
+
+    OutBuf o;
+    out_init(&o, meta_buf, meta_cap);
+    char host[128] = "mac";
+    gethostname(host, sizeof(host) - 1);
+    host[sizeof(host) - 1] = '\0';
+    char brand[128] = "Apple Silicon";
+    sz = sizeof(brand) - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, NULL, 0) != 0) {
+        snprintf(brand, sizeof(brand), "Apple CPU");
+    }
+    out_append_clean(&o, host, 120);
+    out_append_mem(&o, "\t", 1);
+    out_append_clean(&o, brand, 120);
+    out_append_mem(&o, "\tmacOS", 6);
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    natural_t ncpu = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t info_cnt = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &info_cnt) != KERN_SUCCESS) {
+        return 0;
+    }
+    for (natural_t i = 0; i < ncpu; i++) {
+        uint64_t u = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_USER];
+        uint64_t sy = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_SYSTEM];
+        uint64_t ni = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_NICE];
+        uint64_t id = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_IDLE];
+        uint64_t active = u + sy + ni;
+        uint64_t total = active + id;
+        if (!out_printf(&o, "%u\t%llu\t%llu\n", (unsigned)i, (unsigned long long)active, (unsigned long long)total)) {
+            break;
+        }
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)info, (vm_size_t)(info_cnt * sizeof(integer_t)));
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    struct statfs *mnts = NULL;
+    int n = getmntinfo(&mnts, MNT_NOWAIT);
+    if (n <= 0 || !mnts) return 0;
+    for (int i = 0; i < n; i++) {
+        const char *fs = mnts[i].f_fstypename;
+        const char *mp = mnts[i].f_mntonname;
+        if (strcmp(fs, "devfs") == 0 || strcmp(fs, "autofs") == 0 || strcmp(fs, "nullfs") == 0) continue;
+        if (strncmp(mp, "/System/Volumes/", 16) == 0 && strcmp(mp, "/System/Volumes/Data") != 0) continue;
+        uint64_t bsize = (uint64_t)mnts[i].f_bsize;
+        uint64_t total = (uint64_t)mnts[i].f_blocks * bsize;
+        uint64_t avail = (uint64_t)mnts[i].f_bavail * bsize;
+        uint64_t free_all = (uint64_t)mnts[i].f_bfree * bsize;
+        uint64_t used = (total > free_all) ? (total - free_all) : 0;
+        if (total < 16ULL * 1024ULL * 1024ULL) continue;
+        if (!out_append_clean(&o, mp, 200)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, mnts[i].f_mntfromname, 120)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, fs, 40)) break;
+        if (!out_printf(&o, "\t%llu\t%llu\t%llu\n",
+                        (unsigned long long)total, (unsigned long long)used, (unsigned long long)avail)) {
+            break;
+        }
+    }
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap) return 0;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
+        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        if (!ifa->ifa_data) continue;
+        const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
+        if (ifd->ifi_ibytes == 0 && ifd->ifi_obytes == 0 && (ifa->ifa_flags & IFF_UP) == 0) continue;
+        int is_up = (ifa->ifa_flags & IFF_UP) ? 1 : 0;
+        if (!out_append_clean(&o, ifa->ifa_name, 64)) break;
+        if (!out_printf(&o, "\t%llu\t%llu\t%d\n",
+                        (unsigned long long)ifd->ifi_ibytes,
+                        (unsigned long long)ifd->ifi_obytes,
+                        is_up)) {
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_gpus(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    io_iterator_t iter = 0;
+    CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
+    if (!match) return 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return 0;
+    io_registry_entry_t entry;
+    int idx = 0;
+    while ((entry = IOIteratorNext(iter)) != 0 && idx < 8) {
+        CFDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(entry, (CFMutableDictionaryRef *)&props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            char gname[96];
+            snprintf(gname, sizeof(gname), "GPU %d", idx);
+            CFStringRef model = (CFStringRef)CFDictionaryGetValue(props, CFSTR("model"));
+            if (model && CFGetTypeID(model) == CFStringGetTypeID()) {
+                CFStringGetCString(model, gname, sizeof(gname), kCFStringEncodingUTF8);
+            }
+            uint64_t util = 0, vram_used = 0, vram_total = 0;
+            CFDictionaryRef perf = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("PerformanceStatistics"));
+            if (perf && CFGetTypeID(perf) == CFDictionaryGetTypeID()) {
+                int64_t v = 0;
+                CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("Device Utilization %"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) util = (uint64_t)v;
+                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("In use system memory"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) vram_used = (uint64_t)v;
+                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("vramUsedBytes"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) vram_used = (uint64_t)v;
+                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("Alloc system memory"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0) vram_total = (uint64_t)v;
+                n = (CFNumberRef)CFDictionaryGetValue(perf, CFSTR("vramFreeBytes"));
+                if (n && CFNumberGetValue(n, kCFNumberSInt64Type, &v) && v >= 0 && vram_used > 0) {
+                    vram_total = vram_used + (uint64_t)v;
+                }
+            }
+            if (!out_append_clean(&o, gname, 80)) { CFRelease(props); IOObjectRelease(entry); break; }
+            if (!out_printf(&o, "\t%llu\t%llu\t%llu\t0\n",
+                            (unsigned long long)(util > 100 ? 100 : util),
+                            (unsigned long long)vram_used,
+                            (unsigned long long)vram_total)) {
+                CFRelease(props);
+                IOObjectRelease(entry);
+                break;
+            }
+            idx++;
+            CFRelease(props);
+        }
+        IOObjectRelease(entry);
+    }
+    IOObjectRelease(iter);
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
+    /* On macOS, reading SMC/HID thermals without private APIs varies by SoC;
+       expose battery temperature from AppleSmartBattery when available. */
+    OutBuf o;
+    out_init(&o, buf, cap);
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (svc != 0) {
+        CFNumberRef temp = (CFNumberRef)IORegistryEntryCreateCFProperty(svc, CFSTR("Temperature"), kCFAllocatorDefault, 0);
+        if (temp && CFGetTypeID(temp) == CFNumberGetTypeID()) {
+            int64_t val = 0; /* centi-Kelvin or centi-Celsius depending on macOS version */
+            if (CFNumberGetValue(temp, kCFNumberSInt64Type, &val)) {
+                int64_t c_x10 = (val > 20000) ? ((val - 27315) / 10) : (val / 10);
+                if (c_x10 > 0 && c_x10 < 1200) {
+                    out_printf(&o, "Battery\t%lld\n", (long long)c_x10);
+                }
+            }
+        }
+        if (temp) CFRelease(temp);
+        IOObjectRelease(svc);
+    }
+    return (int64_t)o.len;
+}
+
+int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    int est = proc_listallpids(NULL, 0);
+    if (est <= 0) return 0;
+    size_t max_pids = (size_t)(est / (int)sizeof(pid_t)) + 128;
+    pid_t *pids = (pid_t *)malloc(max_pids * sizeof(pid_t));
+    if (!pids) return 0;
+    int actual_bytes = proc_listallpids(pids, (int)(max_pids * sizeof(pid_t)));
+    int count = (actual_bytes > 0) ? (actual_bytes / (int)sizeof(pid_t)) : 0;
+
+    for (int i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        struct proc_taskinfo ti;
+        struct proc_bsdinfo bi;
+        int has_ti = (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti));
+        int has_bi = (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == (int)sizeof(bi));
+        if (!has_bi && !has_ti) continue;
+
+        uint64_t rss = has_ti ? (uint64_t)ti.pti_resident_size : 0;
+        uint64_t cpu_ns = has_ti ? ((uint64_t)ti.pti_total_user + (uint64_t)ti.pti_total_system) : 0;
+        int ppid = has_bi ? (int)bi.pbi_ppid : 0;
+        uid_t uid = has_bi ? bi.pbi_uid : 0;
+        char state = 'S';
+        if (has_bi) {
+            if (bi.pbi_status == SRUN) state = 'R';
+            else if (bi.pbi_status == SZOMB) state = 'Z';
+            else if (bi.pbi_status == SSTOP) state = 'T';
+        }
+        char name[128] = "";
+        if (has_bi && bi.pbi_name[0] != '\0') snprintf(name, sizeof(name), "%s", bi.pbi_name);
+        else if (has_bi && bi.pbi_comm[0] != '\0') snprintf(name, sizeof(name), "%s", bi.pbi_comm);
+        else proc_name(pid, name, sizeof(name));
+        if (name[0] == '\0') snprintf(name, sizeof(name), "pid-%d", (int)pid);
+
+        char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+        pathbuf[0] = '\0';
+        if (proc_pidpath(pid, pathbuf, sizeof(pathbuf)) <= 0) {
+            snprintf(pathbuf, sizeof(pathbuf), "%s", name);
+        }
+
+        char uid_fb[32];
+        const char *uname = lookup_uid_name(uid, uid_fb);
+        if (!out_printf(&o, "%d\t%d\t%u\t%llu\t%llu\t%c\t",
+                        (int)pid, ppid, (unsigned)uid,
+                        (unsigned long long)rss,
+                        (unsigned long long)cpu_ns,
+                        state)) {
+            break;
+        }
+        if (!out_append_clean(&o, uname, 32)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, name, 64)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, pathbuf, 128)) break;
+        if (!out_append_mem(&o, "\n", 1)) break;
+    }
+    free(pids);
+    return (int64_t)o.len;
+}
+
+#else
+/* Unsupported OS stub */
+int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_cap) {
+    (void)meta_buf; (void)meta_cap;
+    if (hdr) memset(hdr, 0, sizeof(*hdr));
+    return 0;
+}
+int64_t xray_sys_cores(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_disks(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_nets(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_gpus(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_thermals(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_procs(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+#endif

@@ -1,0 +1,324 @@
+namespace xray.sys
+
+/// Raw C header returned by `xray_sys_header`.
+@repr(C)
+@derive(Eq)
+pub struct RawHeader {
+    pub uptime_secs: u64 = 0
+    pub load_1m_x100: u32 = 0
+    pub load_5m_x100: u32 = 0
+    pub load_15m_x100: u32 = 0
+    pub cpu_count: u32 = 1
+
+    pub cpu_total_user: u64 = 0
+    pub cpu_total_nice: u64 = 0
+    pub cpu_total_sys: u64 = 0
+    pub cpu_total_idle: u64 = 0
+    pub cpu_total_iowait: u64 = 0
+    pub cpu_total_irq: u64 = 0
+
+    pub mem_total_bytes: u64 = 0
+    pub mem_used_bytes: u64 = 0
+    pub mem_cached_bytes: u64 = 0
+    pub mem_available_bytes: u64 = 0
+    pub swap_total_bytes: u64 = 0
+    pub swap_used_bytes: u64 = 0
+
+    pub disk_read_bytes: u64 = 0
+    pub disk_write_bytes: u64 = 0
+    pub net_rx_bytes: u64 = 0
+    pub net_tx_bytes: u64 = 0
+
+    pub battery_present: u32 = 0
+    pub battery_pct_x10: u32 = 0
+    pub battery_state: u32 = 0
+    pub battery_power_mw: u32 = 0
+    pub battery_mins_left: u32 = 0
+    pub os_kind: u32 = 0
+
+    pub clk_tck: u64 = 100
+    pub proc_total_count: u32 = 0
+    pub reserved: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct RawCore {
+    pub id: u32 = 0
+    pub active: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(Eq)
+pub struct RawDisk {
+    pub mount: str = ""
+    pub device: str = ""
+    pub fstype: str = ""
+    pub total_bytes: u64 = 0
+    pub used_bytes: u64 = 0
+    pub avail_bytes: u64 = 0
+}
+
+@derive(Eq)
+pub struct RawNet {
+    pub iface: str = ""
+    pub rx_bytes: u64 = 0
+    pub tx_bytes: u64 = 0
+    pub is_up: bool = false
+}
+
+@derive(Eq)
+pub struct RawGpu {
+    pub name: str = ""
+    pub util_pct: u32 = 0
+    pub vram_used_bytes: u64 = 0
+    pub vram_total_bytes: u64 = 0
+    pub temp_c_x10: u32 = 0
+}
+
+@derive(Eq)
+pub struct RawThermal {
+    pub label: str = ""
+    pub temp_c_x10: u32 = 0
+}
+
+@derive(Eq)
+pub struct RawProc {
+    pub pid: i32 = 0
+    pub ppid: i32 = 0
+    pub uid: u32 = 0
+    pub rss_bytes: u64 = 0
+    pub cpu_ticks: u64 = 0
+    pub state: str = "S"
+    pub user: str = ""
+    pub name: str = ""
+    pub cmdline: str = ""
+}
+
+pub struct RawSample {
+    pub timestamp_ns: u64 = 0
+    pub header: RawHeader = RawHeader {}
+    pub hostname: str = ""
+    pub cpu_brand: str = ""
+    pub os_label: str = ""
+    pub cores: Vec<RawCore> = []
+    pub disks: Vec<RawDisk> = []
+    pub nets: Vec<RawNet> = []
+    pub gpus: Vec<RawGpu> = []
+    pub thermals: Vec<RawThermal> = []
+    pub procs: Vec<RawProc> = []
+}
+
+@derive(Copy, Eq)
+pub enum SignalOutcome {
+    Ok
+    PermissionDenied
+    NotFound
+    InvalidTarget
+    Failed { code: i32 }
+}
+
+pub extern service XraySys {
+    fn header(mut hdr: RawHeader, mut meta_buf: [u8]) -> i64 = "xray_sys_header"
+    fn cores(mut buf: [u8]) -> i64 = "xray_sys_cores"
+    fn disks(mut buf: [u8]) -> i64 = "xray_sys_disks"
+    fn nets(mut buf: [u8]) -> i64 = "xray_sys_nets"
+    fn gpus(mut buf: [u8]) -> i64 = "xray_sys_gpus"
+    fn thermals(mut buf: [u8]) -> i64 = "xray_sys_thermals"
+    fn procs(mut buf: [u8]) -> i64 = "xray_sys_procs"
+    fn kill_pid(pid: i32) -> i32 = "xray_sys_kill"
+}
+
+pub service SystemProbe {
+    fn sample() -> RawSample
+    fn kill_pid(pid: i32) -> SignalOutcome
+}
+
+pub fn decode_signal_errno(code: i32) -> SignalOutcome {
+    if code == 0 {
+        .Ok
+    } else if code == 1 || code == 13 {
+        .PermissionDenied
+    } else if code == 3 {
+        .NotFound
+    } else if code == 22 {
+        .InvalidTarget
+    } else {
+        .Failed { code }
+    }
+}
+
+priv fn parse_u64_or_zero(s: str) -> u64 {
+    std.num.parse_u64(s.trim()) ?? 0
+}
+
+priv fn parse_i32_or_zero(s: str) -> i32 {
+    let v = std.num.parse_i64(s.trim()) ?? 0
+    v.to_i32()
+}
+
+pub fn parse_meta(text: str) -> (str, str, str) {
+    let parts = text.split("\t")
+    let host = if parts.len() > 0 { parts[0].clone() } else { "host" }
+    let brand = if parts.len() > 1 { parts[1].clone() } else { "CPU" }
+    let os_lbl = if parts.len() > 2 { parts[2].clone() } else { "OS" }
+    (host, brand, os_lbl)
+}
+
+pub fn parse_cores(text: str) -> Vec<RawCore> {
+    let out: Vec<RawCore> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 3 { continue }
+        out.push(RawCore {
+            id: parse_u64_or_zero(cols[0]).to_u32()
+            active: parse_u64_or_zero(cols[1])
+            total: parse_u64_or_zero(cols[2])
+        })
+    }
+    out
+}
+
+pub fn parse_disks(text: str) -> Vec<RawDisk> {
+    let out: Vec<RawDisk> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 6 { continue }
+        out.push(RawDisk {
+            mount: cols[0].clone()
+            device: cols[1].clone()
+            fstype: cols[2].clone()
+            total_bytes: parse_u64_or_zero(cols[3])
+            used_bytes: parse_u64_or_zero(cols[4])
+            avail_bytes: parse_u64_or_zero(cols[5])
+        })
+    }
+    out
+}
+
+pub fn parse_nets(text: str) -> Vec<RawNet> {
+    let out: Vec<RawNet> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 4 { continue }
+        out.push(RawNet {
+            iface: cols[0].clone()
+            rx_bytes: parse_u64_or_zero(cols[1])
+            tx_bytes: parse_u64_or_zero(cols[2])
+            is_up: parse_u64_or_zero(cols[3]) != 0
+        })
+    }
+    out
+}
+
+pub fn parse_gpus(text: str) -> Vec<RawGpu> {
+    let out: Vec<RawGpu> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 5 { continue }
+        out.push(RawGpu {
+            name: cols[0].clone()
+            util_pct: parse_u64_or_zero(cols[1]).to_u32()
+            vram_used_bytes: parse_u64_or_zero(cols[2])
+            vram_total_bytes: parse_u64_or_zero(cols[3])
+            temp_c_x10: parse_u64_or_zero(cols[4]).to_u32()
+        })
+    }
+    out
+}
+
+pub fn parse_thermals(text: str) -> Vec<RawThermal> {
+    let out: Vec<RawThermal> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 2 { continue }
+        out.push(RawThermal {
+            label: cols[0].clone()
+            temp_c_x10: parse_u64_or_zero(cols[1]).to_u32()
+        })
+    }
+    out
+}
+
+pub fn parse_procs(text: str) -> Vec<RawProc> {
+    let out: Vec<RawProc> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 9 { continue }
+        out.push(RawProc {
+            pid: parse_i32_or_zero(cols[0])
+            ppid: parse_i32_or_zero(cols[1])
+            uid: parse_u64_or_zero(cols[2]).to_u32()
+            rss_bytes: parse_u64_or_zero(cols[3])
+            cpu_ticks: parse_u64_or_zero(cols[4])
+            state: cols[5].clone()
+            user: cols[6].clone()
+            name: cols[7].clone()
+            cmdline: cols[8].clone()
+        })
+    }
+    out
+}
+
+priv fn bytes_to_str(buf: Vec<u8>, n: i64) -> str {
+    if n <= 0 { return "" }
+    let len = n.to_u64()
+    let clamped = if len > buf.len() { buf.len() } else { len }
+    std.text.from_utf8_lossy(buf.view_of()[0..clamped])
+}
+
+pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
+    fn sample() -> RawSample {
+        let hdr = RawHeader {}
+        let meta_buf = Vec.filled<u8>(512, 0u8)
+        let meta_n = XraySys.header(mut hdr, mut meta_buf.items.slice_mut(0, 512))
+        let (hostname, cpu_brand, os_label) = parse_meta(bytes_to_str(meta_buf, meta_n))
+
+        let core_buf = Vec.filled<u8>(16384, 0u8)
+        let core_n = XraySys.cores(mut core_buf.items.slice_mut(0, 16384))
+        let cores = parse_cores(bytes_to_str(core_buf, core_n))
+
+        let disk_buf = Vec.filled<u8>(16384, 0u8)
+        let disk_n = XraySys.disks(mut disk_buf.items.slice_mut(0, 16384))
+        let disks = parse_disks(bytes_to_str(disk_buf, disk_n))
+
+        let net_buf = Vec.filled<u8>(16384, 0u8)
+        let net_n = XraySys.nets(mut net_buf.items.slice_mut(0, 16384))
+        let nets = parse_nets(bytes_to_str(net_buf, net_n))
+
+        let gpu_buf = Vec.filled<u8>(8192, 0u8)
+        let gpu_n = XraySys.gpus(mut gpu_buf.items.slice_mut(0, 8192))
+        let gpus = parse_gpus(bytes_to_str(gpu_buf, gpu_n))
+
+        let therm_buf = Vec.filled<u8>(8192, 0u8)
+        let therm_n = XraySys.thermals(mut therm_buf.items.slice_mut(0, 8192))
+        let thermals = parse_thermals(bytes_to_str(therm_buf, therm_n))
+
+        let proc_buf = Vec.filled<u8>(262144, 0u8)
+        let proc_n = XraySys.procs(mut proc_buf.items.slice_mut(0, 262144))
+        let procs = parse_procs(bytes_to_str(proc_buf, proc_n))
+
+        RawSample {
+            timestamp_ns: std.perf.now_ns()
+            header: hdr
+            hostname
+            cpu_brand
+            os_label
+            cores
+            disks
+            nets
+            gpus
+            thermals
+            procs
+        }
+    }
+
+    fn kill_pid(pid: i32) -> SignalOutcome {
+        decode_signal_errno(XraySys.kill_pid(pid))
+    }
+}
