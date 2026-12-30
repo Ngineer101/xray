@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>See every resource. Kill what's eating RAM.</strong><br />
-  A calm, minimalist dark native system monitor for macOS and Linux, written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+  A calm, minimalist desktop resource monitor for macOS and Linux, written in <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
 <p align="center">
-  <a href="https://xray.minimalizt.dev">Website</a> ·
+  <a href="https://xray.minimalizt.dev">Website &amp; Live Preview</a> ·
   <a href="#install">Install</a> ·
   <a href="#how-to-use">How-To</a> ·
   <a href="https://github.com/Ngineer101/xray/releases">Releases</a>
@@ -24,14 +24,14 @@
 
 ## Why xray
 
-Most system monitors either drown you in noisy neon charts or ship an entire Chromium runtime just to show how much memory Chrome is using.
+Most system monitors either drown you in noisy charts or wrap an entire web browser just to show how much memory your browser is using.
 
-**xray** is a single native binary — Metal & AppKit on macOS, Wayland/X11 & Vulkan on Linux — designed to stay quiet in the background until something spikes, then give you immediate clarity and control.
+**xray** is a tiny native desktop app for macOS and Linux designed to stay quiet in the background until something spikes — then give you immediate clarity and control.
 
-- **Every accessible resource:** Total & per-core CPU, memory & swap, mounted disk capacity & live R/W throughput, network Rx/Tx rates, GPUs & VRAM (Linux DRM/NVML; macOS IOKit), battery charge/wattage, and thermal sensors.
-- **Grouped app explorer:** Multi-process apps (Chrome, VS Code, language servers) aggregate into one expandable row with combined RAM & CPU so you see the true cost of an app at a glance.
-- **Direct `SIGKILL`, zero friction:** Click **High RAM** to isolate memory hogs, select a process or entire app group, review the PIDs & RAM to reclaim, and kill it cleanly behind a confirmation modal (with PID `<= 1` and self-PID protection).
-- **Direct OS probes:** Reads `/proc`, `/sys`, Mach, `libproc`, and IOKit directly in C with zero subprocess spawns (~1–3 ms per sample) on a calm 5-second cadence with flat memory usage.
+- **Every resource in one place:** Track CPU (total & per-core), memory & swap, mounted drives & live read/write throughput, network activity, GPU & VRAM, battery health, and thermal sensors.
+- **See what an app actually uses:** Multi-process apps (Chrome, VS Code, language servers) group into one expandable row with combined RAM & CPU so you see the true total — and can inspect individual helpers or stop the whole app at once.
+- **Stop runaway apps safely:** Filter down to **High RAM** consumers, select a task or entire app group, review the memory to reclaim, and force-quit (`SIGKILL`) behind a confirmation modal — with built-in protection for critical OS processes and `xray` itself.
+- **Stays out of your way:** Native binary (~1.1 MB release archive) that refreshes calmly every 5 seconds with flat memory usage and zero background bloat.
 
 <details>
 <summary><strong>More screenshots (Hardware sensors &amp; Kill confirmation)</strong></summary>
