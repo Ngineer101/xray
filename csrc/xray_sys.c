@@ -1,5 +1,9 @@
+#if defined(__linux__)
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "xray_sys.h"
 
