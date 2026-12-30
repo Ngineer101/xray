@@ -351,7 +351,8 @@ pub fn primary_net_label(nets: Vec<NetView>) -> str {
         let n = nets[i]
         if n.iface == iface {
             if !n.label.is_empty() && n.label != n.iface {
-                return truncate_text("${n.label} · ${n.iface}", 24)
+                let combined = "${n.label} · ${n.iface}"
+                return truncate_text(combined, 24).clone()
             }
             return n.iface.clone()
         }
