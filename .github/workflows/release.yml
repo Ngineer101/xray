@@ -71,15 +71,20 @@ jobs:
           curl -fsSL "$WGPU_URL" -o "${RUNNER_TEMP}/${WGPU_ZIP}"
           unzip -q "${RUNNER_TEMP}/${WGPU_ZIP}" -d "$WGPU_DIR"
 
-          # Blood clears CPATH/C_INCLUDE_PATH when compiling native deps; wrap clang-19 so
-          # wgpu-native headers/libs are always visible and UI_LINUX_HAS_WGPU=1 is enforced.
-          cat > "${RUNNER_TEMP}/wgpu-clang" <<EOF
+          # Install into /usr/local/{include,lib} so Blood's external-package header allowlist
+          # accepts <webgpu/webgpu.h> and pkg/ui finds it via its built-in /usr/local paths.
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -R "${WGPU_DIR}/include/"* /usr/local/include/
+          sudo cp -L "${WGPU_DIR}/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
+          sudo ldconfig
+
+          cat > "${RUNNER_TEMP}/wgpu-clang" <<'EOF'
           #!/bin/sh
-          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"${WGPU_DIR}/include" -L"${WGPU_DIR}/lib" -Wl,-rpath,"${WGPU_DIR}/lib" "\$@"
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 "$@"
           EOF
           chmod +x "${RUNNER_TEMP}/wgpu-clang"
           echo "BLOOD_CC=${RUNNER_TEMP}/wgpu-clang" >> "$GITHUB_ENV"
-          echo "WGPU_LIB_DIR=${WGPU_DIR}/lib" >> "$GITHUB_ENV"
+          echo "WGPU_LIB_DIR=/usr/local/lib" >> "$GITHUB_ENV"
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
