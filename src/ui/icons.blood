@@ -1,0 +1,187 @@
+namespace xray.ui
+
+priv const PI_F: f32 = 3.14159265
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x, y)
+}
+
+priv fn draw_rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    c.line(pt(x, y), pt(x + w, y), st)
+    c.line(pt(x + w, y), pt(x + w, y + h), st)
+    c.line(pt(x + w, y + h), pt(x, y + h), st)
+    c.line(pt(x, y + h), pt(x, y), st)
+}
+
+/// Brand pulse waveform icon (`xray`)
+pub fn icon_pulse<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.75, ink }
+        c.line(pt(2.0 * s, 12.0 * s), pt(6.0 * s, 12.0 * s), st)
+        c.line(pt(6.0 * s, 12.0 * s), pt(9.0 * s, 4.0 * s), st)
+        c.line(pt(9.0 * s, 4.0 * s), pt(15.0 * s, 20.0 * s), st)
+        c.line(pt(15.0 * s, 20.0 * s), pt(18.0 * s, 12.0 * s), st)
+        c.line(pt(18.0 * s, 12.0 * s), pt(22.0 * s, 12.0 * s), st)
+    })
+}
+
+/// CPU microchip outline icon
+pub fn icon_cpu<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        draw_rect_outline(mut c, 5.0 * s, 5.0 * s, 14.0 * s, 14.0 * s, st)
+        draw_rect_outline(mut c, 9.5 * s, 9.5 * s, 5.0 * s, 5.0 * s, st)
+        c.line(pt(9.0 * s, 1.5 * s), pt(9.0 * s, 5.0 * s), st)
+        c.line(pt(15.0 * s, 1.5 * s), pt(15.0 * s, 5.0 * s), st)
+        c.line(pt(9.0 * s, 19.0 * s), pt(9.0 * s, 22.5 * s), st)
+        c.line(pt(15.0 * s, 19.0 * s), pt(15.0 * s, 22.5 * s), st)
+        c.line(pt(1.5 * s, 9.0 * s), pt(5.0 * s, 9.0 * s), st)
+        c.line(pt(1.5 * s, 15.0 * s), pt(5.0 * s, 15.0 * s), st)
+        c.line(pt(19.0 * s, 9.0 * s), pt(22.5 * s, 9.0 * s), st)
+        c.line(pt(19.0 * s, 15.0 * s), pt(22.5 * s, 15.0 * s), st)
+    })
+}
+
+/// Memory module outline icon
+pub fn icon_memory<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        draw_rect_outline(mut c, 2.5 * s, 6.0 * s, 19.0 * s, 12.0 * s, st)
+        c.line(pt(6.5 * s, 9.5 * s), pt(6.5 * s, 14.5 * s), st)
+        c.line(pt(10.0 * s, 9.5 * s), pt(10.0 * s, 14.5 * s), st)
+        c.line(pt(14.0 * s, 9.5 * s), pt(14.0 * s, 14.5 * s), st)
+        c.line(pt(17.5 * s, 9.5 * s), pt(17.5 * s, 14.5 * s), st)
+    })
+}
+
+/// Hard-drive outline icon
+pub fn icon_disk<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        c.line(pt(5.5 * s, 5.0 * s), pt(18.5 * s, 5.0 * s), st)
+        c.line(pt(18.5 * s, 5.0 * s), pt(21.5 * s, 12.0 * s), st)
+        c.line(pt(5.5 * s, 5.0 * s), pt(2.5 * s, 12.0 * s), st)
+        draw_rect_outline(mut c, 2.5 * s, 12.0 * s, 19.0 * s, 7.0 * s, st)
+        c.line(pt(6.0 * s, 15.5 * s), pt(8.0 * s, 15.5 * s), st)
+        c.line(pt(10.5 * s, 15.5 * s), pt(12.5 * s, 15.5 * s), st)
+    })
+}
+
+/// Network up/down transfer arrows icon
+pub fn icon_network<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        // Up arrow (left)
+        c.line(pt(7.5 * s, 20.0 * s), pt(7.5 * s, 4.5 * s), st)
+        c.line(pt(4.0 * s, 8.0 * s), pt(7.5 * s, 4.5 * s), st)
+        c.line(pt(11.0 * s, 8.0 * s), pt(7.5 * s, 4.5 * s), st)
+        // Down arrow (right)
+        c.line(pt(16.5 * s, 4.0 * s), pt(16.5 * s, 19.5 * s), st)
+        c.line(pt(13.0 * s, 16.0 * s), pt(16.5 * s, 19.5 * s), st)
+        c.line(pt(20.0 * s, 16.0 * s), pt(16.5 * s, 19.5 * s), st)
+    })
+}
+
+/// GPU card outline icon
+pub fn icon_gpu<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        draw_rect_outline(mut c, 3.0 * s, 5.5 * s, 18.0 * s, 13.0 * s, st)
+        c.arc(pt(9.0 * s, 12.0 * s), 2.8 * s, 0.0, PI_F * 2.0, st)
+        c.line(pt(14.5 * s, 9.0 * s), pt(18.0 * s, 9.0 * s), st)
+        c.line(pt(14.5 * s, 12.0 * s), pt(18.0 * s, 12.0 * s), st)
+        c.line(pt(14.5 * s, 15.0 * s), pt(17.5 * s, 15.0 * s), st)
+    })
+}
+
+/// Battery outline icon
+pub fn icon_battery<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        draw_rect_outline(mut c, 2.5 * s, 7.0 * s, 16.0 * s, 10.0 * s, st)
+        c.line(pt(21.5 * s, 10.0 * s), pt(21.5 * s, 14.0 * s), st)
+        c.line(pt(6.5 * s, 10.0 * s), pt(6.5 * s, 14.0 * s), st)
+        c.line(pt(10.5 * s, 10.0 * s), pt(10.5 * s, 14.0 * s), st)
+        c.line(pt(14.5 * s, 10.0 * s), pt(14.5 * s, 14.0 * s), st)
+    })
+}
+
+/// Thermometer outline icon
+pub fn icon_thermal<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        c.line(pt(10.0 * s, 4.0 * s), pt(10.0 * s, 13.5 * s), st)
+        c.line(pt(14.0 * s, 4.0 * s), pt(14.0 * s, 13.5 * s), st)
+        c.arc(pt(12.0 * s, 4.0 * s), 2.0 * s, PI_F, PI_F * 2.0, st)
+        c.arc(pt(12.0 * s, 16.5 * s), 4.0 * s, 0.0, PI_F * 2.0, st)
+    })
+}
+
+/// Magnifying glass search icon
+pub fn icon_search<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.6, ink }
+        c.arc(pt(10.5 * s, 10.5 * s), 6.5 * s, 0.0, PI_F * 2.0, st)
+        c.line(pt(15.5 * s, 15.5 * s), pt(20.5 * s, 20.5 * s), st)
+    })
+}
+
+/// Subtle warning triangle icon for High-RAM rows
+pub fn icon_alert<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        c.line(pt(12.0 * s, 3.5 * s), pt(21.0 * s, 19.5 * s), st)
+        c.line(pt(21.0 * s, 19.5 * s), pt(3.0 * s, 19.5 * s), st)
+        c.line(pt(3.0 * s, 19.5 * s), pt(12.0 * s, 3.5 * s), st)
+        c.line(pt(12.0 * s, 9.5 * s), pt(12.0 * s, 13.5 * s), st)
+        c.line(pt(12.0 * s, 16.2 * s), pt(12.0 * s, 17.2 * s), st)
+    })
+}
+
+/// Circle-X icon for Kill action & modal
+pub fn icon_kill<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+        c.arc(pt(12.0 * s, 12.0 * s), 9.0 * s, 0.0, PI_F * 2.0, st)
+        c.line(pt(9.0 * s, 9.0 * s), pt(15.0 * s, 15.0 * s), st)
+        c.line(pt(15.0 * s, 9.0 * s), pt(9.0 * s, 15.0 * s), st)
+    })
+}
+
+/// Network interface signal icon (replaces status dot)
+pub fn icon_wifi<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+        c.arc(pt(12.0 * s, 19.0 * s), 12.0 * s, PI_F * 1.25, PI_F * 1.75, st)
+        c.arc(pt(12.0 * s, 19.0 * s), 8.0 * s, PI_F * 1.25, PI_F * 1.75, st)
+        c.arc(pt(12.0 * s, 19.0 * s), 4.0 * s, PI_F * 1.25, PI_F * 1.75, st)
+        c.line(pt(12.0 * s, 18.5 * s), pt(12.0 * s, 19.8 * s), st)
+    })
+}
+
+/// Clean vector chevron (`expanded`: down, collapsed: right)
+pub fn icon_chevron<Msg>(mut v: ui.View<Msg>, key: str, size: f32, expanded: bool, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.75, ink }
+        if expanded {
+            c.line(pt(6.0 * s, 9.0 * s), pt(12.0 * s, 15.0 * s), st)
+            c.line(pt(12.0 * s, 15.0 * s), pt(18.0 * s, 9.0 * s), st)
+        } else {
+            c.line(pt(9.0 * s, 6.0 * s), pt(15.0 * s, 12.0 * s), st)
+            c.line(pt(15.0 * s, 12.0 * s), pt(9.0 * s, 18.0 * s), st)
+        }
+    })
+}

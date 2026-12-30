@@ -1,0 +1,157 @@
+namespace xray.ui
+
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn paint_series(
+    mut c: ui.canvas.Ctx,
+    values: Vec<f32>,
+    max_val: f32,
+    ink: ui.Color,
+    fill_alpha: f32,
+    stroke_w: f32,
+) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w <= 2.0 || h <= 2.0 { return }
+    let n = values.len()
+    if n == 0 { return }
+    let denom = if max_val <= 0.0001 { 1.0 } else { max_val }
+    let pad_y: f32 = 3.0
+    let usable_h = if h > pad_y * 2.0 { h - pad_y * 2.0 } else { h }
+    let base_y = h - 1.0
+    let top_fill = ink.with_alpha(fill_alpha)
+    let bot_fill = ink.with_alpha(0.02)
+    let st = ui.canvas.StrokeStyle { width: stroke_w, ink }
+
+    if n == 1 {
+        let t = clamp01(values[0] / denom)
+        let y = pad_y + usable_h * (1.0 - t)
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), st)
+        return
+    }
+
+    let slots = if n < 2 { 1.0 } else { (n - 1).to_f32() }
+    for i in 0..(n - 1) {
+        let x0 = (i.to_f32() / slots) * w
+        let x1 = ((i + 1).to_f32() / slots) * w
+        let t0 = clamp01(values[i] / denom)
+        let t1 = clamp01(values[i + 1] / denom)
+        let y0 = pad_y + usable_h * (1.0 - t0)
+        let y1 = pad_y + usable_h * (1.0 - t1)
+
+        if fill_alpha > 0.0 {
+            let p0 = ui.canvas.Pt.new(x0, y0)
+            let p1 = ui.canvas.Pt.new(x1, y1)
+            let b0 = ui.canvas.Pt.new(x0, base_y)
+            let b1 = ui.canvas.Pt.new(x1, base_y)
+            c.tri(p0, p1, b1, top_fill, top_fill, bot_fill, 0u32)
+            c.tri(p0, b1, b0, top_fill, bot_fill, bot_fill, 0u32)
+        }
+        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), st)
+    }
+}
+
+pub fn draw_sparkline<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    h: f32,
+    values: Vec<f32>,
+    max_val: f32,
+    ink: ui.Color,
+) {
+    let vals = values.clone()
+    v.canvas_static(key, ui.Size { w, h }, { mut c =>
+        let gw = c.bounds.w
+        let gh = c.bounds.h
+        let guide = ui.canvas.StrokeStyle { width: 1.0, ink: border_subtle().with_alpha(0.70) }
+        c.line(ui.canvas.Pt.new(0.0, gh * 0.5), ui.canvas.Pt.new(gw, gh * 0.5), guide)
+        c.line(ui.canvas.Pt.new(0.0, gh - 0.5), ui.canvas.Pt.new(gw, gh - 0.5), guide)
+        paint_series(mut c, vals, max_val, ink, 0.18, 1.6)
+    })
+}
+
+pub fn draw_dual_sparkline<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    h: f32,
+    primary: Vec<f32>,
+    secondary: Vec<f32>,
+    max_val: f32,
+    ink_a: ui.Color,
+    ink_b: ui.Color,
+) {
+    let a = primary.clone()
+    let b = secondary.clone()
+    v.canvas_static(key, ui.Size { w, h }, { mut c =>
+        let gw = c.bounds.w
+        let gh = c.bounds.h
+        let guide = ui.canvas.StrokeStyle { width: 1.0, ink: border_subtle().with_alpha(0.70) }
+        c.line(ui.canvas.Pt.new(0.0, gh * 0.5), ui.canvas.Pt.new(gw, gh * 0.5), guide)
+        c.line(ui.canvas.Pt.new(0.0, gh - 0.5), ui.canvas.Pt.new(gw, gh - 0.5), guide)
+        paint_series(mut c, b, max_val, ink_b, 0.08, 1.25)
+        paint_series(mut c, a, max_val, ink_a, 0.18, 1.6)
+    })
+}
+
+pub fn draw_meter_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    pct: f32,
+    fill_color: ui.Color,
+) {
+    let clamped = clamp01(pct / 100.0)
+    let fill_w = clamped * width
+    let track_st = v.style(ui.Style {
+        bg: .Some(bg_track())
+        radius: height * 0.5
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(fill_color)
+        radius: height * 0.5
+    })
+    v.stack(key, ui.Box { style: track_st, w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        if fill_w >= 1.0 {
+            v.rect("fill", ui.Box { style: fill_st, w: .Fixed(fill_w), h: .Fixed(height) })
+        }
+    }
+}
+
+pub fn draw_stacked_meter<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    pct_a: f32,
+    col_a: ui.Color,
+    pct_b: f32,
+    col_b: ui.Color,
+) {
+    let a = clamp01(pct_a / 100.0)
+    let b = clamp01(pct_b / 100.0)
+    let rem = if a >= 1.0 { 0.0 } else { 1.0 - a }
+    let b_clamped = if b > rem { rem } else { b }
+    let wa = a * width
+    let wb = b_clamped * width
+    let track_st = v.style(ui.Style {
+        bg: .Some(bg_track())
+        radius: height * 0.5
+        clip_children: true
+    })
+    let st_a = v.style(ui.Style { bg: .Some(col_a) })
+    let st_b = v.style(ui.Style { bg: .Some(col_b) })
+    v.row(key, ui.Box { style: track_st, w: .Fixed(width), h: .Fixed(height), gap: 0.0 }) { mut v =>
+        if wa >= 1.0 {
+            v.rect("a", ui.Box { style: st_a, w: .Fixed(wa), h: .Fixed(height) })
+        }
+        if wb >= 1.0 {
+            v.rect("b", ui.Box { style: st_b, w: .Fixed(wb), h: .Fixed(height) })
+        }
+    }
+}

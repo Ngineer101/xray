@@ -1,0 +1,137 @@
+namespace xray.ui
+
+// Monochrome + Muted Ice-Blue + Restrained Danger palette
+
+pub fn bg_canvas() -> ui.Color { ui.Color.from_rgb(0x0A0B0Eu32, 1.0) }
+pub fn bg_card() -> ui.Color { ui.Color.from_rgb(0x111318u32, 1.0) }
+pub fn bg_elevated() -> ui.Color { ui.Color.from_rgb(0x171A21u32, 1.0) }
+pub fn bg_hover() -> ui.Color { ui.Color.from_rgb(0x1D212Au32, 1.0) }
+pub fn bg_pressed() -> ui.Color { ui.Color.from_rgb(0x232833u32, 1.0) }
+pub fn bg_selected() -> ui.Color { ui.Color.from_rgb(0x7CB3D9u32, 0.09) }
+pub fn bg_track() -> ui.Color { ui.Color.from_rgb(0x1C1F27u32, 1.0) }
+pub fn bg_scrim() -> ui.Color { ui.Color.from_rgb(0x06070Au32, 0.72) }
+
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0x22252Eu32, 1.0) }
+pub fn border_selected() -> ui.Color { ui.Color.from_rgb(0x7CB3D9u32, 0.38) }
+
+pub fn ink_primary() -> ui.Color { ui.Color.from_rgb(0xF2F4F8u32, 1.0) }
+pub fn ink_secondary() -> ui.Color { ui.Color.from_rgb(0x8D95A5u32, 1.0) }
+pub fn ink_muted() -> ui.Color { ui.Color.from_rgb(0x5C6370u32, 1.0) }
+pub fn ink_label() -> ui.Color { ui.Color.from_rgb(0x68707Eu32, 1.0) }
+pub fn ink_icon() -> ui.Color { ui.Color.from_rgb(0x858D9Du32, 1.0) }
+
+// Neutral silver charts & bars
+pub fn spark_primary() -> ui.Color { ui.Color.from_rgb(0xD8DEE9u32, 1.0) }
+pub fn spark_secondary() -> ui.Color { ui.Color.from_rgb(0x626A7Au32, 1.0) }
+pub fn bar_primary() -> ui.Color { ui.Color.from_rgb(0xC8D0DCu32, 1.0) }
+pub fn bar_secondary() -> ui.Color { ui.Color.from_rgb(0x4C5464u32, 1.0) }
+pub fn bar_row_neutral() -> ui.Color { ui.Color.from_rgb(0x9BA4B5u32, 1.0) }
+
+// Single muted ice-blue accent
+pub fn accent_ice() -> ui.Color { ui.Color.from_rgb(0x7CB3D9u32, 1.0) }
+
+// Restrained danger rose (Kill & high-RAM warnings only)
+pub fn accent_danger() -> ui.Color { ui.Color.from_rgb(0xE56B7Au32, 1.0) }
+pub fn accent_danger_text() -> ui.Color { ui.Color.from_rgb(0xE88B96u32, 1.0) }
+pub fn accent_danger_bar() -> ui.Color { ui.Color.from_rgb(0xD95B6Eu32, 0.78) }
+pub fn accent_danger_solid() -> ui.Color { ui.Color.from_rgb(0xD9465Au32, 1.0) }
+
+pub fn font_ui(size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true }
+}
+
+pub fn font_num(size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true, tabular_digits: true }
+}
+
+pub fn font_num_right(size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true, align: .Right, tabular_digits: true }
+}
+
+pub fn font_micro_upper(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.7 }
+}
+
+pub fn card_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+}
+
+pub fn pill_style<Msg>(mut v: ui.View<Msg>, active: bool) -> ui.StyleId {
+    if active {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x7CB3D9u32, 0.12))
+            hover_bg: .Some(ui.Color.from_rgb(0x7CB3D9u32, 0.18))
+            pressed_bg: .Some(ui.Color.from_rgb(0x7CB3D9u32, 0.24))
+            border: .Some(border_selected())
+            border_w: 1.0
+            color: .Some(ink_primary())
+            font: font_ui(12.0, ui.FACE_MEDIUM)
+            radius: 7.0
+            pad: ui.Insets.xy(10.0, 5.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(bg_elevated())
+            hover_bg: .Some(bg_hover())
+            pressed_bg: .Some(bg_pressed())
+            border: .Some(border_subtle())
+            border_w: 1.0
+            color: .Some(ink_secondary())
+            hover_color: .Some(ink_primary())
+            font: font_ui(12.0, ui.FACE_REGULAR)
+            radius: 7.0
+            pad: ui.Insets.xy(10.0, 5.0)
+        })
+    }
+}
+
+pub fn danger_button_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xD9465Au32, 0.16))
+        hover_bg: .Some(ui.Color.from_rgb(0xD9465Au32, 0.26))
+        pressed_bg: .Some(ui.Color.from_rgb(0xD9465Au32, 0.36))
+        border: .Some(ui.Color.from_rgb(0xD9465Au32, 0.48))
+        border_w: 1.0
+        color: .Some(ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+        font: font_ui(12.0, ui.FACE_SEMIBOLD)
+        radius: 8.0
+        pad: ui.Insets.xy(13.0, 6.0)
+    })
+}
+
+pub fn danger_solid_button_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(accent_danger_solid())
+        hover_bg: .Some(accent_danger())
+        pressed_bg: .Some(ui.Color.from_rgb(0xB9384Au32, 1.0))
+        color: .Some(ink_primary())
+        font: font_ui(12.5, ui.FACE_SEMIBOLD)
+        radius: 8.0
+        pad: ui.Insets.xy(16.0, 7.0)
+    })
+}
+
+pub fn thermal_color(temp_c_x10: u32) -> ui.Color {
+    if temp_c_x10 >= 850 {
+        accent_danger_text()
+    } else {
+        ink_primary()
+    }
+}
+
+pub fn bar_usage_color(pct: f32) -> ui.Color {
+    if pct >= 90.0 {
+        accent_danger()
+    } else if pct >= 70.0 {
+        accent_ice()
+    } else {
+        bar_primary()
+    }
+}
