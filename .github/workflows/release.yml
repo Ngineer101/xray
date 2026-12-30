@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-15
+            os: macos
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+            wgpu_arch: x86_64
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            os: linux
+            wgpu_arch: aarch64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux GUI dependencies and wgpu-native
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 unzip \
+            libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev
+
+          WGPU_ZIP="wgpu-linux-${{ matrix.wgpu_arch }}-release.zip"
+          WGPU_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/${WGPU_ZIP}"
+          WGPU_DIR="${RUNNER_TEMP}/wgpu-native"
+          mkdir -p "$WGPU_DIR"
+          curl -fsSL "$WGPU_URL" -o "${RUNNER_TEMP}/${WGPU_ZIP}"
+          unzip -q "${RUNNER_TEMP}/${WGPU_ZIP}" -d "$WGPU_DIR"
+
+          # Blood clears CPATH/C_INCLUDE_PATH when compiling native deps; wrap clang-19 so
+          # wgpu-native headers/libs are always visible and UI_LINUX_HAS_WGPU=1 is enforced.
+          cat > "${RUNNER_TEMP}/wgpu-clang" <<EOF
+          #!/bin/sh
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"${WGPU_DIR}/include" -L"${WGPU_DIR}/lib" -Wl,-rpath,"${WGPU_DIR}/lib" "\$@"
+          EOF
+          chmod +x "${RUNNER_TEMP}/wgpu-clang"
+          echo "BLOOD_CC=${RUNNER_TEMP}/wgpu-clang" >> "$GITHUB_ENV"
+          echo "WGPU_LIB_DIR=${WGPU_DIR}/lib" >> "$GITHUB_ENV"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "${RUNNER_TEMP}/blood-install.sh"
+          sh "${RUNNER_TEMP}/blood-install.sh" --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Lock, check, test, lint, and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg lock
+          blood check src/
+          blood test src/
+          blood lint src/
+          mkdir -p dist
+          blood build xray.main -o dist/xray
+          chmod +x dist/xray
+
+      - name: Bundle Linux shared wgpu library
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/lib
+          cp -L "${WGPU_LIB_DIR}/libwgpu_native.so" dist/lib/libwgpu_native.so
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="xray-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          cp README.md dist/README.md
+          tar -czf "${ARCHIVE}" -C dist .
+          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum xray-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "xray ${TAG}" \
+              --generate-notes
+          fi
