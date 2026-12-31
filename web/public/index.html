@@ -39,7 +39,7 @@
   <div class="hero-backdrop">
     <section class="hero">
       <div class="wrap">
-        <h1>See every resource.<br />Kill what's eating RAM.</h1>
+        <h1><span class="h1-line">See every resource.</span><span class="h1-line h1-kill">Kill what's eating RAM.</span></h1>
 
         <p class="lead">
           A calm, minimalist desktop monitor for macOS and Linux. Track CPU, memory, disk, network, GPU, battery, and thermals in one place — and stop runaway apps cleanly.
@@ -60,11 +60,13 @@
     <!-- INTERACTIVE LIVE DEMO WINDOW -->
     <section class="demo-section" id="preview" aria-label="Interactive xray preview">
       <div class="wrap">
-        <div class="demo-window">
+        <div class="demo-stage" id="demo-stage">
+        <div class="demo-window" id="demo-window">
           <div class="win-chrome">
             <div class="win-dots" aria-hidden="true"><span></span><span></span><span></span></div>
             <span class="win-title">xray — Resource Monitor</span>
             <div class="win-chrome-r">
+              <span class="auto-chip" id="auto-chip" aria-hidden="true"><i></i><span class="auto-chip-long">Auto demo · click to take over</span><span class="auto-chip-short">Auto demo</span></span>
               <button class="reset-demo-btn" id="reset-demo-btn" type="button">Reset</button>
             </div>
           </div>
@@ -108,7 +110,7 @@
                 </div>
 
                 <!-- Memory -->
-                <div class="m-card">
+                <div class="m-card" id="card-mem">
                   <div class="m-head">
                     <span class="m-lbl"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6" y2="14"/><line x1="10" y1="10" x2="10" y2="14"/><line x1="14" y1="10" x2="14" y2="14"/><line x1="18" y1="10" x2="18" y2="14"/></svg>MEMORY</span>
                     <span class="m-sub-r tnum" id="m-mem-pct">45.6%</span>
@@ -301,6 +303,14 @@
               </div>
             </div>
           </div>
+
+          <!-- One-shot scan reveal + autoplay pointer (decorative) -->
+          <div class="scan-veil" aria-hidden="true"></div>
+          <div class="scan-beam" aria-hidden="true"></div>
+          <div class="demo-cursor" id="demo-cursor" aria-hidden="true">
+            <svg width="20" height="22" viewBox="0 0 20 22" fill="none"><path d="M2.5 1.8v15.4l4.2-3.7 2.7 6.2 2.6-1.1-2.7-6.1 5.6-.4L2.5 1.8Z" fill="#F2F4F8" stroke="#0A0B0E" stroke-width="1.3" stroke-linejoin="round"/></svg>
+          </div>
+        </div>
         </div>
       </div>
     </section>
@@ -311,19 +321,19 @@
     <div class="wrap">
       <div class="stats-grid reveal">
         <div class="stat-item">
-          <div class="stat-num tnum">1.1<span> MB</span></div>
+          <div class="stat-num tnum"><b data-count="1.1" data-dec="1">1.1</b><span> MB</span></div>
           <div class="stat-desc">Tiny native desktop download</div>
         </div>
         <div class="stat-item">
-          <div class="stat-num tnum">7</div>
+          <div class="stat-num tnum"><b data-count="7">7</b></div>
           <div class="stat-desc">Live views, from CPU to thermals</div>
         </div>
         <div class="stat-item">
-          <div class="stat-num tnum">1<span> click</span></div>
+          <div class="stat-num tnum"><b data-count="1">1</b><span> click</span></div>
           <div class="stat-desc">Stop an entire app and its helpers</div>
         </div>
         <div class="stat-item">
-          <div class="stat-num tnum">5<span>s</span></div>
+          <div class="stat-num tnum"><b data-count="5">5</b><span>s</span></div>
           <div class="stat-desc">Calm auto-refresh, flat memory</div>
         </div>
       </div>
@@ -345,18 +355,15 @@
             <h3>See what an app actually uses</h3>
             <p>Browsers, editors, and dev tools spread memory across dozens of background helpers. xray rolls them into one row so you see the true total — and can expand or stop the whole app at once.</p>
           </div>
-          <div class="bento-visual tnum" style="gap:7px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:8px;background:var(--accent-ice-bg);border:1px solid var(--accent-ice-border);font-size:12px;">
-              <span>▾ <strong>chrome</strong> <span style="color:var(--ink-muted);">· 8 tasks</span></span>
-              <span style="color:var(--accent-danger-text);font-weight:600;">3.8 GB · 11.9%</span>
+          <div class="bento-visual grp-demo tnum">
+            <div class="grp-head">
+              <span><span class="grp-chev">▾</span> <strong>chrome</strong> <span style="color:var(--ink-muted);">· 3 processes</span></span>
+              <span style="color:var(--accent-danger-text);font-weight:600;">3.8 GB · 11.7%</span>
             </div>
-            <div style="display:flex;justify-content:space-between;padding:5px 10px 5px 24px;border-radius:6px;background:var(--bg-elevated);font-size:11.5px;color:var(--ink-secondary);">
-              <span>Tab renderer · PID 4821</span>
-              <span style="color:var(--accent-danger-text);">1.4 GB</span>
-            </div>
-            <div style="display:flex;justify-content:space-between;padding:5px 10px 5px 24px;border-radius:6px;background:var(--bg-elevated);font-size:11.5px;color:var(--ink-secondary);">
-              <span>GPU helper · PID 4712</span>
-              <span style="color:var(--accent-danger-text);">920 MB</span>
+            <div class="grp-kids">
+              <div class="grp-kid"><span>Browser · PID 4701</span><span>1.4 GB</span></div>
+              <div class="grp-kid"><span>Tab renderer · PID 4821</span><span>1.4 GB</span></div>
+              <div class="grp-kid"><span>GPU helper · PID 4712</span><span>920 MB</span></div>
             </div>
           </div>
         </article>
@@ -384,9 +391,9 @@
           </div>
           <div class="bento-visual">
             <div class="sensor-pills tnum">
-              <div class="sensor-pill"><span>CPU</span><strong>16 cores</strong></div>
+              <div class="sensor-pill"><span>CPU</span><strong><span id="b-cpu">25</span>% · 16 cores</strong></div>
               <div class="sensor-pill"><span>Storage</span><strong>2 drives</strong></div>
-              <div class="sensor-pill"><span>GPU</span><strong>34% · 54°C</strong></div>
+              <div class="sensor-pill"><span>GPU</span><strong><span id="b-gpu">34</span>% · <span id="b-gput">54</span>°C</strong></div>
               <div class="sensor-pill"><span>Battery</span><strong>84% · 4h left</strong></div>
             </div>
           </div>
@@ -404,7 +411,7 @@
               <div class="cmp-track"><div class="cmp-fill-xray"></div></div>
             </div>
             <div class="cmp-row">
-              <div class="cmp-label"><span style="color:var(--ink-secondary);">Typical browser-based monitor</span><span style="color:var(--ink-muted);">180+ MB</span></div>
+              <div class="cmp-label"><span style="color:var(--ink-secondary);">Typical browser-based monitor</span><span style="color:var(--ink-muted);"><span data-count="180">180</span>+ MB</span></div>
               <div class="cmp-track"><div class="cmp-fill-electron"></div></div>
             </div>
           </div>
@@ -484,12 +491,12 @@
         <div class="cta-vignette" aria-hidden="true">
           <div class="vig-head tnum">
             <span class="vig-lbl">MEMORY RECLAIMED</span>
-            <span class="vig-delta">−3.8 GB freed</span>
+            <span class="vig-delta">−9.8 GB freed</span>
           </div>
           <div class="vig-nums tnum">
-            <span class="vig-before">14.6 GB</span>
+            <span class="vig-before">20.3 GB</span>
             <span class="vig-arrow">→</span>
-            <span class="vig-after">10.8 GB</span>
+            <span class="vig-after"><span id="vig-after-n">10.5</span> GB</span>
             <span class="vig-cap">/ 32.0 GB</span>
           </div>
           <svg class="vig-chart" viewBox="0 0 360 88" preserveAspectRatio="none">
@@ -505,20 +512,20 @@
             </defs>
             <line x1="0" y1="26" x2="360" y2="26" stroke="#22252E" stroke-dasharray="3 4" />
             <line x1="0" y1="62" x2="360" y2="62" stroke="#22252E" stroke-dasharray="3 4" />
-            <!-- Before kill (elevated plateau) -->
-            <path d="M0,88 L0,28 L34,25 L68,26 L102,21 L136,19 L174,17 L186,18 L186,88 Z" fill="url(#vig-fill-hi)" />
-            <polyline points="0,28 34,25 68,26 102,21 136,19 174,17 186,18" fill="none" stroke="#E56B7A" stroke-width="1.8" stroke-linejoin="round" />
+            <!-- Before kill (leak climbing) -->
+            <path class="vig-area vig-area-hi" d="M0,88 L0,58 L34,56 L68,51 L102,43 L136,32 L174,21 L186,18 L186,88 Z" fill="url(#vig-fill-hi)" />
+            <polyline class="vig-line vig-line-hi" pathLength="1" points="0,58 34,56 68,51 102,43 136,32 174,21 186,18" fill="none" stroke="#E56B7A" stroke-width="1.8" stroke-linejoin="round" />
             <!-- Drop event line -->
-            <line x1="186" y1="10" x2="186" y2="86" stroke="#2F3442" stroke-width="1" />
+            <line class="vig-drop" x1="186" y1="10" x2="186" y2="86" stroke="#2F3442" stroke-width="1" />
             <!-- After kill (calm low line) -->
-            <path d="M186,88 L186,18 L198,62 L236,61 L276,63 L318,61 L360,62 L360,88 Z" fill="url(#vig-fill-ok)" />
-            <polyline points="186,18 198,62 236,61 276,63 318,61 360,62" fill="none" stroke="#7CB3D9" stroke-width="1.8" stroke-linejoin="round" />
-            <circle cx="186" cy="18" r="3.5" fill="#0A0B0E" stroke="#E56B7A" stroke-width="1.8" />
-            <circle cx="198" cy="62" r="3.5" fill="#0A0B0E" stroke="#7CB3D9" stroke-width="1.8" />
+            <path class="vig-area vig-area-ok" d="M186,88 L186,18 L198,62 L236,61 L276,63 L318,61 L360,62 L360,88 Z" fill="url(#vig-fill-ok)" />
+            <polyline class="vig-line vig-line-ok" pathLength="1" points="186,18 198,62 236,61 276,63 318,61 360,62" fill="none" stroke="#7CB3D9" stroke-width="1.8" stroke-linejoin="round" />
+            <circle class="vig-dot vig-dot-hi" cx="186" cy="18" r="3.5" fill="#0A0B0E" stroke="#E56B7A" stroke-width="1.8" />
+            <circle class="vig-dot vig-dot-ok" cx="198" cy="62" r="3.5" fill="#0A0B0E" stroke="#7CB3D9" stroke-width="1.8" />
           </svg>
           <div class="vig-foot tnum">
-            <span>chrome · 8 tasks stopped</span>
-            <span class="vig-ok">Calm · 33.8% used</span>
+            <span>chrome · 3 processes stopped</span>
+            <span class="vig-ok">Calm · 32.8% used</span>
           </div>
         </div>
       </div>

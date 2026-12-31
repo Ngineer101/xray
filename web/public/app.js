@@ -1,5 +1,56 @@
 (() => {
-  // 1. Copy buttons (hero + how-to sheet + bottom CTA)
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const $ = (id) => document.getElementById(id);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const jitter = (v, spread, lo, hi) => clamp(v + (Math.random() - 0.5) * spread, lo, hi);
+
+  // =========================================================================
+  // 1. Shared animation frame: number tweens + sparkline scroll
+  // =========================================================================
+  const tweens = new Set();
+  let rafId = 0;
+  let demoVisible = false;
+  let drawSparks = null;
+
+  function frame(now) {
+    rafId = 0;
+    for (const el of tweens) {
+      const t = clamp((now - el._t0) / el._dur, 0, 1);
+      const k = el._linear ? t : 1 - Math.pow(1 - t, 3);
+      el._v = el._from + (el._to - el._from) * k;
+      el.textContent = el._fmt(el._v);
+      if (t >= 1) tweens.delete(el);
+    }
+    if (demoVisible && drawSparks) drawSparks(now);
+    if (tweens.size || (demoVisible && !reduceMotion && !document.hidden)) kick();
+  }
+
+  function kick() {
+    if (!rafId) rafId = requestAnimationFrame(frame);
+  }
+
+  // Animate an element's numeric text towards `to`. First call sets it instantly.
+  function setNum(el, to, fmt, dur = 500, linear = false) {
+    el._fmt = fmt;
+    if (reduceMotion || el._v === undefined || dur <= 0) {
+      tweens.delete(el);
+      el._v = el._to = to;
+      el.textContent = fmt(to);
+      return;
+    }
+    if (el._to === to) return;
+    el._from = el._v;
+    el._to = to;
+    el._t0 = performance.now();
+    el._dur = dur;
+    el._linear = linear;
+    tweens.add(el);
+    kick();
+  }
+
+  // =========================================================================
+  // 2. Copy buttons (hero + how-to sheet + bottom CTA)
+  // =========================================================================
   document.querySelectorAll("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const text = btn.dataset.copy;
@@ -22,7 +73,9 @@
     });
   });
 
-  // 2. Bento card subtle cursor light
+  // =========================================================================
+  // 3. Bento card cursor light, scroll reveal, count-ups
+  // =========================================================================
   document.querySelectorAll(".bento-card").forEach((card) => {
     card.addEventListener("mousemove", (e) => {
       const rect = card.getBoundingClientRect();
@@ -31,13 +84,30 @@
     });
   });
 
-  // 4. Scroll reveal
+  const countFmt = (el) => {
+    const dec = Number(el.dataset.dec || 0);
+    return (v) => v.toFixed(dec);
+  };
+  const vigAfter = $("vig-after-n");
+  if (!reduceMotion) {
+    document.querySelectorAll("[data-count]").forEach((el) => setNum(el, 0, countFmt(el)));
+    setNum(vigAfter, 20.3, (v) => v.toFixed(1));
+  }
+
   const io = new IntersectionObserver(
     (entries) => {
       entries.forEach((en) => {
-        if (en.isIntersecting) {
-          en.target.classList.add("in");
-          io.unobserve(en.target);
+        if (!en.isIntersecting) return;
+        const target = en.target;
+        target.classList.add("in");
+        io.unobserve(target);
+        if (reduceMotion) return;
+        const delay = parseFloat(getComputedStyle(target).transitionDelay) * 1000 || 0;
+        target.querySelectorAll("[data-count]").forEach((el, i) => {
+          setTimeout(() => setNum(el, Number(el.dataset.count), countFmt(el), 1100), delay + 200 + i * 90);
+        });
+        if (target.contains(vigAfter)) {
+          setTimeout(() => setNum(vigAfter, 10.5, (v) => v.toFixed(1), 700), 1300);
         }
       });
     },
@@ -45,24 +115,53 @@
   );
   document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
 
+  // Sensor card: values drift like live readings
+  const bCpu = $("b-cpu"), bGpu = $("b-gpu"), bGpuT = $("b-gput");
+  const sensorCard = bGpu.closest(".bento-card");
+  const round = (v) => String(Math.round(v));
+  setNum(bCpu, 25, round);
+  setNum(bGpu, 34, round);
+  setNum(bGpuT, 54, round);
+  if (!reduceMotion) {
+    setInterval(() => {
+      if (document.hidden || !sensorCard.classList.contains("in")) return;
+      setNum(bCpu, jitter(bCpu._to, 14, 8, 62), round, 900);
+      setNum(bGpu, jitter(bGpu._to, 10, 14, 68), round, 900);
+      setNum(bGpuT, jitter(bGpuT._to, 3, 49, 63), round, 900);
+    }, 1800);
+  }
+
   // =========================================================================
-  // 5. LIVE INTERACTIVE XRAY PREVIEW
+  // 4. LIVE INTERACTIVE XRAY PREVIEW
   // =========================================================================
   const TOTAL_MEM_MB = 32768;
   const BASE_SYSTEM_MB = 7200;
+  const TICK_MS = 1000;
+  const VIS = 22; // sparkline points visible at once (one extra scrolls in)
+  const HOT_PCT = 55; // memory pressure threshold that turns the card red
+  const LEAK_PID = 4821;
+  const LEAK_STEPS_MB = [512, 896, 1152, 1280, 1280, 1024]; // +6 GB total
 
-  const INITIAL_PROCS = () => [
-    { pid: 4701, name: "chrome", user: "dev", cpu: 3.7, rssMb: 1480, cmd: "/usr/lib/chromium/chrome --browser" },
-    { pid: 4821, name: "chrome", user: "dev", cpu: 7.4, rssMb: 1440, cmd: "/usr/lib/chromium/chrome --type=renderer" },
-    { pid: 4712, name: "chrome", user: "dev", cpu: 3.1, rssMb: 920, cmd: "/usr/lib/chromium/chrome --type=gpu-process" },
-    { pid: 6120, name: "rust-analyzer", user: "dev", cpu: 18.2, rssMb: 1420, cmd: "rust-analyzer --stdio" },
-    { pid: 6124, name: "rust-analyzer", user: "dev", cpu: 4.2, rssMb: 510, cmd: "rust-analyzer-proc-macro-srv" },
-    { pid: 3910, name: "code", user: "dev", cpu: 2.9, rssMb: 780, cmd: "/usr/share/code/code --ozone-platform=wayland" },
-    { pid: 3942, name: "code", user: "dev", cpu: 1.2, rssMb: 440, cmd: "/usr/share/code/code --type=extensionHost" },
-    { pid: 982, name: "dockerd", user: "root", cpu: 1.8, rssMb: 210, cmd: "/usr/bin/dockerd -H fd://" },
-    { pid: 1284, name: "postgres", user: "postgres", cpu: 0.6, rssMb: 186, cmd: "/usr/bin/postgres -D /var/lib/postgres/data" },
-    { pid: 3102, name: "zsh", user: "dev", cpu: 0.1, rssMb: 18, cmd: "-zsh" },
-  ];
+  const INITIAL_PROCS = () =>
+    [
+      { pid: 4701, name: "chrome", user: "dev", cpu: 3.7, rssMb: 1480, cmd: "/usr/lib/chromium/chrome --browser" },
+      { pid: 4821, name: "chrome", user: "dev", cpu: 7.4, rssMb: 1440, cmd: "/usr/lib/chromium/chrome --type=renderer" },
+      { pid: 4712, name: "chrome", user: "dev", cpu: 3.1, rssMb: 920, cmd: "/usr/lib/chromium/chrome --type=gpu-process" },
+      { pid: 6120, name: "rust-analyzer", user: "dev", cpu: 18.2, rssMb: 1420, cmd: "rust-analyzer --stdio" },
+      { pid: 6124, name: "rust-analyzer", user: "dev", cpu: 4.2, rssMb: 510, cmd: "rust-analyzer-proc-macro-srv" },
+      { pid: 3910, name: "code", user: "dev", cpu: 2.9, rssMb: 780, cmd: "/usr/share/code/code --ozone-platform=wayland" },
+      { pid: 3942, name: "code", user: "dev", cpu: 1.2, rssMb: 440, cmd: "/usr/share/code/code --type=extensionHost" },
+      { pid: 982, name: "dockerd", user: "root", cpu: 1.8, rssMb: 210, cmd: "/usr/bin/dockerd -H fd://" },
+      { pid: 1284, name: "postgres", user: "postgres", cpu: 0.6, rssMb: 186, cmd: "/usr/bin/postgres -D /var/lib/postgres/data" },
+      { pid: 3102, name: "zsh", user: "dev", cpu: 0.1, rssMb: 18, cmd: "-zsh" },
+    ].map((p) => ({ ...p, cpu0: p.cpu }));
+
+  // Random walk that ends on `end`, so the newest point matches the shown value.
+  const walk = (end, spread, lo, hi) => {
+    const out = [end];
+    while (out.length < VIS + 1) out.unshift(jitter(out[0], spread, lo, hi));
+    return out;
+  };
 
   const state = {
     procs: INITIAL_PROCS(),
@@ -73,50 +172,95 @@
     sortDesc: true,
     query: "",
     expanded: new Set(["chrome"]),
-    selectedKey: "g:chrome",
+    selectedKey: null,
     pendingKill: null,
-    killedAny: false,
-    cpuHist: [18, 21, 20, 27, 24, 31, 29, 36, 26, 23, 29, 25, 24.8],
-    memHist: [41, 42, 42.2, 43.1, 44, 44.3, 44.9, 45.1, 45.8, 45.2, 45.6, 45.5, 45.6],
-    diskHist: [4, 6, 9, 6, 22, 34, 16, 7, 12, 23, 18, 10, 18.4],
-    netRxHist: [1.1, 1.5, 3.2, 5.1, 4.7, 2.9, 3.6, 5.8, 4.5, 2.4, 3.8, 4.9, 4.2],
-    netTxHist: [0.3, 0.4, 0.7, 1.1, 0.9, 0.5, 0.8, 1.2, 0.7, 0.5, 0.9, 0.8, 0.62],
+    killing: false,
+    dirty: false,
+    leak: null,
+    cpuHist: walk(24.8, 7, 12, 40),
+    memHist: [],
+    diskHist: walk(18.4, 12, 1.2, 46),
+    netRxHist: walk(4.2, 2, 0.3, 8.5),
+    netTxHist: walk(0.62, 0.4, 0.08, 1.8),
     cores: [42.1, 18.4, 78.6, 12.0, 31.5, 9.2, 24.0, 14.8],
+    gpu: 34,
+    therm: 61.5,
   };
 
+  const usedMb = () => BASE_SYSTEM_MB + state.procs.reduce((a, b) => a + b.rssMb, 0);
+  const memPctNow = () => Math.min(99, (usedMb() / TOTAL_MEM_MB) * 100);
+  const last = (arr) => arr[arr.length - 1];
+  state.memHist = new Array(VIS + 1).fill(memPctNow());
+
   const fmtMb = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(0)} MB`);
+  const fmtPct = (v) => `${v.toFixed(1)}%`;
+  const fmtRam = (mb) => `${fmtMb(mb)} · ${((mb / TOTAL_MEM_MB) * 100).toFixed(1)}%`;
   const isHighRam = (mb) => mb >= 256 || (mb / TOTAL_MEM_MB) * 100 >= 5.0;
 
-  function renderSparkline(svgEl, values, maxVal, id, secondary) {
-    const w = 240, h = 36, pad = 3, usable = h - pad * 2;
-    const pts = (arr) =>
-      arr.map((v, i) => {
-        const x = (i / Math.max(1, arr.length - 1)) * w;
-        const t = Math.max(0, Math.min(1, v / Math.max(0.001, maxVal)));
-        const y = pad + usable * (1 - t);
-        return [x.toFixed(1), y.toFixed(1)];
-      });
-    const p1 = pts(values);
-    const poly1 = p1.map((p) => p.join(",")).join(" ");
-    const area1 = `M0,${h - 1} L${p1.map((p) => p.join(",")).join(" L")} L${w},${h - 1} Z`;
-    let secHtml = "";
-    if (secondary) {
-      const p2 = pts(secondary);
-      secHtml = `<polyline points="${p2.map((p) => p.join(",")).join(" ")}" fill="none" stroke="#626A7A" stroke-width="1.25" stroke-linejoin="round"/>`;
-    }
-    svgEl.innerHTML = `
+  const stage = $("demo-stage");
+  const win = $("demo-window");
+  const rowsEl = $("demo-rows");
+  const dockEl = $("demo-dock");
+  const cardMem = $("card-mem");
+  const scrim = $("demo-scrim");
+  const toast = $("demo-toast");
+
+  // ---- Sparklines: built once, then scrolled by updating attributes ----------
+  const SW = 240, SH = 36, SPAD = 3;
+  function makeSpark(id, min, max, primary, secondary) {
+    const svg = $(`spark-${id}`);
+    svg.innerHTML = `
       <defs><linearGradient id="sg-${id}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#D8DEE9" stop-opacity="0.18"/>
-        <stop offset="100%" stop-color="#D8DEE9" stop-opacity="0.01"/>
+        <stop class="sp-stop-a" offset="0%"/><stop class="sp-stop-b" offset="100%"/>
       </linearGradient></defs>
-      <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="#22252E" stroke-width="1" stroke-opacity="0.7"/>
-      <line x1="0" y1="${h - 0.5}" x2="${w}" y2="${h - 0.5}" stroke="#22252E" stroke-width="1" stroke-opacity="0.7"/>
-      <path d="${area1}" fill="url(#sg-${id})"/>
-      ${secHtml}
-      <polyline points="${poly1}" fill="none" stroke="#D8DEE9" stroke-width="1.6" stroke-linejoin="round"/>
-    `;
+      <line class="sp-grid" x1="0" y1="${SH / 2}" x2="${SW}" y2="${SH / 2}"/>
+      <line class="sp-grid" x1="0" y1="${SH - 0.5}" x2="${SW}" y2="${SH - 0.5}"/>
+      <path class="sp-area" fill="url(#sg-${id})"/>
+      ${secondary ? '<polyline class="sp-sec"/>' : ""}
+      <polyline class="sp-line"/>`;
+    return {
+      min,
+      max,
+      primary,
+      secondary,
+      area: svg.querySelector(".sp-area"),
+      line: svg.querySelector(".sp-line"),
+      sec: svg.querySelector(".sp-sec"),
+    };
   }
 
+  const sparks = [
+    makeSpark("cpu", 0, 100, () => state.cpuHist),
+    makeSpark("mem", 28, 72, () => state.memHist), // zoomed axis so pressure changes read clearly
+    makeSpark("disk", 0, 50, () => state.diskHist),
+    makeSpark("net", 0, 9, () => state.netRxHist, () => state.netTxHist),
+  ];
+
+  function sparkPoints(arr, min, max, phase) {
+    const pts = [];
+    for (let i = 0; i < arr.length; i++) {
+      const x = ((i - phase) / (VIS - 1)) * SW;
+      const y = SPAD + (SH - SPAD * 2) * (1 - clamp((arr[i] - min) / (max - min), 0, 1));
+      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    return pts;
+  }
+
+  let tickStart = performance.now();
+  drawSparks = (now) => {
+    // phase 0→1 slides the series one step left; the next tick appends a point.
+    const phase = reduceMotion ? 1 : clamp((now - tickStart) / TICK_MS, 0, 1);
+    for (const s of sparks) {
+      const pts = sparkPoints(s.primary(), s.min, s.max, phase);
+      s.line.setAttribute("points", pts.join(" "));
+      const x0 = pts[0].split(",")[0];
+      const x1 = pts[pts.length - 1].split(",")[0];
+      s.area.setAttribute("d", `M${x0},${SH} L${pts.join(" L")} L${x1},${SH} Z`);
+      if (s.sec) s.sec.setAttribute("points", sparkPoints(s.secondary(), s.min, s.max, phase).join(" "));
+    }
+  };
+
+  // ---- Row model -------------------------------------------------------------
   function buildRows() {
     const q = state.query.trim().toLowerCase();
     const filtered = state.procs.filter(
@@ -130,26 +274,24 @@
         else d = a.name.localeCompare(b.name);
         return state.sortDesc ? -d : d;
       });
+    const leaf = (p, isChild) => ({
+      key: `p:${p.pid}`,
+      group: p.name,
+      name: p.name,
+      sub: p.cmd,
+      pidLabel: String(p.pid),
+      user: p.user,
+      cpu: p.cpu,
+      rssMb: p.rssMb,
+      hi: isHighRam(p.rssMb),
+      isGroup: false,
+      isChild,
+      expanded: false,
+      pids: [p.pid],
+    });
 
     if (!state.grouped) {
-      let rows = filtered
-        .map((p) => ({
-          key: `p:${p.pid}`,
-          group: p.name,
-          name: p.name,
-          sub: p.cmd,
-          pidLabel: String(p.pid),
-          user: p.user,
-          cpu: p.cpu,
-          rssMb: p.rssMb,
-          hi: isHighRam(p.rssMb),
-          isGroup: false,
-          isChild: false,
-          expanded: false,
-          pids: [p.pid],
-        }))
-        .filter((r) => !state.highRamOnly || r.hi);
-      return sortRows(rows);
+      return sortRows(filtered.map((p) => leaf(p, false)).filter((r) => !state.highRamOnly || r.hi));
     }
 
     const map = new Map();
@@ -160,23 +302,25 @@
     const top = [];
     for (const [name, list] of map.entries()) {
       const rssMb = list.reduce((a, b) => a + b.rssMb, 0);
-      const cpu = list.reduce((a, b) => a + b.cpu, 0);
       const hi = isHighRam(rssMb);
       if (state.highRamOnly && !hi) continue;
-      const isMulti = list.length > 1;
+      if (list.length === 1) {
+        top.push(leaf(list[0], false));
+        continue;
+      }
       top.push({
-        key: isMulti ? `g:${name}` : `p:${list[0].pid}`,
+        key: `g:${name}`,
         group: name,
         name,
-        sub: isMulti ? `${list.length} instances · lead PID ${list[0].pid}` : list[0].cmd,
-        pidLabel: isMulti ? `${list.length} procs` : String(list[0].pid),
+        sub: `${list.length} instances · lead PID ${list[0].pid}`,
+        pidLabel: `${list.length} procs`,
         user: list[0].user,
-        cpu,
+        cpu: list.reduce((a, b) => a + b.cpu, 0),
         rssMb,
         hi,
-        isGroup: isMulti,
+        isGroup: true,
         isChild: false,
-        expanded: isMulti && state.expanded.has(name),
+        expanded: state.expanded.has(name),
         pids: list.map((x) => x.pid),
         children: list,
       });
@@ -186,241 +330,329 @@
     for (const row of top) {
       out.push(row);
       if (row.expanded) {
-        const kids = [...row.children].sort((a, b) => b.rssMb - a.rssMb);
-        for (const c of kids) {
-          out.push({
-            key: `p:${c.pid}`,
-            group: row.group,
-            name: c.name,
-            sub: c.cmd,
-            pidLabel: String(c.pid),
-            user: c.user,
-            cpu: c.cpu,
-            rssMb: c.rssMb,
-            hi: isHighRam(c.rssMb),
-            isGroup: false,
-            isChild: true,
-            expanded: false,
-            pids: [c.pid],
-          });
-        }
+        [...row.children].sort((a, b) => b.rssMb - a.rssMb).forEach((c) => out.push(leaf(c, true)));
       }
     }
     return out;
   }
 
-  function renderDemo() {
-    const usedMb = BASE_SYSTEM_MB + state.procs.reduce((a, b) => a + b.rssMb, 0);
-    const memPct = Math.min(99, (usedMb / TOTAL_MEM_MB) * 100);
-    const cpuNow = state.cpuHist[state.cpuHist.length - 1];
-    const diskNow = state.diskHist[state.diskHist.length - 1];
-    const rxNow = state.netRxHist[state.netRxHist.length - 1];
-    const txNow = state.netTxHist[state.netTxHist.length - 1];
+  // ---- Keyed row DOM (rows persist, so values tween and reorders animate) ----
+  const CHEVRON = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>';
+  const ALERT = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#E56B7A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+  const rowEls = new Map();
+  let currentRows = [];
+  let firstRender = true;
+
+  const emptyEl = document.createElement("div");
+  emptyEl.className = "proc-empty";
+  emptyEl.textContent = "No matching processes";
+
+  function makeRow(key) {
+    const el = document.createElement("div");
+    el.className = "p-row";
+    el.dataset.row = key;
+    el.innerHTML = `<div class="p-name-col"><span class="p-lead"></span><span class="p-alert">${ALERT}</span><div class="p-name-stack"><span class="p-name"></span><span class="p-sub"></span></div></div>
+      <span class="p-cell r tnum hide-sm"></span>
+      <span class="p-cell dim hide-sm"></span>
+      <span class="p-cell r tnum"></span>
+      <div class="p-ram-col tnum"><span class="p-ram-val"></span><div class="p-ram-bar"><div></div></div></div>`;
+    const cells = el.querySelectorAll(".p-cell");
+    el._p = {
+      lead: el.querySelector(".p-lead"),
+      alert: el.querySelector(".p-alert"),
+      name: el.querySelector(".p-name"),
+      sub: el.querySelector(".p-sub"),
+      pid: cells[0],
+      user: cells[1],
+      cpu: cells[2],
+      ram: el.querySelector(".p-ram-val"),
+      bar: el.querySelector(".p-ram-bar > div"),
+    };
+    return el;
+  }
+
+  function updateRow(el, r, dur, linear) {
+    const p = el._p;
+    el._pids = r.pids;
+    el.classList.toggle("child", r.isChild);
+    el.classList.toggle("selected", state.selectedKey === r.key);
+    const kind = r.isGroup ? "g" : r.isChild ? "c" : "s";
+    if (el._kind !== kind) {
+      el._kind = kind;
+      p.lead.innerHTML =
+        kind === "g" ? `<button class="p-exp" type="button" data-exp="${r.group}" aria-label="Toggle group">${CHEVRON}</button>`
+        : kind === "s" ? '<span class="p-lead-sp"></span>'
+        : "";
+      p.lead.style.display = kind === "c" ? "none" : "contents";
+    }
+    if (kind === "g") p.lead.firstChild.classList.toggle("open", r.expanded);
+    p.alert.classList.toggle("on", r.hi);
+    p.name.textContent = r.name;
+    p.sub.textContent = r.sub;
+    p.pid.textContent = r.pidLabel;
+    p.user.textContent = r.user;
+    setNum(p.cpu, r.cpu, fmtPct, dur, linear);
+    p.cpu.classList.toggle("cpu-hi", r.cpu >= 18);
+    setNum(p.ram, r.rssMb, fmtRam, dur, linear);
+    p.ram.classList.toggle("hi", r.hi);
+    p.bar.classList.toggle("hi", r.hi);
+    p.bar.style.width = `${Math.min(100, (r.rssMb / TOTAL_MEM_MB) * 100 * 3.8).toFixed(1)}%`;
+  }
+
+  function renderRows(rows, dur, linear) {
+    const before = new Map();
+    for (const el of rowsEl.children) before.set(el, el.offsetTop);
+
+    const keep = new Set();
+    let prev = null;
+    for (const r of rows) {
+      let el = rowEls.get(r.key);
+      const isNew = !el;
+      if (isNew) {
+        el = makeRow(r.key);
+        rowEls.set(r.key, el);
+      }
+      keep.add(r.key);
+      updateRow(el, r, dur, linear);
+      const want = prev ? prev.nextSibling : rowsEl.firstChild;
+      if (el !== want) rowsEl.insertBefore(el, want);
+      prev = el;
+      if (isNew && !firstRender && !reduceMotion) {
+        el.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], { duration: 260, easing: "ease-out" });
+      }
+    }
+    for (const [key, el] of rowEls) {
+      if (!keep.has(key)) {
+        rowEls.delete(key);
+        el.remove();
+      }
+    }
+    if (rows.length === 0) rowsEl.appendChild(emptyEl);
+    else emptyEl.remove();
+
+    // FLIP: rows that moved slide from their old position.
+    if (!firstRender && !reduceMotion) {
+      for (const el of rowsEl.children) {
+        const was = before.get(el);
+        if (was === undefined) continue;
+        const d = was - el.offsetTop;
+        if (d) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 340, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" });
+      }
+    }
+    firstRender = false;
+  }
+
+  // ---- Dock (static markup; only text/visibility changes) --------------------
+  dockEl.innerHTML = `<span class="dock-info tnum" id="dock-info"></span>
+    <div class="dock-actions">
+      <button class="dock-kill-btn" id="dock-kill" type="button">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+        <span>Kill</span>
+      </button>
+      <button class="app-pill" id="dock-clear" type="button">Clear</button>
+    </div>
+    <span class="dock-refresh">Refresh: 5s</span>`;
+  const dockInfo = $("dock-info");
+  let dockKey = "";
+
+  function renderDock(selRow, dur, linear) {
+    dockEl.classList.toggle("has-sel", !!selRow);
+    if (!selRow) {
+      if (dockKey !== "") {
+        dockKey = "";
+        dockInfo.textContent = "";
+      }
+      if (!dockInfo.textContent) dockInfo.textContent = "Select a process or app group to kill · Esc clears selection";
+      return;
+    }
+    const key = `${selRow.key}:${selRow.pids.length}`;
+    if (dockKey !== key) {
+      dockKey = key;
+      const multi = selRow.pids.length > 1;
+      dockInfo.textContent = "";
+      dockInfo.append(multi ? `${selRow.name} · ${selRow.pids.length} processes · ` : `${selRow.name} (PID ${selRow.pids[0]}) · `);
+      const ram = document.createElement("span");
+      dockInfo.append(ram, multi ? " RAM" : ` RAM · user ${selRow.user}`);
+      dockInfo._ram = ram;
+    }
+    setNum(dockInfo._ram, selRow.rssMb, fmtMb, dur, linear);
+  }
+
+  // ---- Hardware cores (built once) -------------------------------------------
+  const coreEls = state.cores.map((_, i) => {
+    const cell = document.createElement("div");
+    cell.className = "hw-cell tnum";
+    cell.innerHTML = `<div style="display:flex;justify-content:space-between;font-size:11.5px;"><span style="color:var(--ink-muted);">Core ${i}</span><span></span></div><div class="m-track"><div class="m-fill"></div></div>`;
+    $("hw-cores").appendChild(cell);
+    return { val: cell.querySelector("span + span"), fill: cell.querySelector(".m-fill") };
+  });
+
+  // ---- Main render -----------------------------------------------------------
+  function render(dur = 450, linear = false) {
+    const used = usedMb();
+    const memPct = memPctNow();
+    const cpuNow = last(state.cpuHist);
+    const diskNow = last(state.diskHist);
+    const rxNow = last(state.netRxHist);
+    const txNow = last(state.netTxHist);
     const load1 = (0.7 + cpuNow / 34).toFixed(2);
 
-    document.getElementById("demo-host-meta").textContent = `workstation · Linux · up 4d 12h · load ${load1}`;
-    document.getElementById("m-cpu-val").textContent = `${cpuNow.toFixed(1)}%`;
-    document.getElementById("m-cpu-split").textContent = `usr ${Math.round(cpuNow * 0.72)}% · sys ${Math.round(cpuNow * 0.24)}%`;
-    document.getElementById("bar-cpu").style.width = `${cpuNow.toFixed(1)}%`;
-    document.getElementById("m-cpu-load").textContent = `Load ${load1}`;
-    document.getElementById("hw-load").textContent = `Load ${load1}`;
+    $("demo-host-meta").textContent = `workstation · Linux · up 4d 12h · load ${load1}`;
+    setNum($("m-cpu-val"), cpuNow, fmtPct, dur, linear);
+    $("m-cpu-split").textContent = `usr ${Math.round(cpuNow * 0.72)}% · sys ${Math.round(cpuNow * 0.24)}%`;
+    $("bar-cpu").style.width = `${cpuNow.toFixed(1)}%`;
+    $("m-cpu-load").textContent = `Load ${load1}`;
+    $("hw-load").textContent = `Load ${load1}`;
 
-    document.getElementById("m-mem-val").textContent = fmtMb(usedMb);
-    document.getElementById("m-mem-pct").textContent = `${memPct.toFixed(1)}%`;
-    document.getElementById("bar-mem").style.width = `${memPct.toFixed(1)}%`;
+    setNum($("m-mem-val"), used, fmtMb, dur, linear);
+    setNum($("m-mem-pct"), memPct, fmtPct, dur, linear);
+    $("bar-mem").style.width = `${memPct.toFixed(1)}%`;
+    const hot = memPct >= HOT_PCT;
+    cardMem.classList.toggle("hot", hot);
+    stage.classList.toggle("is-hot", hot);
 
-    document.getElementById("m-disk-val").textContent = `${diskNow.toFixed(1)} MB/s`;
-    document.getElementById("m-disk-rw").textContent = `R ${Math.round(diskNow * 0.76)}M · W ${Math.round(diskNow * 0.24)}M`;
+    setNum($("m-disk-val"), diskNow, (v) => `${v.toFixed(1)} MB/s`, dur, linear);
+    $("m-disk-rw").textContent = `R ${Math.round(diskNow * 0.76)}M · W ${Math.round(diskNow * 0.24)}M`;
+    setNum($("m-net-val"), rxNow, (v) => `↓ ${v.toFixed(1)} MB/s`, dur, linear);
+    $("m-net-tx").textContent = `↑ ${Math.round(txNow * 1000)}K/s`;
 
-    document.getElementById("m-net-val").textContent = `↓ ${rxNow.toFixed(1)} MB/s`;
-    document.getElementById("m-net-tx").textContent = `↑ ${Math.round(txNow * 1000)}K/s`;
+    setNum($("s-gpu"), state.gpu, (v) => `${Math.round(v)}%`, dur, linear);
+    setNum($("s-therm"), state.therm, (v) => `${v.toFixed(1)}°C`, dur, linear);
 
-    renderSparkline(document.getElementById("spark-cpu"), state.cpuHist, 100, "cpu");
-    renderSparkline(document.getElementById("spark-mem"), state.memHist, 100, "mem");
-    renderSparkline(document.getElementById("spark-disk"), state.diskHist, Math.max(40, ...state.diskHist), "disk");
-    renderSparkline(document.getElementById("spark-net"), state.netRxHist, Math.max(6, ...state.netRxHist), "net", state.netTxHist);
+    state.cores.forEach((c, i) => {
+      const busy = c >= 70;
+      setNum(coreEls[i].val, c, fmtPct, dur, linear);
+      coreEls[i].val.style.color = busy ? "var(--accent-ice)" : "var(--ink-primary)";
+      coreEls[i].val.style.fontWeight = busy ? 600 : 500;
+      coreEls[i].fill.classList.toggle("ice", busy);
+      coreEls[i].fill.style.width = `${c.toFixed(0)}%`;
+    });
 
-    // Hardware cores
-    const coresEl = document.getElementById("hw-cores");
-    coresEl.innerHTML = state.cores
-      .map((c, i) => {
-        const busy = c >= 70;
-        return `<div class="hw-cell tnum">
-          <div style="display:flex;justify-content:space-between;font-size:11.5px;"><span style="color:var(--ink-muted);">Core ${i}</span><span style="font-weight:${busy ? 600 : 500};color:${busy ? "var(--accent-ice)" : "var(--ink-primary)"};">${c.toFixed(1)}%</span></div>
-          <div class="m-track"><div class="m-fill ${busy ? "ice" : ""}" style="width:${c.toFixed(0)}%"></div></div>
-        </div>`;
-      })
-      .join("");
-
-    // High RAM count
     const hiCount = new Set(state.procs.filter((p) => isHighRam(p.rssMb)).map((p) => p.name)).size;
-    const hiBtn = document.getElementById("btn-hiram");
+    const hiBtn = $("btn-hiram");
     hiBtn.textContent = hiCount > 0 ? `High RAM (${hiCount})` : "High RAM";
     hiBtn.classList.toggle("active", state.highRamOnly);
-    document.getElementById("btn-grouped").textContent = state.grouped ? "Grouped" : "Flat";
-    document.getElementById("btn-grouped").classList.toggle("active", state.grouped);
+    $("btn-grouped").textContent = state.grouped ? "Grouped" : "Flat";
+    $("btn-grouped").classList.toggle("active", state.grouped);
 
-    const rows = buildRows();
-    if (state.selectedKey && !rows.some((r) => r.key === state.selectedKey)) {
-      state.selectedKey = null;
-    }
-    document.getElementById("proc-count").textContent = `${rows.length} shown · ${276 + state.procs.length} total`;
-    document.getElementById("reset-demo-btn").classList.toggle("visible", state.killedAny);
+    currentRows = buildRows();
+    if (state.selectedKey && !currentRows.some((r) => r.key === state.selectedKey)) state.selectedKey = null;
+    $("proc-count").textContent = `${currentRows.length} shown · ${276 + state.procs.length} total`;
+    $("reset-demo-btn").classList.toggle("visible", state.dirty && !story.on);
 
-    const rowsEl = document.getElementById("demo-rows");
-    if (rows.length === 0) {
-      rowsEl.innerHTML = `<div style="padding:36px;text-align:center;color:var(--ink-muted);font-size:12px;">No matching processes</div>`;
-    } else {
-      rowsEl.innerHTML = rows
-        .map((r) => {
-          const sel = state.selectedKey === r.key;
-          const memPctRow = (r.rssMb / TOTAL_MEM_MB) * 100;
-          const barW = Math.min(100, memPctRow * 3.8);
-          const chev = r.isGroup
-            ? `<button class="p-exp" type="button" data-exp="${r.group}" aria-label="Toggle group"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">${r.expanded ? '<polyline points="6 9 12 15 18 9"/>' : '<polyline points="9 18 15 12 9 6"/>'}</svg></button>`
-            : r.isChild ? "" : `<span style="width:18px;flex-shrink:0"></span>`;
-          const alertIco = r.hi
-            ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#E56B7A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`
-            : `<span style="width:13px;flex-shrink:0"></span>`;
-          return `<div class="p-row ${r.isChild ? "child" : ""} ${sel ? "selected" : ""}" data-row="${r.key}">
-            <div class="p-name-col">${chev}${alertIco}<div class="p-name-stack"><span class="p-name">${r.name}</span><span class="p-sub">${r.sub}</span></div></div>
-            <span class="p-cell r tnum hide-sm">${r.pidLabel}</span>
-            <span class="p-cell dim hide-sm">${r.user}</span>
-            <span class="p-cell r tnum ${r.cpu >= 18 ? "cpu-hi" : ""}">${r.cpu.toFixed(1)}%</span>
-            <div class="p-ram-col tnum"><span class="p-ram-val ${r.hi ? "hi" : ""}">${fmtMb(r.rssMb)} · ${memPctRow.toFixed(1)}%</span><div class="p-ram-bar"><div class="${r.hi ? "hi" : ""}" style="width:${barW.toFixed(1)}%"></div></div></div>
-          </div>`;
-        })
-        .join("");
-    }
+    renderRows(currentRows, dur, linear);
+    renderDock(currentRows.find((r) => r.key === state.selectedKey), dur, linear);
+    kick();
+  }
 
-    // Bind row & expand clicks
-    rowsEl.querySelectorAll(".p-exp").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const g = b.dataset.exp;
-        if (state.expanded.has(g)) state.expanded.delete(g);
-        else state.expanded.add(g);
-        renderDemo();
-      });
-    });
-    rowsEl.querySelectorAll(".p-row").forEach((el) => {
-      el.addEventListener("click", () => {
-        const k = el.dataset.row;
-        state.selectedKey = state.selectedKey === k ? null : k;
-        renderDemo();
-      });
-    });
-
-    // Dock
-    const dockEl = document.getElementById("demo-dock");
-    const selRow = rows.find((r) => r.key === state.selectedKey);
-    if (selRow) {
-      const info = selRow.pids.length > 1
-        ? `${selRow.name} · ${selRow.pids.length} processes · ${fmtMb(selRow.rssMb)} RAM`
-        : `${selRow.name} (PID ${selRow.pids[0]}) · ${fmtMb(selRow.rssMb)} RAM · user ${selRow.user}`;
-      dockEl.innerHTML = `<span class="tnum" style="font-weight:500;color:var(--ink-primary);">${info}</span>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <button class="dock-kill-btn" id="dock-kill" type="button">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
-            <span>Kill</span>
-          </button>
-          <button class="app-pill" id="dock-clear" type="button">Clear</button>
-        </div>`;
-      document.getElementById("dock-clear").addEventListener("click", () => {
-        state.selectedKey = null;
-        renderDemo();
-      });
-      document.getElementById("dock-kill").addEventListener("click", () => {
-        state.pendingKill = selRow;
-        openModal(selRow);
-      });
-    } else {
-      dockEl.innerHTML = `<span style="color:var(--ink-muted);">Select a process or app group to kill · Esc clears selection</span>
-        <span style="color:var(--ink-muted);">Refresh: 5s</span>`;
-    }
+  // ---- Actions (shared by real clicks and the autoplay story) ----------------
+  function selectRow(key) {
+    state.selectedKey = key;
+    render();
   }
 
   function openModal(row) {
-    document.getElementById("modal-title").textContent = `Kill ${row.name}?`;
-    document.getElementById("modal-target").textContent =
+    state.pendingKill = row;
+    $("modal-title").textContent = `Kill ${row.name}?`;
+    $("modal-target").textContent =
       row.pids.length > 1
         ? `Target: ${row.pids.length} processes · Combined Memory: ~${fmtMb(row.rssMb)}`
         : `Target: PID ${row.pids[0]} · Memory: ~${fmtMb(row.rssMb)}`;
-    document.getElementById("modal-pids").textContent = `PIDs: ${row.pids.join(", ")} · User: ${row.user}`;
-    const scrim = document.getElementById("demo-scrim");
+    $("modal-pids").textContent = `PIDs: ${row.pids.join(", ")} · User: ${row.user}`;
     scrim.classList.add("open");
     scrim.setAttribute("aria-hidden", "false");
   }
 
   function closeModal() {
     state.pendingKill = null;
-    const scrim = document.getElementById("demo-scrim");
     scrim.classList.remove("open");
     scrim.setAttribute("aria-hidden", "true");
   }
 
-  function showToast(msg) {
-    document.getElementById("demo-toast-msg").textContent = msg;
-    document.getElementById("demo-toast").classList.add("show");
+  function requestKill() {
+    const row = currentRows.find((r) => r.key === state.selectedKey);
+    if (row) openModal(row);
   }
 
-  document.getElementById("modal-cancel").addEventListener("click", closeModal);
-  document.getElementById("demo-scrim").addEventListener("click", (e) => {
-    if (e.target.id === "demo-scrim") closeModal();
-  });
-  document.getElementById("demo-toast-close").addEventListener("click", () => {
-    document.getElementById("demo-toast").classList.remove("show");
-  });
-
-  document.getElementById("modal-confirm").addEventListener("click", () => {
+  function confirmKill() {
     const pk = state.pendingKill;
-    if (!pk) return;
-    const killSet = new Set(pk.pids);
-    state.procs = state.procs.filter((p) => !killSet.has(p.pid));
-    state.killedAny = true;
-    state.selectedKey = null;
-    const usedMb = BASE_SYSTEM_MB + state.procs.reduce((a, b) => a + b.rssMb, 0);
-    state.memHist = [...state.memHist.slice(1), (usedMb / TOTAL_MEM_MB) * 100];
-    const noun = pk.pids.length === 1 ? "process" : "processes";
+    if (!pk || state.killing) return;
     closeModal();
-    showToast(`Killed ${pk.name} (${pk.pids.length} ${noun}, ~${fmtMb(pk.rssMb)} freed)`);
-    renderDemo();
-  });
+    state.killing = true;
+    const killSet = new Set(pk.pids);
+    for (const el of rowsEl.children) {
+      if (el._pids && el._pids.every((pid) => killSet.has(pid))) el.classList.add("killing");
+    }
+    setTimeout(() => {
+      state.killing = false;
+      state.procs = state.procs.filter((p) => !killSet.has(p.pid));
+      state.dirty = true;
+      state.selectedKey = null;
+      if (state.leak && killSet.has(state.leak.pid)) state.leak = null;
+      state.memHist[state.memHist.length - 1] = memPctNow();
+      const noun = pk.pids.length === 1 ? "process" : "processes";
+      $("demo-toast-msg").textContent = `Killed ${pk.name} (${pk.pids.length} ${noun}, ~${fmtMb(pk.rssMb)} freed)`;
+      toast.classList.add("show");
+      render(600);
+    }, reduceMotion ? 0 : 290);
+  }
 
-  document.getElementById("reset-demo-btn").addEventListener("click", () => {
+  function resetDemo() {
     state.procs = INITIAL_PROCS();
-    state.killedAny = false;
+    state.dirty = false;
+    state.leak = null;
     state.expanded = new Set(["chrome"]);
-    state.selectedKey = "g:chrome";
-    const usedMb = BASE_SYSTEM_MB + state.procs.reduce((a, b) => a + b.rssMb, 0);
-    state.memHist = [...state.memHist.slice(1), (usedMb / TOTAL_MEM_MB) * 100];
-    document.getElementById("demo-toast").classList.remove("show");
-    renderDemo();
-  });
+    state.selectedKey = null;
+    state.memHist[state.memHist.length - 1] = memPctNow();
+    toast.classList.remove("show");
+    render(600);
+  }
 
-  // Tabs & toolbar bindings
+  // ---- Bindings --------------------------------------------------------------
+  rowsEl.addEventListener("click", (e) => {
+    const exp = e.target.closest(".p-exp");
+    if (exp) {
+      const g = exp.dataset.exp;
+      if (state.expanded.has(g)) state.expanded.delete(g);
+      else state.expanded.add(g);
+      render();
+      return;
+    }
+    const row = e.target.closest(".p-row");
+    if (row) selectRow(state.selectedKey === row.dataset.row ? null : row.dataset.row);
+  });
+  $("dock-kill").addEventListener("click", requestKill);
+  $("dock-clear").addEventListener("click", () => selectRow(null));
+  $("modal-cancel").addEventListener("click", closeModal);
+  $("modal-confirm").addEventListener("click", confirmKill);
+  scrim.addEventListener("click", (e) => {
+    if (e.target === scrim) closeModal();
+  });
+  $("demo-toast-close").addEventListener("click", () => toast.classList.remove("show"));
+  $("reset-demo-btn").addEventListener("click", resetDemo);
+
   const setTab = (tab) => {
     state.tab = tab;
-    document.getElementById("tab-overview").classList.toggle("active", tab === "overview");
-    document.getElementById("tab-hardware").classList.toggle("active", tab === "hardware");
-    document.getElementById("view-overview").classList.toggle("hidden", tab !== "overview");
-    document.getElementById("view-hardware").classList.toggle("active", tab === "hardware");
+    $("tab-overview").classList.toggle("active", tab === "overview");
+    $("tab-hardware").classList.toggle("active", tab === "hardware");
+    $("view-overview").classList.toggle("hidden", tab !== "overview");
+    $("view-hardware").classList.toggle("active", tab === "hardware");
   };
-  document.getElementById("tab-overview").addEventListener("click", () => setTab("overview"));
-  document.getElementById("tab-hardware").addEventListener("click", () => setTab("hardware"));
-  document.getElementById("btn-all-sensors").addEventListener("click", () => setTab("hardware"));
+  $("tab-overview").addEventListener("click", () => setTab("overview"));
+  $("tab-hardware").addEventListener("click", () => setTab("hardware"));
+  $("btn-all-sensors").addEventListener("click", () => setTab("hardware"));
 
-  document.getElementById("btn-grouped").addEventListener("click", () => {
+  $("btn-grouped").addEventListener("click", () => {
     state.grouped = !state.grouped;
-    renderDemo();
+    render();
   });
-  document.getElementById("btn-hiram").addEventListener("click", () => {
+  $("btn-hiram").addEventListener("click", () => {
     state.highRamOnly = !state.highRamOnly;
-    renderDemo();
+    render();
   });
-  document.getElementById("demo-search").addEventListener("input", (e) => {
+  $("demo-search").addEventListener("input", (e) => {
     state.query = e.target.value;
-    renderDemo();
+    render();
   });
   document.querySelectorAll("[data-sort]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -437,41 +669,224 @@
         b.classList.toggle("active", active);
         b.textContent = active ? `${base} ${state.sortDesc ? "↓" : "↑"}` : base;
       });
-      renderDemo();
+      render();
     });
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (state.pendingKill) closeModal();
-      else if (state.selectedKey) {
-        state.selectedKey = null;
-        renderDemo();
-      }
-    }
+    if (e.key !== "Escape") return;
+    if (state.pendingKill) closeModal();
+    else if (state.selectedKey) selectRow(null);
   });
 
-  // Gentle live telemetry tick every 2.2s
-  const jitter = (v, spread, lo, hi) => Math.max(lo, Math.min(hi, v + (Math.random() - 0.5) * spread));
-  let gpuVal = 34;
-  let thermVal = 61.5;
-  setInterval(() => {
+  // ---- Telemetry tick (runs only while the demo is on screen) ----------------
+  function tick() {
+    if (state.leak) {
+      const L = state.leak;
+      const p = state.procs.find((x) => x.pid === L.pid);
+      if (p && L.i < LEAK_STEPS_MB.length) {
+        p.rssMb += LEAK_STEPS_MB[L.i++];
+        p.cpu0 = Math.min(44, p.cpu0 + 6);
+      }
+    }
+    for (const p of state.procs) p.cpu = Math.max(0.1, p.cpu0 * (1 + (Math.random() - 0.5) * 0.5));
     const procCpu = state.procs.reduce((a, b) => a + b.cpu, 0) * 0.45;
-    const nextCpu = jitter(Math.max(6, procCpu), 5.5, 4, 92);
-    const usedMb = BASE_SYSTEM_MB + state.procs.reduce((a, b) => a + b.rssMb, 0);
-    const nextMem = (usedMb / TOTAL_MEM_MB) * 100;
-    state.cpuHist = [...state.cpuHist.slice(1), nextCpu];
-    state.memHist = [...state.memHist.slice(1), nextMem];
-    state.diskHist = [...state.diskHist.slice(1), jitter(state.diskHist[state.diskHist.length - 1], 10, 1.2, 46)];
-    state.netRxHist = [...state.netRxHist.slice(1), jitter(state.netRxHist[state.netRxHist.length - 1], 1.8, 0.3, 8.5)];
-    state.netTxHist = [...state.netTxHist.slice(1), jitter(state.netTxHist[state.netTxHist.length - 1], 0.4, 0.08, 1.8)];
+    const push = (arr, v) => {
+      arr.shift();
+      arr.push(v);
+    };
+    push(state.cpuHist, jitter(Math.max(6, procCpu), 5.5, 4, 92));
+    push(state.memHist, memPctNow());
+    push(state.diskHist, jitter(last(state.diskHist), 10, 1.2, 46));
+    push(state.netRxHist, jitter(last(state.netRxHist), 1.8, 0.3, 8.5));
+    push(state.netTxHist, jitter(last(state.netTxHist), 0.4, 0.08, 1.8));
     state.cores = state.cores.map((c) => jitter(c, 8, 4, 94));
-    gpuVal = jitter(gpuVal, 5, 14, 68);
-    thermVal = jitter(thermVal, 1.4, 52, 74);
-    document.getElementById("s-gpu").textContent = `${Math.round(gpuVal)}%`;
-    document.getElementById("s-therm").textContent = `${thermVal.toFixed(1)}°C`;
-    if (!state.pendingKill) renderDemo();
-  }, 2200);
+    state.gpu = jitter(state.gpu, 5, 14, 68);
+    state.therm = jitter(state.therm, 1.4, 52, 74);
+    tickStart = performance.now();
+    render(TICK_MS, true);
+  }
 
-  renderDemo();
+  let tickTimer = 0;
+  function syncTicking() {
+    const run = demoVisible && !document.hidden;
+    if (run && !tickTimer) {
+      tick();
+      tickTimer = setInterval(tick, TICK_MS);
+    } else if (!run && tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = 0;
+    }
+  }
+  new IntersectionObserver((entries) => {
+    demoVisible = entries[entries.length - 1].isIntersecting;
+    syncTicking();
+  }).observe(win);
+  document.addEventListener("visibilitychange", syncTicking);
+
+  // =========================================================================
+  // 5. Autoplay story: a leak builds, the pointer kills it, memory drops.
+  //    Any real click or key press inside the window hands control over.
+  // =========================================================================
+  const cursor = $("demo-cursor");
+  const chip = $("auto-chip");
+  const story = { on: false, tok: 0 };
+  const ABORT = new Error("story aborted");
+
+  const sleep = (ms, tok) =>
+    new Promise((res, rej) => setTimeout(() => (tok === story.tok ? res() : rej(ABORT)), ms));
+  const until = (cond, tok) =>
+    new Promise((res, rej) => {
+      const poll = () => (tok !== story.tok ? rej(ABORT) : cond() ? res() : setTimeout(poll, 200));
+      poll();
+    });
+
+  // Layout position inside the window, ignoring the 3D tilt transform.
+  function posIn(el) {
+    let x = 0, y = 0;
+    for (let n = el; n && n !== win; n = n.offsetParent) {
+      x += n.offsetLeft;
+      y += n.offsetTop;
+    }
+    return { x, y, w: el.offsetWidth, h: el.offsetHeight };
+  }
+
+  function pointAt(el, fx = 0.5, fy = 0.5) {
+    const p = posIn(el);
+    cursor.style.setProperty("--cx", `${(p.x + p.w * fx).toFixed(0)}px`);
+    cursor.style.setProperty("--cy", `${(p.y + p.h * fy).toFixed(0)}px`);
+  }
+
+  async function press(tok, el) {
+    cursor.classList.remove("click");
+    void cursor.offsetWidth;
+    cursor.classList.add("click");
+    if (el) el.classList.add("sim-press");
+    await sleep(170, tok);
+    if (el) el.classList.remove("sim-press");
+  }
+
+  // The table must be on screen before the pointer acts on it.
+  function tableInView() {
+    if (!demoVisible || document.hidden) return false;
+    const a = rowsEl.getBoundingClientRect();
+    const b = dockEl.getBoundingClientRect();
+    if (a.top < 50) return false;
+    // Whole table fits, or (short viewports) at least its upper part plus the modal area.
+    return b.bottom < innerHeight + 30 || a.top < innerHeight * 0.62;
+  }
+
+  async function runStory(tok) {
+    for (;;) {
+      await until(() => demoVisible && !document.hidden, tok);
+      await sleep(1800, tok);
+
+      // 1. A renderer starts leaking.
+      state.dirty = true;
+      state.leak = { pid: LEAK_PID, i: 0 };
+      await until(() => !state.leak || state.leak.i >= LEAK_STEPS_MB.length, tok);
+      await sleep(1300, tok);
+
+      // 2. Pointer selects the app group.
+      await until(tableInView, tok);
+      const groupRow = rowEls.get("g:chrome");
+      if (!groupRow) return;
+      cursor.classList.add("jump");
+      pointAt(rowsEl, 0.72, 0.9);
+      void cursor.offsetWidth;
+      cursor.classList.remove("jump");
+      cursor.classList.add("on");
+      await sleep(250, tok);
+      pointAt(groupRow, 0.16, 0.55);
+      await sleep(820, tok);
+      await press(tok);
+      selectRow("g:chrome");
+      await sleep(650, tok);
+
+      // 3. Kill → confirm.
+      pointAt($("dock-kill"));
+      await sleep(820, tok);
+      await press(tok, $("dock-kill"));
+      requestKill();
+      await sleep(450, tok);
+      pointAt($("modal-confirm"));
+      await sleep(900, tok);
+      await press(tok, $("modal-confirm"));
+      confirmKill();
+      await sleep(500, tok);
+      cursor.classList.remove("on");
+
+      // 4. Let the drop land, then quietly restore and go again.
+      await sleep(6000, tok);
+      resetDemo();
+      await sleep(2600, tok);
+    }
+  }
+
+  function startStory() {
+    if (reduceMotion || story.on) return;
+    story.on = true;
+    chip.classList.add("on");
+    runStory(++story.tok).catch(() => {});
+  }
+
+  function takeOver() {
+    if (!story.on) return;
+    story.on = false;
+    story.tok++;
+    state.leak = null;
+    cursor.classList.remove("on", "click");
+    chip.classList.remove("on");
+    win.querySelectorAll(".sim-press").forEach((el) => el.classList.remove("sim-press"));
+    render();
+  }
+  ["pointerdown", "keydown"].forEach((type) =>
+    win.addEventListener(type, (e) => e.isTrusted && takeOver(), true)
+  );
+
+  // =========================================================================
+  // 6. Scan reveal (once) and scroll-driven tilt
+  // =========================================================================
+  render(0);
+
+  if (reduceMotion) {
+    demoVisible = true; // draw sparklines once; ticks still refresh them
+    drawSparks(performance.now());
+  } else {
+    let scanned = false;
+    const endScan = () => {
+      if (scanned) return;
+      scanned = true;
+      win.classList.remove("scanning");
+      startStory();
+    };
+    win.classList.add("scanning");
+    win.addEventListener("animationend", (e) => e.animationName === "scan-veil" && endScan());
+    setTimeout(endScan, 2600);
+
+    let tiltQueued = false;
+    const applyTilt = () => {
+      tiltQueued = false;
+      if (innerWidth < 720) {
+        win.style.removeProperty("--tilt");
+        win.style.removeProperty("--tscale");
+        return;
+      }
+      const top = stage.getBoundingClientRect().top;
+      const flatAt = innerHeight * 0.12;
+      const fullAt = innerHeight * 0.75;
+      const p = clamp((top - flatAt) / (fullAt - flatAt), 0, 1);
+      win.style.setProperty("--tilt", `${(p * 12).toFixed(2)}deg`);
+      win.style.setProperty("--tscale", (1 - p * 0.035).toFixed(4));
+    };
+    const queueTilt = () => {
+      if (!tiltQueued) {
+        tiltQueued = true;
+        requestAnimationFrame(applyTilt);
+      }
+    };
+    addEventListener("scroll", queueTilt, { passive: true });
+    addEventListener("resize", queueTilt);
+    applyTilt();
+  }
 })();
