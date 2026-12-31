@@ -136,6 +136,7 @@
   // =========================================================================
   const TOTAL_MEM_MB = 32768;
   const BASE_SYSTEM_MB = 7200;
+  const CACHE_MB = 6350;
   const TICK_MS = 1000;
   const VIS = 22; // sparkline points visible at once (one extra scrolls in)
   const HOT_PCT = 55; // memory pressure threshold that turns the card red
@@ -144,17 +145,18 @@
 
   const INITIAL_PROCS = () =>
     [
-      { pid: 4701, name: "chrome", user: "dev", cpu: 3.7, rssMb: 1480, cmd: "/usr/lib/chromium/chrome --browser" },
-      { pid: 4821, name: "chrome", user: "dev", cpu: 7.4, rssMb: 1440, cmd: "/usr/lib/chromium/chrome --type=renderer" },
-      { pid: 4712, name: "chrome", user: "dev", cpu: 3.1, rssMb: 920, cmd: "/usr/lib/chromium/chrome --type=gpu-process" },
-      { pid: 6120, name: "rust-analyzer", user: "dev", cpu: 18.2, rssMb: 1420, cmd: "rust-analyzer --stdio" },
-      { pid: 6124, name: "rust-analyzer", user: "dev", cpu: 4.2, rssMb: 510, cmd: "rust-analyzer-proc-macro-srv" },
-      { pid: 3910, name: "code", user: "dev", cpu: 2.9, rssMb: 780, cmd: "/usr/share/code/code --ozone-platform=wayland" },
-      { pid: 3942, name: "code", user: "dev", cpu: 1.2, rssMb: 440, cmd: "/usr/share/code/code --type=extensionHost" },
-      { pid: 982, name: "dockerd", user: "root", cpu: 1.8, rssMb: 210, cmd: "/usr/bin/dockerd -H fd://" },
-      { pid: 1284, name: "postgres", user: "postgres", cpu: 0.6, rssMb: 186, cmd: "/usr/bin/postgres -D /var/lib/postgres/data" },
-      { pid: 3102, name: "zsh", user: "dev", cpu: 0.1, rssMb: 18, cmd: "-zsh" },
-    ].map((p) => ({ ...p, cpu0: p.cpu }));
+      { pid: 4701, name: "chrome", user: "dev", cpu: 3.7, rssMb: 1480, disk: 2.4, age: "2d 4h" },
+      { pid: 4821, name: "chrome", user: "dev", cpu: 7.4, rssMb: 1440, disk: 0, age: "38m" },
+      { pid: 4712, name: "chrome", user: "dev", cpu: 3.1, rssMb: 920, disk: 0, age: "2d 4h" },
+      { pid: 6120, name: "rust-analyzer", user: "dev", cpu: 18.2, rssMb: 1420, disk: 9.5, age: "3h 12m" },
+      { pid: 6124, name: "rust-analyzer", user: "dev", cpu: 4.2, rssMb: 510, disk: 0, age: "3h 12m" },
+      { pid: 3910, name: "code", user: "dev", cpu: 2.9, rssMb: 780, disk: 0.9, age: "1d 2h" },
+      { pid: 3942, name: "code", user: "dev", cpu: 1.2, rssMb: 440, disk: 0, age: "1d 2h" },
+      { pid: 982, name: "dockerd", user: "root", cpu: 1.8, rssMb: 210, disk: 3.8, age: "4d 12h" },
+      { pid: 1284, name: "postgres", user: "postgres", cpu: 0.6, rssMb: 186, disk: 1.6, age: "4d 12h", ports: [5432] },
+      { pid: 5230, name: "node", user: "dev", cpu: 1.4, rssMb: 164, disk: 0, age: "52m", ports: [3000], exposed: true },
+      { pid: 3102, name: "zsh", user: "dev", cpu: 0, rssMb: 18, disk: 0, age: "6h 40m" },
+    ].map((p) => ({ ports: [], exposed: false, ...p, cpu0: p.cpu, disk0: p.disk, grewMb: 0, grewSecs: 0 }));
 
   // Random walk that ends on `end`, so the newest point matches the shown value.
   const walk = (end, spread, lo, hi) => {
@@ -172,6 +174,8 @@
     sortDesc: true,
     query: "",
     expanded: new Set(["chrome"]),
+    findDismissed: false,
+    allReadings: false,
     selectedKey: null,
     pendingKill: null,
     killing: false,
@@ -179,10 +183,10 @@
     leak: null,
     cpuHist: walk(24.8, 7, 12, 40),
     memHist: [],
-    diskHist: walk(18.4, 12, 1.2, 46),
+    diskHist: walk(18.2, 6, 4, 34),
     netRxHist: walk(4.2, 2, 0.3, 8.5),
     netTxHist: walk(0.62, 0.4, 0.08, 1.8),
-    cores: [42.1, 18.4, 78.6, 12.0, 31.5, 9.2, 24.0, 14.8],
+    cores: [42, 18, 79, 12, 32, 9, 24, 15, 36, 21, 11, 55, 8, 27, 14, 19],
     gpu: 34,
     therm: 61.5,
   };
@@ -194,7 +198,12 @@
 
   const fmtMb = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(0)} MB`);
   const fmtPct = (v) => `${v.toFixed(1)}%`;
-  const fmtRam = (mb) => `${fmtMb(mb)} · ${((mb / TOTAL_MEM_MB) * 100).toFixed(1)}%`;
+  const fmtPctInt = (v) => `${Math.round(v)}%`;
+  // Idle rows stay blank, as in the app: a column of zeros is noise.
+  const fmtCpu = (v) => (v < 0.05 ? "" : fmtPct(v));
+  const fmtRate = (mbps) => (mbps >= 1 ? `${mbps.toFixed(1)} MB/s` : `${Math.round(mbps * 1000)} KB/s`);
+  const fmtDisk = (v) => (v < 0.05 ? "" : fmtRate(v));
+  const fmtPorts = (ports) => ports.map((p) => `:${p}`).join(" ");
   const isHighRam = (mb) => mb >= 256 || (mb / TOTAL_MEM_MB) * 100 >= 5.0;
 
   const stage = $("demo-stage");
@@ -232,7 +241,7 @@
   const sparks = [
     makeSpark("cpu", 0, 100, () => state.cpuHist),
     makeSpark("mem", 28, 72, () => state.memHist), // zoomed axis so pressure changes read clearly
-    makeSpark("disk", 0, 50, () => state.diskHist),
+    makeSpark("disk", 0, 40, () => state.diskHist),
     makeSpark("net", 0, 9, () => state.netRxHist, () => state.netTxHist),
   ];
 
@@ -263,14 +272,19 @@
   // ---- Row model -------------------------------------------------------------
   function buildRows() {
     const q = state.query.trim().toLowerCase();
-    const filtered = state.procs.filter(
-      (p) => !q || p.name.toLowerCase().includes(q) || p.user.toLowerCase().includes(q) || p.cmd.toLowerCase().includes(q) || String(p.pid).includes(q)
-    );
+    // ":3000" asks who owns a port; anything else matches a name or PID.
+    const match = (p) =>
+      !q ? true
+      : q.startsWith(":") ? p.ports.some((n) => String(n).startsWith(q.slice(1)))
+      : p.name.toLowerCase().includes(q) || String(p.pid).includes(q);
+    const filtered = state.procs.filter(match);
     const sortRows = (rows) =>
       rows.sort((a, b) => {
         let d = 0;
         if (state.sortKey === "mem") d = a.rssMb - b.rssMb;
         else if (state.sortKey === "cpu") d = a.cpu - b.cpu;
+        else if (state.sortKey === "disk") d = a.disk - b.disk;
+        else if (state.sortKey === "pid") d = a.pids[0] - b.pids[0];
         else d = a.name.localeCompare(b.name);
         return state.sortDesc ? -d : d;
       });
@@ -278,11 +292,16 @@
       key: `p:${p.pid}`,
       group: p.name,
       name: p.name,
-      sub: p.cmd,
       pidLabel: String(p.pid),
       user: p.user,
+      age: p.age,
       cpu: p.cpu,
+      disk: p.disk,
       rssMb: p.rssMb,
+      ports: p.ports,
+      exposed: p.exposed,
+      grewMb: p.grewMb,
+      grewSecs: p.grewSecs,
       hi: isHighRam(p.rssMb),
       isGroup: false,
       isChild,
@@ -308,15 +327,21 @@
         top.push(leaf(list[0], false));
         continue;
       }
+      const grower = list.find((x) => x.grewMb > 0);
       top.push({
         key: `g:${name}`,
         group: name,
         name,
-        sub: `${list.length} instances · lead PID ${list[0].pid}`,
         pidLabel: `${list.length} procs`,
         user: list[0].user,
+        age: list[0].age,
         cpu: list.reduce((a, b) => a + b.cpu, 0),
+        disk: list.reduce((a, b) => a + b.disk, 0),
         rssMb,
+        ports: list.flatMap((x) => x.ports),
+        exposed: list.some((x) => x.exposed),
+        grewMb: grower ? grower.grewMb : 0,
+        grewSecs: grower ? grower.grewSecs : 0,
         hi,
         isGroup: true,
         isChild: false,
@@ -338,7 +363,6 @@
 
   // ---- Keyed row DOM (rows persist, so values tween and reorders animate) ----
   const CHEVRON = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>';
-  const ALERT = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#E56B7A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
   const rowEls = new Map();
   let currentRows = [];
   let firstRender = true;
@@ -351,22 +375,21 @@
     const el = document.createElement("div");
     el.className = "p-row";
     el.dataset.row = key;
-    el.innerHTML = `<div class="p-name-col"><span class="p-lead"></span><span class="p-alert">${ALERT}</span><div class="p-name-stack"><span class="p-name"></span><span class="p-sub"></span></div></div>
-      <span class="p-cell r tnum hide-sm"></span>
-      <span class="p-cell dim hide-sm"></span>
+    el.innerHTML = `<div class="p-name-col"><span class="p-lead"></span><span class="p-name"></span><span class="p-note tnum"></span><span class="p-grow">growing</span></div>
+      <span class="p-cell r tnum dim hide-sm"></span>
       <span class="p-cell r tnum"></span>
-      <div class="p-ram-col tnum"><span class="p-ram-val"></span><div class="p-ram-bar"><div></div></div></div>`;
+      <span class="p-cell r tnum hide-sm"></span>
+      <span class="p-cell r tnum p-ram-val"></span>`;
     const cells = el.querySelectorAll(".p-cell");
     el._p = {
       lead: el.querySelector(".p-lead"),
-      alert: el.querySelector(".p-alert"),
       name: el.querySelector(".p-name"),
-      sub: el.querySelector(".p-sub"),
+      note: el.querySelector(".p-note"),
+      grow: el.querySelector(".p-grow"),
       pid: cells[0],
-      user: cells[1],
-      cpu: cells[2],
-      ram: el.querySelector(".p-ram-val"),
-      bar: el.querySelector(".p-ram-bar > div"),
+      cpu: cells[1],
+      disk: cells[2],
+      ram: cells[3],
     };
     return el;
   }
@@ -386,17 +409,17 @@
       p.lead.style.display = kind === "c" ? "none" : "contents";
     }
     if (kind === "g") p.lead.firstChild.classList.toggle("open", r.expanded);
-    p.alert.classList.toggle("on", r.hi);
     p.name.textContent = r.name;
-    p.sub.textContent = r.sub;
+    p.note.textContent = fmtPorts(r.ports);
+    p.note.classList.toggle("warn", r.exposed);
+    p.grow.classList.toggle("on", r.grewMb > 0);
     p.pid.textContent = r.pidLabel;
-    p.user.textContent = r.user;
-    setNum(p.cpu, r.cpu, fmtPct, dur, linear);
-    p.cpu.classList.toggle("cpu-hi", r.cpu >= 18);
-    setNum(p.ram, r.rssMb, fmtRam, dur, linear);
+    setNum(p.cpu, r.cpu, fmtCpu, dur, linear);
+    p.cpu.classList.toggle("cpu-hi", r.cpu >= 20);
+    setNum(p.disk, r.disk, fmtDisk, dur, linear);
+    p.disk.classList.toggle("cpu-hi", r.disk >= 8);
+    setNum(p.ram, r.rssMb, fmtMb, dur, linear);
     p.ram.classList.toggle("hi", r.hi);
-    p.bar.classList.toggle("hi", r.hi);
-    p.bar.style.width = `${Math.min(100, (r.rssMb / TOTAL_MEM_MB) * 100 * 3.8).toFixed(1)}%`;
   }
 
   function renderRows(rows, dur, linear) {
@@ -443,48 +466,33 @@
   }
 
   // ---- Dock (static markup; only text/visibility changes) --------------------
-  dockEl.innerHTML = `<span class="dock-info tnum" id="dock-info"></span>
-    <div class="dock-actions">
-      <button class="dock-kill-btn" id="dock-kill" type="button">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
-        <span>Kill</span>
-      </button>
-      <button class="app-pill" id="dock-clear" type="button">Clear</button>
-    </div>
-    <span class="dock-refresh">Refresh: 5s</span>`;
-  const dockInfo = $("dock-info");
-  let dockKey = "";
+  dockEl.innerHTML = `<span class="dock-info tnum" id="dock-info"><strong id="dock-name"></strong><span id="dock-detail"></span></span>
+    <button class="dock-kill-btn" id="dock-kill" type="button">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+      <span>Kill</span>
+    </button>`;
 
-  function renderDock(selRow, dur, linear) {
+  // The same line the app shows for a selection: only the parts that say something.
+  function selectionDetail(r) {
+    const parts = [r.pids.length > 1 ? `${r.pids.length} processes` : `PID ${r.pids[0]}`, r.user, `running ${r.age}`];
+    if (r.ports.length) parts.push(`listening on ${fmtPorts(r.ports)}, ${r.exposed ? "open to the network" : "this machine only"}`);
+    if (r.grewMb > 0) parts.push(`grew ${fmtMb(r.grewMb)} in ${r.grewSecs}s`);
+    return parts.join(" · ");
+  }
+
+  function renderDock(selRow) {
     dockEl.classList.toggle("has-sel", !!selRow);
-    if (!selRow) {
-      if (dockKey !== "") {
-        dockKey = "";
-        dockInfo.textContent = "";
-      }
-      if (!dockInfo.textContent) dockInfo.textContent = "Select a process or app group to kill · Esc clears selection";
-      return;
-    }
-    const key = `${selRow.key}:${selRow.pids.length}`;
-    if (dockKey !== key) {
-      dockKey = key;
-      const multi = selRow.pids.length > 1;
-      dockInfo.textContent = "";
-      dockInfo.append(multi ? `${selRow.name} · ${selRow.pids.length} processes · ` : `${selRow.name} (PID ${selRow.pids[0]}) · `);
-      const ram = document.createElement("span");
-      dockInfo.append(ram, multi ? " RAM" : ` RAM · user ${selRow.user}`);
-      dockInfo._ram = ram;
-    }
-    setNum(dockInfo._ram, selRow.rssMb, fmtMb, dur, linear);
+    $("dock-name").textContent = selRow ? selRow.name : "";
+    $("dock-detail").textContent = selRow ? selectionDetail(selRow) : "Select a process to stop it";
   }
 
   // ---- Hardware cores (built once) -------------------------------------------
-  const coreEls = state.cores.map((_, i) => {
+  const coreEls = state.cores.map(() => {
     const cell = document.createElement("div");
-    cell.className = "hw-cell tnum";
-    cell.innerHTML = `<div style="display:flex;justify-content:space-between;font-size:11.5px;"><span style="color:var(--ink-muted);">Core ${i}</span><span></span></div><div class="m-track"><div class="m-fill"></div></div>`;
+    cell.className = "core-cell tnum";
+    cell.innerHTML = '<span></span><div class="m-track"><div class="m-fill"></div></div>';
     $("hw-cores").appendChild(cell);
-    return { val: cell.querySelector("span + span"), fill: cell.querySelector(".m-fill") };
+    return { val: cell.firstChild, fill: cell.querySelector(".m-fill") };
   });
 
   // ---- Main render -----------------------------------------------------------
@@ -499,49 +507,65 @@
 
     $("demo-host-meta").textContent = `workstation · Linux · up 4d 12h · load ${load1}`;
     setNum($("m-cpu-val"), cpuNow, fmtPct, dur, linear);
-    $("m-cpu-split").textContent = `usr ${Math.round(cpuNow * 0.72)}% · sys ${Math.round(cpuNow * 0.24)}%`;
-    $("bar-cpu").style.width = `${cpuNow.toFixed(1)}%`;
     $("m-cpu-load").textContent = `Load ${load1}`;
-    $("hw-load").textContent = `Load ${load1}`;
+    $("hw-load").textContent = `4.42 GHz · load ${load1}`;
 
     setNum($("m-mem-val"), used, fmtMb, dur, linear);
-    setNum($("m-mem-pct"), memPct, fmtPct, dur, linear);
-    $("bar-mem").style.width = `${memPct.toFixed(1)}%`;
     const hot = memPct >= HOT_PCT;
     cardMem.classList.toggle("hot", hot);
     stage.classList.toggle("is-hot", hot);
 
-    setNum($("m-disk-val"), diskNow, (v) => `${v.toFixed(1)} MB/s`, dur, linear);
-    $("m-disk-rw").textContent = `R ${Math.round(diskNow * 0.76)}M · W ${Math.round(diskNow * 0.24)}M`;
-    setNum($("m-net-val"), rxNow, (v) => `↓ ${v.toFixed(1)} MB/s`, dur, linear);
-    $("m-net-tx").textContent = `↑ ${Math.round(txNow * 1000)}K/s`;
+    // The finding: one sentence, the app responsible, and a way to get to it.
+    const byApp = new Map();
+    for (const p of state.procs) byApp.set(p.name, (byApp.get(p.name) || 0) + p.rssMb);
+    const topApp = [...byApp.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (!hot) state.findDismissed = false;
+    const showFind = hot && !state.findDismissed && !!topApp;
+    $("demo-find").classList.toggle("show", showFind);
+    if (showFind) {
+      state.findApp = topApp[0];
+      $("demo-find-text").textContent = `${topApp[0]} holds ${fmtMb(topApp[1])}.`;
+      $("demo-find-show").textContent = `Show ${topApp[0]}`;
+    }
 
-    setNum($("s-gpu"), state.gpu, (v) => `${Math.round(v)}%`, dur, linear);
-    setNum($("s-therm"), state.therm, (v) => `${v.toFixed(1)}°C`, dur, linear);
+    setNum($("m-disk-val"), diskNow, fmtRate, dur, linear);
+    setNum($("m-net-val"), rxNow, (v) => `↓ ${fmtRate(v)}`, dur, linear);
+    $("m-net-tx").textContent = `↑ ${fmtRate(txNow)}`;
+
+    // Hardware summary
+    const appsMb = used - BASE_SYSTEM_MB;
+    const share = (mb) => `${((mb / TOTAL_MEM_MB) * 100).toFixed(1)}%`;
+    $("hw-mem-right").textContent = `${fmtMb(used)} of 32.0 GB`;
+    $("seg-apps").style.width = share(appsMb);
+    $("seg-system").style.width = share(BASE_SYSTEM_MB);
+    $("seg-cache").style.width = share(Math.min(CACHE_MB, TOTAL_MEM_MB - used));
+    $("leg-apps").textContent = fmtMb(appsMb);
+    $("leg-free").textContent = fmtMb(Math.max(0, TOTAL_MEM_MB - used - CACHE_MB));
+    $("hw-disk-right").textContent = fmtRate(diskNow);
+    $("hw-net-right").textContent = `↓ ${fmtRate(rxNow)} · ↑ ${fmtRate(txNow)}`;
+    $("hw-t-cpu").textContent = `${Math.round(state.therm)}°C`;
+    $("hw-gpu").textContent = `GPU AMD Radeon RX 7900 XTX · ${Math.round(state.gpu)}% · 4.2 GB of 24.0 GB`;
+    $("hw-all").classList.toggle("show", state.allReadings);
+    $("hw-all-btn").textContent = state.allReadings ? "Back to summary" : "All readings";
 
     state.cores.forEach((c, i) => {
-      const busy = c >= 70;
-      setNum(coreEls[i].val, c, fmtPct, dur, linear);
-      coreEls[i].val.style.color = busy ? "var(--accent-ice)" : "var(--ink-primary)";
-      coreEls[i].val.style.fontWeight = busy ? 600 : 500;
-      coreEls[i].fill.classList.toggle("ice", busy);
+      setNum(coreEls[i].val, c, fmtPctInt, dur, linear);
+      coreEls[i].val.classList.toggle("busy", c >= 70);
+      coreEls[i].fill.classList.toggle("ice", c >= 70);
       coreEls[i].fill.style.width = `${c.toFixed(0)}%`;
     });
 
-    const hiCount = new Set(state.procs.filter((p) => isHighRam(p.rssMb)).map((p) => p.name)).size;
-    const hiBtn = $("btn-hiram");
-    hiBtn.textContent = hiCount > 0 ? `High RAM (${hiCount})` : "High RAM";
-    hiBtn.classList.toggle("active", state.highRamOnly);
+    $("btn-hiram").classList.toggle("active", state.highRamOnly);
     $("btn-grouped").textContent = state.grouped ? "Grouped" : "Flat";
     $("btn-grouped").classList.toggle("active", state.grouped);
 
     currentRows = buildRows();
     if (state.selectedKey && !currentRows.some((r) => r.key === state.selectedKey)) state.selectedKey = null;
-    $("proc-count").textContent = `${currentRows.length} shown · ${276 + state.procs.length} total`;
+    $("proc-count").textContent = String(276 + state.procs.length);
     $("reset-demo-btn").classList.toggle("visible", state.dirty && !story.on);
 
     renderRows(currentRows, dur, linear);
-    renderDock(currentRows.find((r) => r.key === state.selectedKey), dur, linear);
+    renderDock(currentRows.find((r) => r.key === state.selectedKey));
     kick();
   }
 
@@ -549,6 +573,16 @@
   function selectRow(key) {
     state.selectedKey = key;
     render();
+  }
+
+  // "Show chrome" on a finding: clear any filter and land on that app's row.
+  function focusApp(name) {
+    state.query = "";
+    $("demo-search").value = "";
+    state.highRamOnly = false;
+    const rows = buildRows();
+    const row = rows.find((r) => r.isGroup && r.name === name) || rows.find((r) => r.name === name);
+    selectRow(row ? row.key : null);
   }
 
   function openModal(row) {
@@ -602,6 +636,7 @@
     state.dirty = false;
     state.leak = null;
     state.expanded = new Set(["chrome"]);
+    state.findDismissed = false;
     state.selectedKey = null;
     state.memHist[state.memHist.length - 1] = memPctNow();
     toast.classList.remove("show");
@@ -622,7 +657,15 @@
     if (row) selectRow(state.selectedKey === row.dataset.row ? null : row.dataset.row);
   });
   $("dock-kill").addEventListener("click", requestKill);
-  $("dock-clear").addEventListener("click", () => selectRow(null));
+  $("demo-find-show").addEventListener("click", () => focusApp(state.findApp));
+  $("demo-find-x").addEventListener("click", () => {
+    state.findDismissed = true;
+    render();
+  });
+  $("hw-all-btn").addEventListener("click", () => {
+    state.allReadings = !state.allReadings;
+    render();
+  });
   $("modal-cancel").addEventListener("click", closeModal);
   $("modal-confirm").addEventListener("click", confirmKill);
   scrim.addEventListener("click", (e) => {
@@ -640,7 +683,6 @@
   };
   $("tab-overview").addEventListener("click", () => setTab("overview"));
   $("tab-hardware").addEventListener("click", () => setTab("hardware"));
-  $("btn-all-sensors").addEventListener("click", () => setTab("hardware"));
 
   $("btn-grouped").addEventListener("click", () => {
     state.grouped = !state.grouped;
@@ -654,20 +696,21 @@
     state.query = e.target.value;
     render();
   });
-  document.querySelectorAll("[data-sort]").forEach((btn) => {
+  // Column headings sort the table; the active one carries the arrow.
+  const SORT_LABELS = { name: "NAME", pid: "PID", cpu: "CPU", disk: "DISK", mem: "MEMORY" };
+  const sortBtns = document.querySelectorAll("[data-sort]");
+  sortBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.dataset.sort;
       if (state.sortKey === k) state.sortDesc = !state.sortDesc;
       else {
         state.sortKey = k;
-        state.sortDesc = k !== "name";
+        state.sortDesc = k !== "name" && k !== "pid";
       }
-      document.querySelectorAll("[data-sort]").forEach((b) => {
-        const bk = b.dataset.sort;
-        const base = bk === "mem" ? "RAM" : bk === "cpu" ? "CPU" : "Name";
-        const active = bk === state.sortKey;
+      sortBtns.forEach((b) => {
+        const active = b.dataset.sort === state.sortKey;
         b.classList.toggle("active", active);
-        b.textContent = active ? `${base} ${state.sortDesc ? "↓" : "↑"}` : base;
+        b.textContent = active ? `${SORT_LABELS[b.dataset.sort]} ${state.sortDesc ? "↓" : "↑"}` : SORT_LABELS[b.dataset.sort];
       });
       render();
     });
@@ -685,11 +728,16 @@
       const L = state.leak;
       const p = state.procs.find((x) => x.pid === L.pid);
       if (p && L.i < LEAK_STEPS_MB.length) {
+        p.grewMb += LEAK_STEPS_MB[L.i];
         p.rssMb += LEAK_STEPS_MB[L.i++];
+        p.grewSecs = L.i;
         p.cpu0 = Math.min(44, p.cpu0 + 6);
       }
     }
-    for (const p of state.procs) p.cpu = Math.max(0.1, p.cpu0 * (1 + (Math.random() - 0.5) * 0.5));
+    for (const p of state.procs) {
+      p.cpu = p.cpu0 * (1 + (Math.random() - 0.5) * 0.5);
+      p.disk = p.disk0 * (1 + (Math.random() - 0.5) * 0.7);
+    }
     const procCpu = state.procs.reduce((a, b) => a + b.cpu, 0) * 0.45;
     const push = (arr, v) => {
       arr.shift();
@@ -697,7 +745,8 @@
     };
     push(state.cpuHist, jitter(Math.max(6, procCpu), 5.5, 4, 92));
     push(state.memHist, memPctNow());
-    push(state.diskHist, jitter(last(state.diskHist), 10, 1.2, 46));
+    // The card's rate is the sum of what the rows show, so the two always agree.
+    push(state.diskHist, state.procs.reduce((a, b) => a + b.disk, 0));
     push(state.netRxHist, jitter(last(state.netRxHist), 1.8, 0.3, 8.5));
     push(state.netTxHist, jitter(last(state.netTxHist), 0.4, 0.08, 1.8));
     state.cores = state.cores.map((c) => jitter(c, 8, 4, 94));
@@ -772,6 +821,8 @@
     const a = rowsEl.getBoundingClientRect();
     const b = dockEl.getBoundingClientRect();
     if (a.top < 50) return false;
+    const find = $("demo-find");
+    if (find.classList.contains("show") && find.getBoundingClientRect().top < 50) return false;
     // Whole table fits, or (short viewports) at least its upper part plus the modal area.
     return b.bottom < innerHeight + 30 || a.top < innerHeight * 0.62;
   }
@@ -787,21 +838,25 @@
       await until(() => !state.leak || state.leak.i >= LEAK_STEPS_MB.length, tok);
       await sleep(1300, tok);
 
-      // 2. Pointer selects the app group.
+      // 2. Pointer follows the finding to the app (or picks the row if it was dismissed).
       await until(tableInView, tok);
       const groupRow = rowEls.get("g:chrome");
       if (!groupRow) return;
+      const findBtn = $("demo-find-show");
+      const viaFinding = $("demo-find").classList.contains("show") && state.findApp === "chrome";
       cursor.classList.add("jump");
       pointAt(rowsEl, 0.72, 0.9);
       void cursor.offsetWidth;
       cursor.classList.remove("jump");
       cursor.classList.add("on");
       await sleep(250, tok);
-      pointAt(groupRow, 0.16, 0.55);
-      await sleep(820, tok);
-      await press(tok);
-      selectRow("g:chrome");
-      await sleep(650, tok);
+      if (viaFinding) pointAt(findBtn);
+      else pointAt(groupRow, 0.16, 0.55);
+      await sleep(900, tok);
+      await press(tok, viaFinding ? findBtn : null);
+      if (viaFinding) focusApp("chrome");
+      else selectRow("g:chrome");
+      await sleep(750, tok);
 
       // 3. Kill → confirm.
       pointAt($("dock-kill"));

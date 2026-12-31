@@ -93,104 +93,84 @@
 
             <!-- OVERVIEW TAB -->
             <div class="ov-view" id="view-overview">
+              <!-- Findings: one line, shown only when something is wrong -->
+              <div class="find-bar" id="demo-find" role="status">
+                <span class="find-dot" aria-hidden="true"></span>
+                <strong>Memory is under pressure</strong>
+                <span class="find-text tnum" id="demo-find-text"></span>
+                <button class="link-btn" id="demo-find-show" type="button">Show chrome</button>
+                <button class="find-x" id="demo-find-x" type="button" aria-label="Dismiss">×</button>
+              </div>
+
               <div class="app-metrics">
                 <!-- CPU -->
                 <div class="m-card">
                   <div class="m-head">
-                    <span class="m-lbl"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>CPU</span>
-                    <span class="m-sub-r tnum">16 cores</span>
+                    <span class="m-lbl">CPU</span>
+                    <span class="m-sub-r tnum">16 threads</span>
                   </div>
-                  <div class="m-val-row">
-                    <span class="m-val tnum" id="m-cpu-val">24.8%</span>
-                    <span class="m-split tnum" id="m-cpu-split">usr 18% · sys 6%</span>
-                  </div>
+                  <span class="m-val tnum" id="m-cpu-val">24.8%</span>
                   <svg class="m-spark" id="spark-cpu" viewBox="0 0 240 36" preserveAspectRatio="none"></svg>
-                  <div class="m-track"><div class="m-fill" id="bar-cpu" style="width:24.8%"></div></div>
                   <span class="m-foot tnum" id="m-cpu-load">Load 1.42</span>
                 </div>
 
                 <!-- Memory -->
                 <div class="m-card" id="card-mem">
                   <div class="m-head">
-                    <span class="m-lbl"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6" y2="14"/><line x1="10" y1="10" x2="10" y2="14"/><line x1="14" y1="10" x2="14" y2="14"/><line x1="18" y1="10" x2="18" y2="14"/></svg>MEMORY</span>
-                    <span class="m-sub-r tnum" id="m-mem-pct">45.6%</span>
+                    <span class="m-lbl">MEMORY</span>
+                    <span class="m-sub-r tnum">of 32.0 GB</span>
                   </div>
-                  <div class="m-val-row">
-                    <span class="m-val tnum" id="m-mem-val">14.6 GB</span>
-                    <span class="m-sub-r tnum">/ 32.0 GB</span>
-                  </div>
+                  <span class="m-val tnum" id="m-mem-val">14.6 GB</span>
                   <svg class="m-spark" id="spark-mem" viewBox="0 0 240 36" preserveAspectRatio="none"></svg>
-                  <div class="m-track"><div class="m-fill" id="bar-mem" style="width:45.6%"></div><div class="m-fill cached" style="width:19%"></div></div>
-                  <span class="m-foot tnum">Cached 6.2G · Swap 0.4G/8.0G</span>
+                  <span class="m-foot tnum">Swap 410 MB</span>
                 </div>
 
                 <!-- Disk -->
                 <div class="m-card">
                   <div class="m-head">
-                    <span class="m-lbl"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>DISK</span>
+                    <span class="m-lbl">DISK</span>
                     <span class="m-sub-r tnum">/ 42%</span>
                   </div>
-                  <div class="m-val-row">
-                    <span class="m-val tnum" id="m-disk-val">18.4 MB/s</span>
-                    <span class="m-sub-r tnum" id="m-disk-rw">R 14M · W 4M</span>
-                  </div>
+                  <span class="m-val tnum" id="m-disk-val">18.4 MB/s</span>
                   <svg class="m-spark" id="spark-disk" viewBox="0 0 240 36" preserveAspectRatio="none"></svg>
-                  <div class="m-track"><div class="m-fill" style="width:42%"></div></div>
-                  <span class="m-foot tnum">580.0 GB free of 1.0 TB</span>
+                  <span class="m-foot tnum">580 GB free</span>
                 </div>
 
                 <!-- Network -->
                 <div class="m-card">
                   <div class="m-head">
-                    <span class="m-lbl"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 20V4"/><path d="m3 8 4-4 4 4"/><path d="M17 4v16"/><path d="m13 16 4 4 4-4"/></svg>NETWORK</span>
-                    <span class="m-sub-r tnum">en0</span>
+                    <span class="m-lbl">NETWORK</span>
+                    <span class="m-sub-r">Wi-Fi</span>
                   </div>
-                  <div class="m-val-row">
-                    <span class="m-val tnum" id="m-net-val">↓ 4.2 MB/s</span>
-                    <span class="m-split tnum" id="m-net-tx">↑ 620K/s</span>
-                  </div>
+                  <span class="m-val tnum" id="m-net-val">↓ 4.2 MB/s</span>
                   <svg class="m-spark" id="spark-net" viewBox="0 0 240 36" preserveAspectRatio="none"></svg>
-                  <div style="height:4px"></div>
-                  <span class="m-foot tnum">Total ↓ 12.4G · ↑ 1.8G</span>
+                  <span class="m-foot tnum" id="m-net-tx">↑ 620 KB/s</span>
                 </div>
-              </div>
-
-              <!-- Hardware Strip -->
-              <div class="hw-strip">
-                <div class="hw-items tnum">
-                  <span class="hw-item"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 9h3M15 12h3M15 15h2"/></svg><span class="k">GPU</span><span class="v" id="s-gpu">34%</span><span class="d">4.2G/16G · 54.0°C</span></span>
-                  <span class="hw-item"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="16" height="10" rx="2"/><line x1="22" y1="11" x2="22" y2="13"/><line x1="6" y1="10" x2="6" y2="14"/><line x1="10" y1="10" x2="10" y2="14"/><line x1="14" y1="10" x2="14" y2="14"/></svg><span class="k">BATTERY</span><span class="v">84%</span><span class="d">Discharging · 4h 05m</span></span>
-                  <span class="hw-item"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg><span class="k">THERMAL</span><span class="v" id="s-therm">61.5°C</span><span class="d">k10temp · Tctl</span></span>
-                </div>
-                <button class="app-pill" id="btn-all-sensors" type="button">All sensors →</button>
               </div>
 
               <!-- Process Manager -->
               <div class="proc-panel">
                 <div class="proc-toolbar">
                   <div class="proc-title-grp">
-                    <strong>Tasks &amp; Processes</strong>
-                    <span class="tnum" id="proc-count">6 shown · 286 total</span>
+                    <strong>Processes</strong>
+                    <span class="tnum" id="proc-count">287</span>
                   </div>
                   <div class="proc-controls">
                     <label class="proc-search">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#5C6370" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                      <input id="demo-search" type="text" placeholder="Filter processes, PID, user…" autocomplete="off" />
+                      <input id="demo-search" type="text" placeholder="Filter by name, PID, or :port" aria-label="Filter by name, PID, or :port" autocomplete="off" />
                     </label>
                     <button class="app-pill active" id="btn-grouped" type="button">Grouped</button>
-                    <button class="app-pill" id="btn-hiram" type="button">High RAM (3)</button>
-                    <button class="app-pill active" data-sort="mem" type="button">RAM ↓</button>
-                    <button class="app-pill" data-sort="cpu" type="button">CPU</button>
-                    <button class="app-pill" data-sort="name" type="button">Name</button>
+                    <button class="app-pill" id="btn-hiram" type="button">High RAM</button>
                   </div>
                 </div>
 
                 <div class="proc-head">
-                  <span>PROCESS / APPLICATION</span>
-                  <span class="r hide-sm">PID / TASKS</span>
-                  <span class="hide-sm">USER</span>
-                  <span class="r">CPU</span>
-                  <span class="r">MEMORY</span>
+                  <button type="button" data-sort="name">NAME</button>
+                  <button type="button" class="r hide-sm" data-sort="pid">PID</button>
+                  <button type="button" class="r" data-sort="cpu">CPU</button>
+                  <button type="button" class="r hide-sm" data-sort="disk">DISK</button>
+                  <button type="button" class="r active" data-sort="mem">MEMORY ↓</button>
                 </div>
 
                 <div class="proc-rows" id="demo-rows"></div>
@@ -201,83 +181,93 @@
 
             <!-- HARDWARE TAB -->
             <div class="hw-view" id="view-hardware">
-              <div class="m-card" style="gap:10px;padding:14px;">
-                <div class="m-head">
-                  <div style="display:flex;align-items:center;gap:9px;">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
-                    <div>
-                      <div style="font-size:13.5px;font-weight:600;">Processor &amp; Cores</div>
-                      <div style="font-size:11.5px;color:var(--ink-secondary);">AMD Ryzen 9 7950X 16-Core Processor · 16 logical threads</div>
-                    </div>
-                  </div>
-                  <span class="tnum" style="font-size:11.5px;color:var(--ink-secondary);" id="hw-load">Load 1.42</span>
+              <div class="m-card hc-card">
+                <div class="hc-head">
+                  <div class="hc-title"><strong>Processor</strong><span>AMD Ryzen 7 7700X 8-Core Processor</span></div>
+                  <span class="hc-right tnum" id="hw-load">4.42 GHz · load 1.42</span>
                 </div>
                 <div class="core-grid" id="hw-cores"></div>
               </div>
 
               <div class="hw-2col">
-                <div class="m-card" style="gap:9px;padding:14px;">
-                  <div class="m-head">
-                    <span style="font-size:13.5px;font-weight:600;">Storage Volumes</span>
-                    <span class="tnum" style="font-size:11.5px;color:var(--ink-secondary);">R 14.2 MB/s · W 4.2 MB/s</span>
+                <div class="m-card hc-card">
+                  <div class="hc-head">
+                    <div class="hc-title"><strong>Memory</strong></div>
+                    <span class="hc-right tnum" id="hw-mem-right">14.6 GB of 32.0 GB</span>
                   </div>
-                  <div class="hw-cell tnum">
-                    <div style="display:flex;justify-content:space-between;font-size:12px;"><strong>/ (btrfs)</strong><span>42.0%</span></div>
-                    <div class="m-track"><div class="m-fill" style="width:42%"></div></div>
-                    <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--ink-muted);"><span>/dev/nvme0n1p2</span><span>420.0 GB / 1.0 TB</span></div>
+                  <div class="seg-track">
+                    <div class="seg apps" id="seg-apps"></div>
+                    <div class="seg system" id="seg-system"></div>
+                    <div class="seg cache" id="seg-cache"></div>
                   </div>
-                  <div class="hw-cell tnum">
-                    <div style="display:flex;justify-content:space-between;font-size:12px;"><strong>/home (ext4)</strong><span>68.4%</span></div>
-                    <div class="m-track"><div class="m-fill" style="width:68.4%"></div></div>
-                    <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--ink-muted);"><span>/dev/nvme1n1p1</span><span>1.4 TB / 2.0 TB</span></div>
+                  <div class="seg-legend tnum">
+                    <span><i class="seg apps"></i>Apps <b id="leg-apps">7.4 GB</b></span>
+                    <span><i class="seg system"></i>System <b>7.0 GB</b></span>
+                    <span><i class="seg cache"></i>Cache <b>6.2 GB</b></span>
+                    <span class="seg-free">Free <b id="leg-free">11.2 GB</b></span>
                   </div>
+                  <span class="hc-line dim tnum">Swap 410 MB of 8.0 GB</span>
                 </div>
 
-                <div class="m-card" style="gap:9px;padding:14px;">
-                  <div class="m-head">
-                    <span style="font-size:13.5px;font-weight:600;">Network Interfaces</span>
-                    <span class="tnum" style="font-size:11.5px;color:var(--ink-secondary);">↓ 4.2 MB/s · ↑ 620 KB/s</span>
+                <div class="m-card hc-card">
+                  <div class="hc-head">
+                    <div class="hc-title"><strong>Storage</strong></div>
+                    <span class="hc-right tnum" id="hw-disk-right">18.4 MB/s</span>
                   </div>
-                  <div class="hw-cell tnum">
-                    <div style="display:flex;justify-content:space-between;font-size:12px;">
-                      <span style="display:inline-flex;align-items:center;gap:6px;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#7CB3D9" stroke-width="1.7" stroke-linecap="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg><strong>en0</strong></span>
-                      <span style="color:var(--ink-secondary);">↓ 4.1 MB/s · ↑ 590 KB/s</span>
-                    </div>
-                    <span style="font-size:11px;color:var(--ink-muted);">Session totals: ↓ 12.1 GB · ↑ 1.7 GB</span>
+                  <div class="hc-item tnum">
+                    <div class="hc-line"><strong>/</strong><span>580 GB free of 1.0 TB</span></div>
+                    <div class="m-track"><div class="m-fill" style="width:42%"></div></div>
                   </div>
-                  <div class="hw-cell tnum">
-                    <div style="display:flex;justify-content:space-between;font-size:12px;">
-                      <span style="display:inline-flex;align-items:center;gap:6px;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#858D9D" stroke-width="1.7"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/></svg><strong>tailscale0</strong></span>
-                      <span style="color:var(--ink-secondary);">↓ 102 KB/s · ↑ 30 KB/s</span>
-                    </div>
-                    <span style="font-size:11px;color:var(--ink-muted);">Session totals: ↓ 312.8 MB · ↑ 94.1 MB</span>
+                  <div class="hc-item tnum">
+                    <div class="hc-line"><strong>/home</strong><span>632 GB free of 2.0 TB</span></div>
+                    <div class="m-track"><div class="m-fill" style="width:68.4%"></div></div>
                   </div>
                 </div>
               </div>
 
               <div class="hw-2col">
-                <div class="m-card" style="gap:9px;padding:14px;">
-                  <span style="font-size:13.5px;font-weight:600;">Graphics (GPU)</span>
-                  <div class="hw-cell tnum">
-                    <div style="display:flex;justify-content:space-between;font-size:12px;"><strong>AMD Radeon RX 7900 XTX</strong><span style="color:var(--ink-secondary);">34% · 54.0°C</span></div>
-                    <div class="m-track"><div class="m-fill" style="width:34%"></div></div>
-                    <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--ink-muted);margin-top:3px;"><span>VRAM</span><span>4.2 GB / 24.0 GB</span></div>
-                    <div class="m-track"><div class="m-fill ice" style="width:17.5%"></div></div>
+                <div class="m-card hc-card">
+                  <div class="hc-head">
+                    <div class="hc-title"><strong>Network</strong></div>
+                    <span class="hc-right tnum" id="hw-net-right">↓ 4.2 MB/s · ↑ 620 KB/s</span>
                   </div>
+                  <div class="hc-line tnum"><span class="hc-name"><strong>Wi-Fi</strong><em>Home 5G · good signal</em></span><span>192.168.1.24</span></div>
+                  <div class="hc-line tnum"><span class="hc-name"><strong>tailscale0</strong></span><span>100.84.12.7</span></div>
                 </div>
 
-                <div class="m-card" style="gap:8px;padding:14px;">
-                  <span style="font-size:13.5px;font-weight:600;">Power &amp; Thermal Sensors</span>
-                  <div class="hw-cell tnum">
-                    <div style="display:flex;justify-content:space-between;font-size:12px;"><strong>Battery · Discharging</strong><span>84.0%</span></div>
-                    <div class="m-track"><div class="m-fill" style="width:84%"></div></div>
-                    <span style="font-size:11px;color:var(--ink-muted);">12.5 W · 4h 05m left</span>
+                <div class="m-card hc-card">
+                  <div class="hc-head">
+                    <div class="hc-title"><strong>Power &amp; Heat</strong></div>
+                    <span class="hc-right tnum">12.5 W</span>
                   </div>
-                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11.5px;" class="tnum">
-                    <div class="hw-cell" style="flex-direction:row;justify-content:space-between;"><span style="color:var(--ink-secondary);">k10temp · Tctl</span><span>61.5°C</span></div>
-                    <div class="hw-cell" style="flex-direction:row;justify-content:space-between;"><span style="color:var(--ink-secondary);">amdgpu · edge</span><span>54.0°C</span></div>
+                  <div class="hc-item tnum">
+                    <div class="hc-line"><span class="hc-name"><strong>Battery 84%</strong><em>4h 05m left</em></span><span>health 91%</span></div>
+                    <div class="m-track"><div class="m-fill" style="width:84%"></div></div>
+                  </div>
+                  <div class="hc-readings tnum">
+                    <span>CPU <b id="hw-t-cpu">62°C</b></span>
+                    <span>GPU <b id="hw-t-gpu">54°C</b></span>
+                    <span>Drive <b>41°C</b></span>
+                    <span>Fan <b>1,180 rpm</b></span>
                   </div>
                 </div>
+              </div>
+
+              <!-- Detailed readings stay behind a link -->
+              <div class="hc-all tnum" id="hw-all">
+                <div><span>Cores</span><b>8 cores · 16 threads</b></div>
+                <div><span>Waiting on disk</span><b>0.4%</b></div>
+                <div><span>Memory compression</span><b>2.6× · 1.1 GB saved</b></div>
+                <div><span>NVMe drive</span><b>41°C · 3% worn</b></div>
+                <div><span>Wi-Fi link</span><b>866 Mbps · −52 dBm</b></div>
+                <div><span>Battery</span><b>212 cycles · 12.5 W</b></div>
+                <div><span>Open files</span><b>14,208</b></div>
+                <div><span>Kernel</span><b>Linux 6.12</b></div>
+              </div>
+
+              <div class="hc-foot">
+                <span class="tnum" id="hw-gpu">GPU AMD Radeon RX 7900 XTX · 34% · 4.2 GB of 24.0 GB</span>
+                <button class="link-btn" id="hw-all-btn" type="button">All readings</button>
               </div>
             </div>
 
@@ -391,7 +381,7 @@
           </div>
           <div class="bento-visual">
             <div class="sensor-pills tnum">
-              <div class="sensor-pill"><span>CPU</span><strong><span id="b-cpu">25</span>% · 16 cores</strong></div>
+              <div class="sensor-pill"><span>CPU</span><strong><span id="b-cpu">25</span>% · 16 threads</strong></div>
               <div class="sensor-pill"><span>Storage</span><strong>2 drives</strong></div>
               <div class="sensor-pill"><span>GPU</span><strong><span id="b-gpu">34</span>% · <span id="b-gput">54</span>°C</strong></div>
               <div class="sensor-pill"><span>Battery</span><strong>84% · 4h left</strong></div>
@@ -421,13 +411,13 @@
         <article class="bento-card span-7 reveal">
           <div class="bento-copy">
             <h3>It tells you what's wrong</h3>
-            <p>xray reads the numbers for you. When memory runs short, a disk is about to fill, an app keeps growing, or the CPU is being slowed to cool down, it says so in a sentence, names the app responsible, and takes you to it. When nothing is wrong, it says so.</p>
+            <p>xray reads the numbers for you. When memory runs short, a disk is about to fill, an app keeps growing, or the CPU is being slowed to cool down, it says so in a sentence, names the app responsible, and takes you to it. One line at a time, and when nothing is wrong it stays out of the way.</p>
           </div>
           <div class="bento-visual">
             <div class="guard-list">
-              <div class="guard-row"><span>Memory is under pressure · chrome holds 9.2 GB</span><span class="guard-tag danger">Show in list</span></div>
-              <div class="guard-row"><span>/home will be full in about 40m</span><span class="guard-tag danger">Show in list</span></div>
-              <div class="guard-row"><span>node keeps growing · +400 MB in 4m</span><span class="guard-tag">Show in list</span></div>
+              <div class="find-bar show"><span class="find-dot" aria-hidden="true"></span><strong>Memory is under pressure</strong><span class="find-text">chrome holds 9.2 GB.</span><span class="link-btn">Show chrome</span><span class="link-btn">2 more</span><span class="find-x">×</span></div>
+              <div class="guard-row"><span>/home will be full in about 40m</span><span class="guard-tag">Details</span></div>
+              <div class="guard-row"><span>node keeps growing · +400 MB in 4m</span><span class="guard-tag">Show node</span></div>
             </div>
           </div>
         </article>
