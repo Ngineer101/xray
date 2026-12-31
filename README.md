@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/overview.png" alt="xray Overview dashboard" width="100%" />
+  <img src="assets/screenshots/overview.png" alt="xray Overview: one finding, four readings, and the process list" width="100%" />
 </p>
 
 ---
@@ -36,10 +36,10 @@ Most system monitors either drown you in noisy charts or wrap an entire web brow
 - **Stays out of your way:** Native binary (~1.3 MB release archive) that refreshes calmly every 5 seconds with flat memory usage and zero background bloat.
 
 <details>
-<summary><strong>More screenshots (Hardware sensors &amp; Kill confirmation)</strong></summary>
+<summary><strong>More screenshots (Hardware summary &amp; Kill confirmation)</strong></summary>
 <br />
 <p>
-  <img src="assets/screenshots/hardware.png" alt="xray Hardware and sensors view" width="100%" />
+  <img src="assets/screenshots/hardware.png" alt="xray Hardware summary" width="100%" />
 </p>
 <p>
   <img src="assets/screenshots/kill.png" alt="xray SIGKILL confirmation modal" width="100%" />
