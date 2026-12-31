@@ -43,7 +43,7 @@ typedef struct XraySystemHeader {
 
     uint64_t clk_tck;
     uint32_t proc_total_count;
-    uint32_t reserved;
+    uint32_t is_root;       /* 1 when running with effective uid 0 */
 } XraySystemHeader;
 
 /* Returned by buffer-filling functions when the caller's buffer is too small. */

@@ -161,3 +161,69 @@ test "ingest sorts disks with user volumes first and nets with active links firs
     assert snap.nets[0].iface == "en0" && snap.nets[0].label == "Wi-Fi"
     assert snap.nets[1].iface == "anpi0"
 }
+
+test "ingest counts unreadable processes and leaves their memory unattributed" {
+    let eng = TelemetryEngine.new()
+    let gb: u64 = 1024 * 1024 * 1024
+    let snap = eng.ingest(xray.sys.RawSample {
+        timestamp_ns: 1_000_000_000
+        header: xray.sys.RawHeader { cpu_count: 8, mem_total_bytes: 24 * gb, mem_used_bytes: 12 * gb, is_root: 0 }
+        procs: [
+            xray.sys.RawProc { pid: 100, rss_bytes: 3 * gb, user: "alice", name: "browser", cmdline: "browser" }
+            xray.sys.RawProc { pid: 101, rss_bytes: 1 * gb, user: "alice", name: "editor", cmdline: "editor" }
+            xray.sys.RawProc { pid: 88, rss_bytes: 0, user: "_windowserver", name: "WindowServer", cmdline: "WindowServer", mem_known: false }
+            xray.sys.RawProc { pid: 1, rss_bytes: 0, user: "root", name: "launchd", cmdline: "launchd", mem_known: false }
+        ]
+    })
+    assert !snap.is_root
+    assert snap.mem_unreadable_count == 2
+    assert snap.mem_unattributed_bytes == 8 * gb
+    assert !snap.procs[2].mem_known && snap.procs[0].mem_known
+}
+
+test "unattributed memory never goes negative when process footprints exceed used memory" {
+    let eng = TelemetryEngine.new()
+    let gb: u64 = 1024 * 1024 * 1024
+    let snap = eng.ingest(xray.sys.RawSample {
+        timestamp_ns: 1_000_000_000
+        header: xray.sys.RawHeader { cpu_count: 4, mem_total_bytes: 16 * gb, mem_used_bytes: 4 * gb, is_root: 1 }
+        procs: [
+            xray.sys.RawProc { pid: 100, rss_bytes: 5 * gb, user: "alice", name: "vm", cmdline: "vm" }
+        ]
+    })
+    assert snap.is_root
+    assert snap.mem_unattributed_bytes == 0
+    assert snap.mem_unreadable_count == 0
+}
+
+test "display rows add one unkillable summary row for unattributed memory" {
+    let gb: u64 = 1024 * 1024 * 1024
+    let mem_total: u64 = 24 * gb
+    let procs: Vec<ProcItem> = [
+        ProcItem { pid: 10, rss_bytes: 2 * gb, mem_pct: 8.3, user: "alice", name: "chrome", cmdline: "chrome" }
+        ProcItem { pid: 11, rss_bytes: 0, user: "root", name: "mds", cmdline: "mds", mem_known: false }
+    ]
+    let exp: Set<str> = Set.new()
+    let filter = RowFilter { unattributed_bytes: 5 * gb, unreadable_count: 1 }
+
+    let rows = build_display_rows(procs, mem_total, filter, exp)
+    assert rows.len() == 3
+    assert rows[0].row_key == UNATTRIBUTED_ROW_KEY
+    assert rows[0].is_synthetic && rows[0].target_pids.is_empty() && !rows[0].is_high_ram
+    assert rows[0].rss_bytes == 5 * gb
+    assert rows[0].subtitle.contains("1 processes that need root")
+    assert rows[1].name == "chrome" && rows[1].mem_known && !rows[1].is_synthetic
+    assert rows[2].name == "mds" && !rows[2].mem_known
+
+    let flat = build_display_rows(procs, mem_total, RowFilter { grouped: false, unattributed_bytes: 5 * gb }, exp)
+    assert flat.len() == 3 && flat[0].is_synthetic
+    assert flat[0].subtitle == "Kernel and wired memory not owned by any process"
+
+    // A search or the High RAM filter narrows to real processes; a negligible remainder adds nothing.
+    let searched = build_display_rows(procs, mem_total, RowFilter { query: "chrome", unattributed_bytes: 5 * gb }, exp)
+    assert searched.len() == 1 && searched[0].name == "chrome"
+    let hi_only = build_display_rows(procs, mem_total, RowFilter { high_ram_only: true, unattributed_bytes: 5 * gb }, exp)
+    assert hi_only.len() == 1 && hi_only[0].name == "chrome"
+    let tiny = build_display_rows(procs, mem_total, RowFilter { unattributed_bytes: 1024 * 1024 }, exp)
+    assert tiny.len() == 2
+}

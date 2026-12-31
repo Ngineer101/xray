@@ -52,3 +52,11 @@ test "live system probe collects complete and consistent metrics" {
         assert SystemProbe.kill_pid(1) is .InvalidTarget
     }
 }
+
+test "parse_procs reads the memory-known flag and treats a missing column as known" {
+    let procs = parse_procs("1\t0\t0\t0\t9\tS\troot\tlaunchd\t/sbin/launchd\t0\n501\t1\t501\t4096\t3\tS\talice\tzsh\t-zsh\t1\n7\t1\t0\t64\t1\tS\troot\told\told\n")
+    assert procs.len() == 3
+    assert !procs[0].mem_known
+    assert procs[1].mem_known
+    assert procs[2].mem_known
+}

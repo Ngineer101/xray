@@ -2,6 +2,62 @@ namespace xray.ui
 
 priv const MAX_VISIBLE_ROWS: u64 = 200
 
+/// Outer padding of the window and inner padding of a card, used to size canvases to their card.
+priv const ROOT_PAD: f32 = 14.0
+priv const CARD_PAD_X: f32 = 14.0
+priv const CORE_CELL_MIN_W: f32 = 118.0
+priv const CORE_GRID_GAP: f32 = 8.0
+priv const HW_CARD_HEAD_H: f32 = 28.0
+priv const MAIN_GAP: f32 = 10.0
+priv const HW_ROW_GAP: f32 = 12.0
+/// Estimated heights used only to split spare window height between the hardware rows; an error
+/// here shifts a few points between two rows and cannot clip or overflow anything.
+priv const HW_HEADER_EST_H: f32 = 50.0
+priv const HW_TOAST_EST_H: f32 = 52.0
+priv const HW_CPU_CARD_BASE_H: f32 = 60.0
+priv const HW_CORE_CELL_EST_H: f32 = 40.0
+
+/// Width left inside one of `cols` equal cards laid across the window with `gap` between them.
+priv fn card_inner_w(viewport_w: f32, cols: u64, gap: f32) -> f32 {
+    let n = if cols == 0 { 1.0 } else { cols.to_f32() }
+    let w = (viewport_w - ROOT_PAD * 2.0 - gap * (n - 1.0)) / n - CARD_PAD_X * 2.0
+    if w < 60.0 { 60.0 } else { w.floor() }
+}
+
+/// Columns for the per-core grid: one row when the cores fit, otherwise the widest layout that
+/// leaves the fewest empty cells in the last row (14 cores -> 7x2, 10 -> 5x2, 12 -> 6x2).
+pub fn core_grid_cols(core_count: u64, max_cols: u64) -> u64 {
+    let cap = if max_cols < 2 { 2u64 } else { max_cols }
+    if core_count <= 1 { return 1 }
+    if core_count <= cap { return core_count }
+    let floor_cols = if cap / 2 < 2 { 2u64 } else { cap / 2 }
+    let best = cap
+    let best_empty = (cap - core_count % cap) % cap
+    let c = cap
+    while c > floor_cols {
+        c -= 1
+        let empty = (c - core_count % c) % c
+        if empty < best_empty {
+            best = c
+            best_empty = empty
+        }
+    }
+    best
+}
+
+/// How many core cells of at least `CORE_CELL_MIN_W` fit across `inner_w`, between 2 and 8.
+pub fn core_grid_max_cols(inner_w: f32) -> u64 {
+    let fit = ((inner_w + CORE_GRID_GAP) / (CORE_CELL_MIN_W + CORE_GRID_GAP)).floor()
+    if fit < 2.0 { 2 } else if fit > 8.0 { 8 } else { fit.to_u64() }
+}
+
+/// The header's all-cores average restated on the process table's scale, where one core is 100%.
+pub fn cpu_per_core_label(total_pct: f32, cpu_count: u32) -> str {
+    let n = if cpu_count == 0 { 1u32 } else { cpu_count }
+    let used = (total_pct * n.to_f32()).round().to_u64()
+    "${used}% of ${n * 100}%"
+}
+
 priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style {
         bg: .Some(bg_card())
@@ -46,6 +102,7 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
     let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
     let big_val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(22.0, ui.FACE_SEMIBOLD) })
 
+    let spark_w = card_inner_w(v.width(), 4, 10.0)
     let cols: [ui.GridTrack; 4] = [.Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0)]
     v.grid("metrics_grid", ui.Box { gap: 10.0 }, cols) { mut v =>
         // 1. CPU card
@@ -55,7 +112,7 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
                     icon_cpu(mut v, "cpu_ico", 13.0, ink_icon())
                     v.text("cpu_lbl", "CPU", lbl_st)
                 }
-                v.text("cpu_cores", "${s.snap.cpu_count} cores", dim_st)
+                v.text("cpu_cores", "avg of ${s.snap.cpu_count} cores", dim_st)
             }
             v.row("cpu_val_row", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
                 v.text("cpu_val", xray.model.format_pct(s.snap.cpu_total_pct), big_val_st)
@@ -63,9 +120,11 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
                 let sys_pct = xray.model.format_pct_int(s.snap.cpu_sys_pct)
                 v.text("cpu_split", "usr ${u_pct} · sys ${sys_pct}", sub_st)
             }
-            draw_sparkline(mut v, "cpu_spark", 220.0, 38.0, s.engine.cpu_history.values, 100.0, spark_primary())
-            draw_meter_bar(mut v, "cpu_bar", 220.0, 4.0, s.snap.cpu_total_pct, bar_usage_color(s.snap.cpu_total_pct))
-            v.text("cpu_foot", "Load ${xray.model.format_load(s.snap.load_1m_x100)}", dim_st)
+            draw_sparkline(mut v, "cpu_spark", spark_w, 38.0, s.engine.cpu_history.values, 100.0, spark_primary())
+            draw_meter_fill(mut v, "cpu_bar", 4.0, s.snap.cpu_total_pct, bar_usage_color(s.snap.cpu_total_pct))
+            // Process rows count one core as 100%, so restate the average on that scale.
+            let per_core = cpu_per_core_label(s.snap.cpu_total_pct, s.snap.cpu_count)
+            v.text("cpu_foot", "Load ${xray.model.format_load(s.snap.load_1m_x100)} · ${per_core} per-core", dim_st)
         }
 
         // 2. Memory card
@@ -81,8 +140,8 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
                 v.text("mem_val", xray.model.format_bytes(s.snap.mem_used_bytes), big_val_st)
                 v.text("mem_tot", "/ ${xray.model.format_bytes(s.snap.mem_total_bytes)}", dim_st)
             }
-            draw_sparkline(mut v, "mem_spark", 220.0, 38.0, s.engine.mem_history.values, 100.0, spark_primary())
-            draw_stacked_meter(mut v, "mem_bar", 220.0, 4.0, s.snap.mem_pct, bar_usage_color(s.snap.mem_pct), s.snap.mem_cached_pct, bar_secondary())
+            draw_sparkline(mut v, "mem_spark", spark_w, 38.0, s.engine.mem_history.values, 100.0, spark_primary())
+            draw_stacked_meter_fill(mut v, "mem_bar", 4.0, s.snap.mem_pct, bar_usage_color(s.snap.mem_pct), s.snap.mem_cached_pct, bar_secondary())
             let swap_str = if s.snap.swap_total_bytes > 0 {
                 "Swap ${xray.model.format_bytes_compact(s.snap.swap_used_bytes)}/${xray.model.format_bytes_compact(s.snap.swap_total_bytes)}"
             } else {
@@ -112,8 +171,8 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
                 v.text("disk_rw", "R ${xray.model.format_bytes_compact(s.snap.disk_read_bps)} · W ${xray.model.format_bytes_compact(s.snap.disk_write_bps)}", dim_st)
             }
             let dmax = s.engine.disk_read_history.max_val(s.engine.disk_write_history.max_val(1024.0 * 1024.0))
-            draw_dual_sparkline(mut v, "disk_spark", 220.0, 38.0, s.engine.disk_read_history.values, s.engine.disk_write_history.values, dmax, spark_primary(), spark_secondary())
-            draw_meter_bar(mut v, "disk_bar", 220.0, 4.0, root_pct, bar_usage_color(root_pct))
+            draw_dual_sparkline(mut v, "disk_spark", spark_w, 38.0, s.engine.disk_read_history.values, s.engine.disk_write_history.values, dmax, spark_primary(), spark_secondary())
+            draw_meter_fill(mut v, "disk_bar", 4.0, root_pct, bar_usage_color(root_pct))
             let free_txt = if !s.snap.disks.is_empty() {
                 "${xray.model.format_bytes(s.snap.disks[0].avail_bytes)} free of ${xray.model.format_bytes(s.snap.disks[0].total_bytes)}"
             } else {
@@ -137,7 +196,7 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
                 v.text("net_tx", "↑ ${xray.model.format_bytes_compact(s.snap.net_tx_bps)}/s", sub_st)
             }
             let nmax = s.engine.net_rx_history.max_val(s.engine.net_tx_history.max_val(64.0 * 1024.0))
-            draw_dual_sparkline(mut v, "net_spark", 220.0, 38.0, s.engine.net_rx_history.values, s.engine.net_tx_history.values, nmax, spark_primary(), spark_secondary())
+            draw_dual_sparkline(mut v, "net_spark", spark_w, 38.0, s.engine.net_rx_history.values, s.engine.net_tx_history.values, nmax, spark_primary(), spark_secondary())
             v.spacer("net_sp", .Fill, .Fixed(4.0))
             v.text("net_foot", "Total ↓ ${xray.model.format_bytes_compact(s.snap.net_rx_total)} · ↑ ${xray.model.format_bytes_compact(s.snap.net_tx_total)}", dim_st)
         }
@@ -232,6 +291,12 @@ priv fn sort_label(base: str, key: xray.model.SortKey, active_key: xray.model.So
     }
 }
 
+/// Footer note shown when some processes' memory could not be read without root.
+pub fn unreadable_notice(count: u64) -> str {
+    let noun = if count == 1 { "process" } else { "processes" }
+    "${count} ${noun} unreadable · run with sudo for full memory"
+}
+
 pub fn sort_footer_label(key: xray.model.SortKey, desc: bool) -> str {
     let dir = if desc { "↓" } else { "↑" }
     "Sorted by ${sort_key_name(key)} ${dir}"
@@ -320,7 +385,7 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
             v.text_box("th_name", "PROCESS / APPLICATION", .Fill, .Hug, th_st)
             v.text_box("th_pid", "PID / TASKS", .Fixed(88.0), .Hug, th_right_st)
             v.text_box("th_user", "USER", .Fixed(84.0), .Hug, th_st)
-            v.text_box("th_cpu", "CPU", .Fixed(68.0), .Hug, th_right_st)
+            v.text_box("th_cpu", "CPU / CORE", .Fixed(80.0), .Hug, th_right_st)
             v.text_box("th_ram", "MEMORY", .Fixed(148.0), .Hug, th_right_st)
         }
         v.rect("th_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
@@ -354,6 +419,7 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
         let ram_hi_st = v.style(ui.Style { color: .Some(accent_danger_text()), font: font_num_right(12.0, ui.FACE_MEDIUM) })
         let ram_norm_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num_right(12.0, ui.FACE_MEDIUM) })
         let cpu_hi_st = v.style(ui.Style { color: .Some(accent_ice()), font: font_num_right(12.0, ui.FACE_SEMIBOLD) })
+        let ram_na_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num_right(11.5, ui.FACE_REGULAR) })
         let chev_hit_st = v.style(ui.Style {
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(bg_pressed())
@@ -400,13 +466,20 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                         v.text_box("pid", row.pid_label, .Fixed(88.0), .Hug, num_st)
                         v.text_box("usr", xray.model.truncate_text(row.user, 12), .Fixed(84.0), .Hug, user_st)
                         let c_st = if row.cpu_pct >= 20.0 { cpu_hi_st } else { num_st }
-                        v.text_box("cpu", xray.model.format_pct(row.cpu_pct), .Fixed(68.0), .Hug, c_st)
+                        let cpu_lbl = if row.is_synthetic { "—" } else { xray.model.format_pct(row.cpu_pct) }
+                        v.text_box("cpu", cpu_lbl, .Fixed(80.0), .Hug, c_st)
                         v.col("ram_col", ui.Box { w: .Fixed(148.0), align: .End, gap: 3.0 }) { mut v =>
-                            let m_st = if row.is_high_ram { ram_hi_st } else { ram_norm_st }
-                            let ram_lbl = "${xray.model.format_bytes(row.rss_bytes)}  ${xray.model.format_pct(row.mem_pct)}"
-                            v.text("ram_txt", ram_lbl, m_st)
-                            let bar_col = if row.is_high_ram { accent_danger_bar() } else { bar_row_neutral() }
-                            draw_meter_bar(mut v, "ram_bar", 96.0, 3.0, row.mem_pct * 2.5, bar_col)
+                            if row.mem_known {
+                                let m_st = if row.is_high_ram { ram_hi_st } else { ram_norm_st }
+                                let ram_lbl = "${xray.model.format_bytes(row.rss_bytes)}  ${xray.model.format_pct(row.mem_pct)}"
+                                v.text("ram_txt", ram_lbl, m_st)
+                                let bar_col = if row.is_high_ram { accent_danger_bar() } else { bar_row_neutral() }
+                                draw_meter_bar(mut v, "ram_bar", 96.0, 3.0, row.mem_pct * 2.5, bar_col)
+                            } else {
+                                // The OS refused the reading; a dash keeps it from passing as zero.
+                                v.text("ram_na", "—  needs root", ram_na_st)
+                                v.spacer("ram_na_sp", .Fixed(96.0), .Fixed(3.0))
+                            }
                         }
                     }
                 }
@@ -421,7 +494,13 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
         // Bottom Action Dock
         v.rect("dock_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
         let dock_sel = find_selected_row(s)
-        if dock_sel is .Some(sel_row) {
+        if dock_sel is .Some(sel_row) && sel_row.is_synthetic {
+            v.row("action_info", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                let info = "${xray.model.format_bytes(sel_row.rss_bytes)} used by the system outside the processes listed · nothing to kill"
+                v.text("info_l", info, dim_st)
+                v.button_styled("btn_clr", "Clear", clear_st, .ClearSelection)
+            }
+        } else if dock_sel is .Some(sel_row) {
             let kill_st = danger_button_style(mut v)
             let kill_txt_st = v.style(ui.Style {
                 color: .Some(ui.Color.from_rgb(0xF2A2ADu32, 1.0))
@@ -444,9 +523,15 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         } else {
-            v.row("action_hint", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("action_hint", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                 v.text("hint_l", "Select a process or app group to kill · Esc clears selection", dim_st)
-                v.text("hint_r", sort_footer_label(s.sort_key, s.sort_desc), dim_st)
+                let sort_lbl = sort_footer_label(s.sort_key, s.sort_desc)
+                let hint_r = if s.snap.mem_unreadable_count > 0 {
+                    "${unreadable_notice(s.snap.mem_unreadable_count)} · ${sort_lbl}"
+                } else {
+                    sort_lbl
+                }
+                v.text("hint_r", hint_r, dim_st)
             }
         }
     }
@@ -478,12 +563,25 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
     })
     let toggle_disk_st = pill_style(mut v, s.show_system_disks)
     let toggle_net_st = pill_style(mut v, s.show_idle_nets)
+    // Size the core grid to the window so every row is full and cells span the card.
+    let core_inner_w = card_inner_w(v.width(), 1, 0.0)
+    let core_col_count = core_grid_cols(s.snap.core_pcts.len(), core_grid_max_cols(core_inner_w))
+
+    // Stretch the page to the window: the body is at least as tall as the space under the header,
+    // the storage/network row takes about half of what the processor card leaves, and the last row
+    // takes the rest. Rows never shrink below their content, so a short window scrolls instead.
+    let toast_h: f32 = if s.toast is .Some(_) { HW_TOAST_EST_H } else { 0.0 }
+    let body_min_h = v.height() - ROOT_PAD * 2.0 - HW_HEADER_EST_H - MAIN_GAP - toast_h
+    let core_rows = if core_col_count == 0 { 1u64 } else { (s.snap.core_pcts.len() + core_col_count - 1) / core_col_count }
+    let cpu_card_est_h = HW_CPU_CARD_BASE_H + core_rows.to_f32() * (HW_CORE_CELL_EST_H + CORE_GRID_GAP)
+    let row_share = (body_min_h - cpu_card_est_h - HW_ROW_GAP * 2.0) / 2.0
+    let mid_min_h: f32 = if row_share > 0.0 { row_share.floor() } else { 0.0 }
 
     v.scroll("hw_scroll", ui.Box.fill()) { mut v =>
-        v.col("hw_body", ui.Box { gap: 12.0 }) { mut v =>
+        v.col("hw_body", ui.Box { h: .Hug, min_h: body_min_h, gap: HW_ROW_GAP }) { mut v =>
             // CPU + Per-core grid
             v.col("hw_cpu_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
-                v.row("hw_cpu_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("hw_cpu_head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.row("hw_cpu_left", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
                         icon_cpu(mut v, "hw_cpu_ico", 15.0, ink_icon())
                         v.col("hw_cpu_t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
@@ -494,8 +592,9 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                     let loads = "Load ${xray.model.format_load(s.snap.load_1m_x100)}"
                     v.text("loads", loads, sub_st)
                 }
-                let core_cols: [ui.GridTrack; 4] = [.Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0)]
-                v.grid("core_grid", ui.Box { gap: 8.0 }, core_cols) { mut v =>
+                let core_cols: Vec<ui.GridTrack> = []
+                for _ in 0..core_col_count { core_cols.push(.Fr(1.0)) }
+                v.grid("core_grid", ui.Box { gap: CORE_GRID_GAP }, core_cols.view_of()) { mut v =>
                     for i in 0..s.snap.core_pcts.len() {
                         let pct = s.snap.core_pcts[i]
                         let col = bar_usage_color(pct)
@@ -505,7 +604,7 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                                 v.text("cid", "Core ${i}", dim_st)
                                 v.text("cpct", xray.model.format_pct(pct), pct_st)
                             }
-                            draw_meter_bar(mut v, "cbar", 180.0, 4.0, pct, col)
+                            draw_meter_fill(mut v, "cbar", 4.0, pct, col)
                         }
                     }
                 }
@@ -513,8 +612,8 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
 
             // Two-column row: Storage Volumes + Network Interfaces
             let two_cols: [ui.GridTrack; 2] = [.Fr(1.0), .Fr(1.0)]
-            v.grid("hw_mid_grid", ui.Box { gap: 12.0 }, two_cols) { mut v =>
-                v.col("hw_disks_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+            v.grid("hw_mid_grid", ui.Box { h: .Hug, min_h: mid_min_h, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                v.col("hw_disks_card", ui.Box { style: card_st, h: .Fill, gap: 10.0 }) { mut v =>
                     let sys_disk_cnt: u64 = 0
                     let vis_disk_cnt: u64 = 0
                     for i in 0..s.snap.disks.len() {
@@ -525,7 +624,7 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                             vis_disk_cnt += 1
                         }
                     }
-                    v.row("dh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("dh", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                         v.row("dtitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             icon_disk(mut v, "hd_ico", 14.0, ink_icon())
                             v.text("dt", "Storage Volumes", title_st)
@@ -561,7 +660,7 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                                 }
                                 v.text("dp", xray.model.format_pct(d.used_pct), pct_st)
                             }
-                            draw_meter_bar(mut v, "dbar", 380.0, 5.0, d.used_pct, bar_col)
+                            draw_meter_fill(mut v, "dbar", 5.0, d.used_pct, bar_col)
                             v.row("dr2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                                 v.text("dd", xray.model.truncate_text("${d.mount} · ${d.fstype} · ${d.device}", 38), dim_st)
                                 v.text("du", "${xray.model.format_bytes(d.used_bytes)} / ${xray.model.format_bytes(d.total_bytes)} (${xray.model.format_bytes(d.avail_bytes)} free)", dim_st)
@@ -570,7 +669,7 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
 
-                v.col("hw_nets_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                v.col("hw_nets_card", ui.Box { style: card_st, h: .Fill, gap: 10.0 }) { mut v =>
                     let idle_net_cnt: u64 = 0
                     let vis_net_cnt: u64 = 0
                     for i in 0..s.snap.nets.len() {
@@ -581,7 +680,7 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                             if s.show_idle_nets { vis_net_cnt += 1 }
                         }
                     }
-                    v.row("nh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("nh", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                         v.row("ntitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             icon_network(mut v, "hn_ico", 14.0, ink_icon())
                             v.text("nt", "Network Interfaces", title_st)
@@ -638,9 +737,9 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
             }
 
             // Bottom row: GPUs + Battery & Thermals
-            v.grid("hw_bot_grid", ui.Box { gap: 12.0 }, two_cols) { mut v =>
-                v.col("hw_gpu_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
-                    v.row("gtitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.grid("hw_bot_grid", ui.Box { h: .Fill, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                v.col("hw_gpu_card", ui.Box { style: card_st, h: .Fill, gap: 10.0 }) { mut v =>
+                    v.row("gtitle", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, gap: 8.0 }) { mut v =>
                         icon_gpu(mut v, "hg_ico", 14.0, ink_icon())
                         v.text("gt", "Graphics (GPU)", title_st)
                     }
@@ -659,20 +758,20 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                                 }
                                 v.text("gmeta", gmeta, sub_st)
                             }
-                            draw_meter_bar(mut v, "gbar", 380.0, 5.0, g.util_pct, bar_usage_color(g.util_pct))
+                            draw_meter_fill(mut v, "gbar", 5.0, g.util_pct, bar_usage_color(g.util_pct))
                             if g.vram_total_bytes > 0 {
                                 v.row("gvram_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                                     v.text("gvl", "VRAM", lbl_st)
                                     v.text("gvv", "${xray.model.format_bytes(g.vram_used_bytes)} / ${xray.model.format_bytes(g.vram_total_bytes)}", dim_st)
                                 }
-                                draw_meter_bar(mut v, "gvbar", 380.0, 4.0, g.vram_pct, accent_ice())
+                                draw_meter_fill(mut v, "gvbar", 4.0, g.vram_pct, accent_ice())
                             }
                         }
                     }
                 }
 
-                v.col("hw_sensors_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
-                    v.row("stitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("hw_sensors_card", ui.Box { style: card_st, h: .Fill, gap: 10.0 }) { mut v =>
+                    v.row("stitle", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, gap: 8.0 }) { mut v =>
                         icon_thermal(mut v, "ht_ico", 14.0, ink_icon())
                         v.text("st", "Power & Thermal Sensors", title_st)
                     }
@@ -688,7 +787,7 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
                                 }
                                 v.text("bp", xray.model.format_pct(bpct), val_st)
                             }
-                            draw_meter_bar(mut v, "bbar", 380.0, 5.0, bpct, bcol)
+                            draw_meter_fill(mut v, "bbar", 5.0, bpct, bcol)
                             let rem = xray.model.format_mins(b.mins_left)
                             if !rem.is_empty() || b.power_mw > 0 {
                                 let w_whole = b.power_mw / 1000
@@ -776,6 +875,7 @@ priv fn draw_confirm_modal(s: AppState, mut v: ui.View<Msg>) {
             pad: ui.Insets.xy(13.0, 11.0)
         })
         let stat_txt_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_MEDIUM) })
+        let root_warn_st = v.style(ui.Style { color: .Some(accent_danger_text()), font: font_ui(11.5, ui.FACE_MEDIUM) })
         let cancel_st = pill_style(mut v, false)
         let confirm_st = danger_solid_button_style(mut v)
 
@@ -800,6 +900,10 @@ priv fn draw_confirm_modal(s: AppState, mut v: ui.View<Msg>) {
                 v.text("m_desc", explain, body_st)
                 v.col("m_stat", ui.Box { style: stat_st, gap: 4.0 }) { mut v =>
                     v.text("m_pid", pid_desc, stat_txt_st)
+                    if s.snap.is_root {
+                        // As root the OS no longer refuses system processes, so say whose this is.
+                        v.text("m_root", "Running as root · owner ${pk.user} · system processes are not protected", root_warn_st)
+                    }
                 }
                 v.row("m_actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
                     v.button_styled("m_cancel", "Cancel", cancel_st, .CancelKill)
@@ -813,11 +917,11 @@ priv fn draw_confirm_modal(s: AppState, mut v: ui.View<Msg>) {
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style {
         bg: .Some(bg_canvas())
-        pad: ui.Insets.all(14.0)
+        pad: ui.Insets.all(ROOT_PAD)
     })
     v.stack("root_stack", ui.Box.fill()) { mut v =>
         v.on_key(.Escape, ui.Mods {}, .ClearSelection)
-        v.col("main_col", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        v.col("main_col", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: MAIN_GAP }) { mut v =>
             draw_header(s, mut v)
             draw_toast(s, mut v)
             match s.tab {

@@ -498,6 +498,7 @@ int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_ca
     linux_read_net_totals(&hdr->net_rx_bytes, &hdr->net_tx_bytes);
     linux_read_battery(hdr);
     hdr->proc_total_count = linux_count_procs();
+    hdr->is_root = (geteuid() == 0) ? 1u : 0u;
 
     /* Meta: hostname\tcpu_brand\tos_label */
     OutBuf o;
@@ -958,7 +959,8 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, comm, 64)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, cmd[0] ? cmd : comm, 128)) break;
-        if (!out_append_mem(&o, "\n", 1)) break;
+        /* Trailing column: 1 when the memory figure is a real reading. */
+        if (!out_append_mem(&o, "\t1\n", 3)) break;
     }
     closedir(d);
     return out_finish(&o);
@@ -1262,6 +1264,7 @@ int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_ca
     /* proc_listallpids returns the number of PIDs (not a byte count). */
     int nprocs = proc_listallpids(NULL, 0);
     if (nprocs > 0) hdr->proc_total_count = (uint32_t)nprocs;
+    hdr->is_root = (geteuid() == 0) ? 1u : 0u;
 
     OutBuf o;
     out_init(&o, meta_buf, meta_cap);
@@ -1667,12 +1670,16 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         struct rusage_info_v2 ri;
         bool has_ri = (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0);
         uint64_t mem_bytes = has_ri ? (uint64_t)ri.ri_phys_footprint : 0;
+        /* Without root, both calls below fail (EPERM) for processes owned by other users,
+           so the row carries a flag telling the UI its memory is unknown rather than zero. */
+        bool mem_known = has_ri;
         uint64_t cpu_ticks = has_ri ? ((uint64_t)ri.ri_user_time + (uint64_t)ri.ri_system_time) : 0;
 
         if (!has_ri || mem_bytes == 0) {
             struct proc_taskinfo ti;
             if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
                 if (mem_bytes == 0) mem_bytes = (uint64_t)ti.pti_resident_size;
+                mem_known = true;
                 if (!has_ri) cpu_ticks = (uint64_t)ti.pti_total_user + (uint64_t)ti.pti_total_system;
             }
         }
@@ -1726,7 +1733,7 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, name, 64)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, pathbuf, 128)) break;
-        if (!out_append_mem(&o, "\n", 1)) break;
+        if (!out_append_mem(&o, mem_known ? "\t1\n" : "\t0\n", 3)) break;
     }
     free(kprocs);
     return out_finish(&o);

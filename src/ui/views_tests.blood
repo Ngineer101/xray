@@ -76,8 +76,10 @@ priv fn step_draw(s: AppState, mut v: ui.View<Msg>) {
 test "ui renders overview, hardware tab, and kill confirmation modal cleanly" {
     provide { FakeProbe } {
         let s = init_state()
-        assert s.rows.len() == 2
-        assert s.rows[0].name == "chrome" && s.rows[0].is_group && s.rows[0].proc_count == 2
+        // 18 GB used, 2 GB of it in readable processes: the rest shows as one summary row on top.
+        assert s.rows.len() == 3
+        assert s.rows[0].is_synthetic && s.rows[0].rss_bytes == s.snap.mem_unattributed_bytes
+        assert s.rows[1].name == "chrome" && s.rows[1].is_group && s.rows[1].proc_count == 2
 
         // Build overview view tree
         let v = ui.View.new<Msg>(8192, 1140.0, 760.0)
@@ -137,4 +139,114 @@ test "sort_footer_label names the active sort column and direction" {
     assert sort_footer_label(.Cpu, false) == "Sorted by CPU ↑"
     assert sort_footer_label(.Name, false) == "Sorted by Name ↑"
     assert sort_footer_label(.Pid, true) == "Sorted by PID ↓"
+}
+
+test "the unattributed summary row can be selected but never opens the kill dialog" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SelectRow { row_key: xray.model.UNATTRIBUTED_ROW_KEY }, mut cmds)
+        assert s.selected_key is .Some(_)
+        handle_msg(mut s, .RequestKill, mut cmds)
+        assert s.pending_kill is .None
+
+        let v = ui.View.new<Msg>(8192, 1140.0, 760.0)
+        v.begin()
+        draw_app(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > 40
+    }
+}
+
+test "kill request carries the owner so the root warning can name it" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SelectRow { row_key: "p:2005" }, mut cmds)
+        handle_msg(mut s, .RequestKill, mut cmds)
+        assert s.pending_kill is .Some(pk) && pk.user == "root"
+    }
+}
+
+test "cpu and unreadable-memory labels state their scale" {
+    assert cpu_per_core_label(4.5, 14) == "63% of 1400%"
+    assert cpu_per_core_label(100.0, 8) == "800% of 800%"
+    assert cpu_per_core_label(12.0, 0) == "12% of 100%"
+    assert unreadable_notice(1) == "1 process unreadable · run with sudo for full memory"
+    assert unreadable_notice(212) == "212 processes unreadable · run with sudo for full memory"
+}
+
+test "core grid picks a column count that fills every row when it can" {
+    assert core_grid_max_cols(944.0) == 7
+    assert core_grid_max_cols(1300.0) == 8
+    assert core_grid_max_cols(200.0) == 2
+    assert core_grid_cols(14, 7) == 7
+    assert core_grid_cols(14, 8) == 7
+    assert core_grid_cols(10, 8) == 5
+    assert core_grid_cols(12, 8) == 6
+    assert core_grid_cols(16, 8) == 8
+    assert core_grid_cols(8, 8) == 8
+    assert core_grid_cols(4, 8) == 4
+    assert core_grid_cols(1, 8) == 1
+    assert core_grid_cols(0, 8) == 1
+    // A prime count cannot fill its last row; take the widest layout with the fewest gaps.
+    assert core_grid_cols(11, 8) == 6
+}
+
+priv fn hw_rect(w: ui.Scene<Msg>, path: Vec<str>) -> ui.Rect {
+    let id = ui.Id.root().child("root_stack").child("main_col").child("hw_scroll").child("hw_body")
+    for i in 0..path.len() { id = id.child(path[i]) }
+    if w.rect_of(id) is .Some(r) { return r }
+    ui.Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
+}
+
+priv fn hw_scene(vw: f32, vh: f32) -> ui.Scene<Msg> needs { xray.sys.SystemProbe } {
+    let s = init_state()
+    let cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+    let w = ui.Scene.open<Msg>(8192, vw, vh)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+    w
+}
+
+test "hardware cards align in rows of equal height and stretch to the window" {
+    provide { FakeProbe } {
+        let w = hw_scene(1000.0, 667.0)
+        let cpu = hw_rect(w, ["hw_cpu_card"])
+        let disks = hw_rect(w, ["hw_mid_grid", "hw_disks_card"])
+        let nets = hw_rect(w, ["hw_mid_grid", "hw_nets_card"])
+        let gpu = hw_rect(w, ["hw_bot_grid", "hw_gpu_card"])
+        let sensors = hw_rect(w, ["hw_bot_grid", "hw_sensors_card"])
+
+        // Each row: same top, same height, same width; columns share their left edges.
+        assert disks.y == nets.y && disks.h == nets.h && disks.w == nets.w
+        assert gpu.y == sensors.y && gpu.h == sensors.h && gpu.w == sensors.w
+        assert disks.x == gpu.x && nets.x == sensors.x && disks.x == cpu.x
+        assert nets.x + nets.w == cpu.x + cpu.w
+
+        // Card titles sit on one line across a row.
+        let gt = hw_rect(w, ["hw_bot_grid", "hw_gpu_card", "gtitle"])
+        let st = hw_rect(w, ["hw_bot_grid", "hw_sensors_card", "stitle"])
+        assert gt.y == st.y && gt.h == st.h
+
+        // The two rows share the spare height and the page ends near the bottom of the window.
+        let diff = if disks.h > gpu.h { disks.h - gpu.h } else { gpu.h - disks.h }
+        assert diff < 16.0
+        let bottom = gpu.y + gpu.h
+        assert bottom > 667.0 - 14.0 - 12.0 && bottom <= 667.0 - 14.0
+    }
+}
+
+test "hardware rows keep their content height in a short window instead of squashing" {
+    provide { FakeProbe } {
+        let tall = hw_scene(1000.0, 2000.0)
+        let short = hw_scene(1000.0, 380.0)
+        let short_sensors = hw_rect(short, ["hw_bot_grid", "hw_sensors_card"])
+        let short_disks = hw_rect(short, ["hw_mid_grid", "hw_disks_card"])
+        assert short_sensors.h > 150.0 && short_disks.h > 100.0
+        // Content is taller than the window, so the page scrolls rather than clipping cards.
+        assert short_sensors.y + short_sensors.h > 380.0
+        assert hw_rect(tall, ["hw_bot_grid", "hw_sensors_card"]).h > short_sensors.h
+    }
 }

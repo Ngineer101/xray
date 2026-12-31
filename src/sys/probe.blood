@@ -38,7 +38,7 @@ pub struct RawHeader {
 
     pub clk_tck: u64 = 100
     pub proc_total_count: u32 = 0
-    pub reserved: u32 = 0
+    pub is_root: u32 = 0
 }
 
 @derive(Copy, Eq)
@@ -98,6 +98,8 @@ pub struct RawProc {
     pub user: str = ""
     pub name: str = ""
     pub cmdline: str = ""
+    /// False when the OS refused to report this process's memory (another user's process, no root).
+    pub mem_known: bool = true
 }
 
 pub struct RawSample {
@@ -278,6 +280,7 @@ pub fn parse_procs(text: str) -> Vec<RawProc> {
             user: cols[6].clone()
             name: cols[7].clone()
             cmdline: cols[8].clone()
+            mem_known: cols.len() < 10 || cols[9] != "0"
         })
     }
     out

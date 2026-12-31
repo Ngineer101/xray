@@ -12,6 +12,7 @@ pub struct PendingKill {
     pub name: str = ""
     pub pids: Vec<i32> = []
     pub rss_bytes: u64 = 0
+    pub user: str = ""
 }
 
 pub struct Toast {
@@ -67,6 +68,8 @@ pub fn rebuild_rows(mut s: AppState) {
             high_ram_only: s.high_ram_only
             sort_key: s.sort_key
             sort_desc: s.sort_desc
+            unattributed_bytes: s.snap.mem_unattributed_bytes
+            unreadable_count: s.snap.mem_unreadable_count
         },
         s.expanded_groups,
     )
@@ -214,11 +217,14 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .RequestKill => {
             if find_selected_row(s) is .Some(row) {
-                s.pending_kill = .Some(PendingKill {
-                    name: row.name
-                    pids: row.target_pids
-                    rss_bytes: row.rss_bytes
-                })
+                if !row.is_synthetic && !row.target_pids.is_empty() {
+                    s.pending_kill = .Some(PendingKill {
+                        name: row.name
+                        pids: row.target_pids
+                        rss_bytes: row.rss_bytes
+                        user: row.user
+                    })
+                }
             }
         }
         .ConfirmKill => {

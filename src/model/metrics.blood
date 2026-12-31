@@ -94,6 +94,7 @@ pub struct ProcItem {
     pub user: str = ""
     pub name: str = ""
     pub cmdline: str = ""
+    pub mem_known: bool = true
 }
 
 pub struct Snapshot {
@@ -138,6 +139,13 @@ pub struct Snapshot {
     pub procs: Vec<ProcItem> = []
     pub proc_total_count: u32 = 0
     pub high_ram_count: u64 = 0
+
+    /// True when xray runs with effective uid 0.
+    pub is_root: bool = false
+    /// Processes whose memory the OS would not report (other users' processes without root).
+    pub mem_unreadable_count: u64 = 0
+    /// Used memory that no readable process accounts for: kernel, wired pages, unreadable processes.
+    pub mem_unattributed_bytes: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -165,6 +173,10 @@ pub struct DisplayRow {
     pub expanded: bool = false
     pub proc_count: u64 = 1
     pub target_pids: Vec<i32> = []
+    /// False when no process behind this row reported its memory.
+    pub mem_known: bool = true
+    /// Summary row that stands for no process and cannot be killed.
+    pub is_synthetic: bool = false
 }
 
 @derive(Copy)
@@ -507,6 +519,8 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
     let next_proc_ticks: Map<i32, u64> = Map.new()
     let procs = Vec.with_capacity<ProcItem>(raw.procs.len())
     let high_ram_count: u64 = 0
+    let mem_unreadable_count: u64 = 0
+    let mem_attributed_bytes: u64 = 0
     let clk_tck = if raw.header.clk_tck == 0 { 100u64 } else { raw.header.clk_tck }
     let max_cpu_pct = (if raw.header.cpu_count == 0 { 1u32 } else { raw.header.cpu_count }).to_f32() * 100.0
     for i in 0..raw.procs.len() {
@@ -526,6 +540,11 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         next_proc_ticks.insert(p.pid, p.cpu_ticks)
         let p_mem = ratio_pct(p.rss_bytes, raw.header.mem_total_bytes)
         if is_high_ram(p.rss_bytes, p_mem) { high_ram_count += 1 }
+        if p.mem_known {
+            mem_attributed_bytes += p.rss_bytes
+        } else {
+            mem_unreadable_count += 1
+        }
         procs.push(ProcItem {
             pid: p.pid
             ppid: p.ppid
@@ -537,8 +556,10 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             user: p.user.clone()
             name: p.name.clone()
             cmdline: p.cmdline.clone()
+            mem_known: p.mem_known
         })
     }
+    let mem_unattributed_bytes = sat_sub(raw.header.mem_used_bytes, mem_attributed_bytes)
 
     // Update engine history & prev state
     eng.cpu_history.push(cpu_total_pct)
@@ -593,6 +614,9 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         procs
         proc_total_count: raw.header.proc_total_count
         high_ram_count
+        is_root: raw.header.is_root != 0
+        mem_unreadable_count
+        mem_unattributed_bytes
     }
 }
 
@@ -621,6 +645,7 @@ priv struct GroupAccum {
     primary_pid: i32 = 0
     pids: Vec<i32> = []
     children: Vec<ProcItem> = []
+    any_mem_known: bool = false
 }
 
 priv fn compare_rows(a: DisplayRow, b: DisplayRow, sort_key: SortKey, desc: bool) -> Ordering {
@@ -660,6 +685,35 @@ pub struct RowFilter {
     pub high_ram_only: bool = false
     pub sort_key: SortKey = .Memory
     pub sort_desc: bool = true
+    /// When above `UNATTRIBUTED_MIN_BYTES`, adds a summary row so the list reconciles with used memory.
+    pub unattributed_bytes: u64 = 0
+    pub unreadable_count: u64 = 0
+}
+
+pub const UNATTRIBUTED_ROW_KEY: str = "sys:unattributed"
+priv const UNATTRIBUTED_MIN_BYTES: u64 = 16 * 1024 * 1024
+
+/// The summary row for used memory no readable process accounts for, or `.None` when it is
+/// negligible or a filter is narrowing the list to real processes.
+priv fn unattributed_row(filter: RowFilter, q_lower: str, mem_total_bytes: u64) -> Option<DisplayRow> {
+    if filter.unattributed_bytes < UNATTRIBUTED_MIN_BYTES { return .None }
+    if !q_lower.is_empty() || filter.high_ram_only { return .None }
+    let sub = if filter.unreadable_count > 0 {
+        "Kernel, wired memory and ${filter.unreadable_count} processes that need root to read"
+    } else {
+        "Kernel and wired memory not owned by any process"
+    }
+    .Some(DisplayRow {
+        row_key: UNATTRIBUTED_ROW_KEY
+        group_name: UNATTRIBUTED_ROW_KEY
+        name: "Kernel & system (unattributed)"
+        subtitle: sub
+        pid_label: "—"
+        user: "system"
+        rss_bytes: filter.unattributed_bytes
+        mem_pct: ratio_pct(filter.unattributed_bytes, mem_total_bytes)
+        is_synthetic: true
+    })
 }
 
 pub fn build_display_rows(
@@ -699,8 +753,10 @@ pub fn build_display_rows(
                 expanded: false
                 proc_count: 1
                 target_pids: move pids
+                mem_known: p.mem_known
             })
         }
+        if unattributed_row(filter, q_lower, mem_total_bytes) is .Some(urow) { rows.push(urow) }
         rows.sort_by { a, b => compare_rows(a, b, sort_key, sort_desc) }
         return rows
     }
@@ -717,6 +773,7 @@ pub fn build_display_rows(
             if p.state == "R" { groups[gix].state = "R" }
             groups[gix].pids.push(p.pid)
             groups[gix].children.push(p.clone())
+            if p.mem_known { groups[gix].any_mem_known = true }
         } else {
             let gix = groups.len()
             idx_by_name.insert(p.name.clone(), gix)
@@ -731,6 +788,7 @@ pub fn build_display_rows(
                 primary_pid: p.pid
                 pids: move pids
                 children: move kids
+                any_mem_known: p.mem_known
             })
         }
     }
@@ -776,8 +834,10 @@ pub fn build_display_rows(
             expanded: is_exp
             proc_count: count
             target_pids: g.pids.clone()
+            mem_known: g.any_mem_known
         })
     }
+    if unattributed_row(filter, q_lower, mem_total_bytes) is .Some(urow) { top_rows.push(urow) }
     top_rows.sort_by { a, b => compare_rows(a, b, sort_key, sort_desc) }
 
     let out = Vec.with_capacity<DisplayRow>(top_rows.len())
@@ -808,6 +868,7 @@ pub fn build_display_rows(
                         expanded: false
                         proc_count: 1
                         target_pids: move c_pids
+                        mem_known: c.mem_known
                     })
                 }
             }
