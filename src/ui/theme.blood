@@ -135,3 +135,36 @@ pub fn bar_usage_color(pct: f32) -> ui.Color {
         bar_primary()
     }
 }
+
+// Muted amber for findings that deserve a look but are not an emergency
+pub fn accent_warn() -> ui.Color { ui.Color.from_rgb(0xD9A85Cu32, 1.0) }
+pub fn accent_ok() -> ui.Color { ui.Color.from_rgb(0x7FBF9Au32, 1.0) }
+
+// Memory make-up segments, brightest for what apps hold down to dim for reclaimable cache
+pub fn seg_apps() -> ui.Color { ui.Color.from_rgb(0xD8DEE9u32, 1.0) }
+pub fn seg_shared() -> ui.Color { ui.Color.from_rgb(0x9BA4B5u32, 1.0) }
+pub fn seg_kernel() -> ui.Color { ui.Color.from_rgb(0x7CB3D9u32, 1.0) }
+pub fn seg_compressed() -> ui.Color { ui.Color.from_rgb(0x4E7896u32, 1.0) }
+pub fn seg_other() -> ui.Color { ui.Color.from_rgb(0x6E7686u32, 1.0) }
+pub fn seg_cache() -> ui.Color { ui.Color.from_rgb(0x3A404Du32, 1.0) }
+
+pub fn severity_color(sev: xray.model.Severity) -> ui.Color {
+    match sev {
+        .Critical => accent_danger()
+        .Warn => accent_warn()
+        .Info => accent_ice()
+    }
+}
+
+/// Small bordered label used for tags such as "read-only" or a port number.
+pub fn tag_style<Msg>(mut v: ui.View<Msg>, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        color: .Some(ink)
+        font: font_num(10.0, ui.FACE_MEDIUM)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+}

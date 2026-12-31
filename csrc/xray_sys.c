@@ -30,7 +30,11 @@
 #if defined(__linux__)
 #include <dirent.h>
 #include <dlfcn.h>
+#include <linux/wireless.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/sysinfo.h>
+#include <sys/utsname.h>
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -54,6 +58,7 @@
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/utsname.h>
 #endif
 
 /* ---- Buffer writer helper ---- */
@@ -118,6 +123,20 @@ static int64_t out_finish(const OutBuf *o) {
     if (o->overflow) return XRAY_SYS_OVERFLOW;
     return (int64_t)o->len;
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+/* One "key\tvalue\n" line; the Blood side ignores keys it does not know. */
+static bool kv_u64(OutBuf *o, const char *key, uint64_t val) {
+    return out_printf(o, "%s\t%llu\n", key, (unsigned long long)val);
+}
+
+static bool kv_str(OutBuf *o, const char *key, const char *val) {
+    if (!val || val[0] == '\0') return true;
+    if (!out_printf(o, "%s\t", key)) return false;
+    if (!out_append_clean(o, val, 120)) return false;
+    return out_append_mem(o, "\n", 1);
+}
+#endif
 
 #if defined(__linux__) || defined(__APPLE__)
 typedef struct {
@@ -255,11 +274,26 @@ static bool is_whole_block_device(const char *name) {
     return false;
 }
 
+/* A drive the kernel talks to directly. Device-mapper and md volumes sit on top of these and
+   repeat the same I/O in /proc/diskstats, so counting both would double every figure. */
+static bool linux_is_physical_disk(const char *name) {
+    if (strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0 || strncmp(name, "zram", 4) == 0 ||
+        strncmp(name, "dm-", 3) == 0 || strncmp(name, "md", 2) == 0) {
+        return false;
+    }
+    char path[320];
+    struct stat st;
+    snprintf(path, sizeof(path), "/sys/block/%s/device", name);
+    return stat(path, &st) == 0;
+}
+
 static void linux_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
     *read_bytes = 0;
     *write_bytes = 0;
     FILE *f = fopen("/proc/diskstats", "r");
     if (!f) return;
+    uint64_t phys_rd = 0, phys_wr = 0, any_rd = 0, any_wr = 0;
+    bool has_phys = false;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         unsigned int major = 0, minor = 0;
@@ -269,12 +303,20 @@ static void linux_read_disk_io(uint64_t *read_bytes, uint64_t *write_bytes) {
         int n = sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu",
                        &major, &minor, dev, &rd_ios, &rd_merges, &rd_sectors, &rd_ticks,
                        &wr_ios, &wr_merges, &wr_sectors);
-        if (n >= 10 && is_whole_block_device(dev)) {
-            *read_bytes += (uint64_t)rd_sectors * 512ULL;
-            *write_bytes += (uint64_t)wr_sectors * 512ULL;
+        if (n < 10) continue;
+        if (linux_is_physical_disk(dev)) {
+            has_phys = true;
+            phys_rd += (uint64_t)rd_sectors * 512ULL;
+            phys_wr += (uint64_t)wr_sectors * 512ULL;
+        } else if (is_whole_block_device(dev) && strncmp(dev, "dm-", 3) != 0) {
+            /* No sysfs to consult (some containers): fall back to the name heuristic. */
+            any_rd += (uint64_t)rd_sectors * 512ULL;
+            any_wr += (uint64_t)wr_sectors * 512ULL;
         }
     }
     fclose(f);
+    *read_bytes = has_phys ? phys_rd : any_rd;
+    *write_bytes = has_phys ? phys_wr : any_wr;
 }
 
 static bool linux_is_virtual_iface(const char *name) {
@@ -516,11 +558,32 @@ int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_ca
     return (int64_t)o.len;
 }
 
+/* True when `id` is inside a kernel CPU list such as "0-7,16-19". */
+static bool linux_cpu_in_list(const char *list, unsigned int id) {
+    const char *p = list;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\n') p++;
+        if (!isdigit((unsigned char)*p)) break;
+        char *end = NULL;
+        unsigned long lo = strtoul(p, &end, 10);
+        unsigned long hi = lo;
+        if (end && *end == '-') hi = strtoul(end + 1, &end, 10);
+        if ((unsigned long)id >= lo && (unsigned long)id <= hi) return true;
+        if (!end || end == p) break;
+        p = end;
+    }
+    return false;
+}
+
+/* Rows: id, active ticks, total ticks, current kHz, max kHz, kind ("P"/"E" on hybrid CPUs). */
 int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
     FILE *f = fopen("/proc/stat", "r");
     if (!f) return 0;
+    char perf_list[256] = "", eff_list[256] = "";
+    bool hybrid = read_small_file("/sys/devices/cpu_core/cpus", perf_list, sizeof(perf_list)) &&
+                  read_small_file("/sys/devices/cpu_atom/cpus", eff_list, sizeof(eff_list));
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "cpu", 3) != 0 || !isdigit((unsigned char)line[3])) continue;
@@ -531,7 +594,20 @@ int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
         if (n >= 5) {
             uint64_t active = (uint64_t)(u + ni + sy + irq + sirq + st);
             uint64_t total = active + (uint64_t)(id + io);
-            if (!out_printf(&o, "%u\t%llu\t%llu\n", cid, (unsigned long long)active, (unsigned long long)total)) {
+            char fpath[160];
+            uint64_t cur_khz = 0, max_khz = 0;
+            snprintf(fpath, sizeof(fpath), "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", cid);
+            if (!read_u64_file(fpath, &cur_khz)) cur_khz = 0;
+            snprintf(fpath, sizeof(fpath), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", cid);
+            if (!read_u64_file(fpath, &max_khz)) max_khz = 0;
+            const char *kind = "";
+            if (hybrid) {
+                if (linux_cpu_in_list(perf_list, cid)) kind = "P";
+                else if (linux_cpu_in_list(eff_list, cid)) kind = "E";
+            }
+            if (!out_printf(&o, "%u\t%llu\t%llu\t%llu\t%llu\t%s\n", cid,
+                            (unsigned long long)active, (unsigned long long)total,
+                            (unsigned long long)cur_khz, (unsigned long long)max_khz, kind)) {
                 break;
             }
         }
@@ -615,17 +691,84 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
             break;
         }
         if (!out_append_clean(&o, lbl, 96)) break;
-        if (!out_printf(&o, "\t%d\t%d\n", is_sys, is_ro)) break;
+        /* Trailing inode counts: a volume can refuse new files with space to spare. */
+        if (!out_printf(&o, "\t%d\t%d\t%llu\t%llu\n", is_sys, is_ro,
+                        (unsigned long long)sv.f_files, (unsigned long long)sv.f_ffree)) {
+            break;
+        }
     }
     fclose(f);
     return out_finish(&o);
 }
 
+typedef struct {
+    char name[32];
+    int dbm;
+} LinuxWifiSignal;
+
+/* Signal level per wireless interface from /proc/net/wireless (absent on kernels without WEXT). */
+static int linux_read_wifi_signals(LinuxWifiSignal *out, int max_out) {
+    int n = 0;
+    FILE *f = fopen("/proc/net/wireless", "r");
+    if (!f) return 0;
+    char line[256];
+    int row = 0;
+    while (fgets(line, sizeof(line), f) && n < max_out) {
+        row++;
+        if (row <= 2) continue;
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *name = line;
+        while (*name == ' ' || *name == '\t') name++;
+        float link = 0.0f, level = 0.0f;
+        if (sscanf(colon + 1, "%*x %f %f", &link, &level) < 2) continue;
+        if (level >= 0.0f || level < -120.0f) continue; /* only genuine dBm readings */
+        snprintf(out[n].name, sizeof(out[n].name), "%s", name);
+        out[n].dbm = (int)level;
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* Network name and negotiated bit rate through the wireless-extensions ioctls. Both are
+   best-effort: newer drivers without WEXT simply leave them empty. */
+static void linux_wifi_link(const char *ifname, char *ssid, size_t ssid_cap, uint64_t *rate_mbps) {
+    ssid[0] = '\0';
+    *rate_mbps = 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    struct iwreq req;
+    char essid[IW_ESSID_MAX_SIZE + 1];
+    memset(&req, 0, sizeof(req));
+    memset(essid, 0, sizeof(essid));
+    strncpy(req.ifr_name, ifname, IFNAMSIZ - 1);
+    req.u.essid.pointer = essid;
+    req.u.essid.length = IW_ESSID_MAX_SIZE;
+    if (ioctl(fd, SIOCGIWESSID, &req) == 0) {
+        size_t len = req.u.essid.length;
+        if (len > IW_ESSID_MAX_SIZE) len = IW_ESSID_MAX_SIZE;
+        essid[len] = '\0';
+        snprintf(ssid, ssid_cap, "%s", essid);
+    }
+    memset(&req, 0, sizeof(req));
+    strncpy(req.ifr_name, ifname, IFNAMSIZ - 1);
+    if (ioctl(fd, SIOCGIWRATE, &req) == 0 && req.u.bitrate.value > 0) {
+        *rate_mbps = (uint64_t)req.u.bitrate.value / 1000000ULL;
+    }
+    close(fd);
+}
+
+/* Rows: iface, rx bytes, tx bytes, up, label, kind, ipv4, link Mb/s, signal dBm (0 = unknown),
+   ssid, rx packets, tx packets, rx errors, tx errors. */
 int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
     IfaceIpEntry ips[64];
     int ip_cnt = collect_iface_ipv4s(ips, 64);
+    LinuxWifiSignal sigs[8];
+    int sig_cnt = linux_read_wifi_signals(sigs, 8);
 
     FILE *f = fopen("/proc/net/dev", "r");
     if (!f) return 0;
@@ -640,11 +783,11 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
         char *name = line;
         while (*name == ' ' || *name == '\t') name++;
         if (strcmp(name, "lo") == 0) continue;
-        unsigned long long rx = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0, tx = 0;
-        if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
-                   &rx, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &tx) < 9) {
-            continue;
-        }
+        unsigned long long rx = 0, rx_pkts = 0, rx_errs = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+        unsigned long long tx = 0, tx_pkts = 0, tx_errs = 0;
+        int got = sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                         &rx, &rx_pkts, &rx_errs, &a3, &a4, &a5, &a6, &a7, &tx, &tx_pkts, &tx_errs);
+        if (got < 9) continue;
         int is_up = 0;
         char op_path[256], op_buf[32];
         snprintf(op_path, sizeof(op_path), "/sys/class/net/%s/operstate", name);
@@ -672,6 +815,23 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
             kind = "eth";
         }
         const char *ipv4 = find_iface_ipv4(ips, ip_cnt, name);
+
+        uint64_t speed_mbps = 0;
+        int signal_dbm = 0;
+        char ssid[IW_ESSID_MAX_SIZE + 1] = "";
+        if (strcmp(kind, "wifi") == 0) {
+            if (is_up) linux_wifi_link(name, ssid, sizeof(ssid), &speed_mbps);
+            for (int i = 0; i < sig_cnt; i++) {
+                if (strcmp(sigs[i].name, name) == 0) { signal_dbm = sigs[i].dbm; break; }
+            }
+        } else if (is_up && strcmp(kind, "eth") == 0) {
+            /* Reads -1 or fails while the link is down. */
+            char sp_path[256];
+            int64_t sp = 0;
+            snprintf(sp_path, sizeof(sp_path), "/sys/class/net/%s/speed", name);
+            if (read_i64_file(sp_path, &sp) && sp > 0 && sp < 1000000) speed_mbps = (uint64_t)sp;
+        }
+
         if (!out_append_clean(&o, name, 64)) break;
         if (!out_printf(&o, "\t%llu\t%llu\t%d\t", (unsigned long long)rx, (unsigned long long)tx, is_up)) {
             break;
@@ -681,7 +841,13 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, kind, 16)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, ipv4, 32)) break;
-        if (!out_append_mem(&o, "\n", 1)) break;
+        if (!out_printf(&o, "\t%llu\t%d\t", (unsigned long long)speed_mbps, signal_dbm)) break;
+        if (!out_append_clean(&o, ssid, IW_ESSID_MAX_SIZE)) break;
+        if (!out_printf(&o, "\t%llu\t%llu\t%llu\t%llu\n",
+                        (unsigned long long)rx_pkts, (unsigned long long)tx_pkts,
+                        (unsigned long long)rx_errs, (unsigned long long)tx_errs)) {
+            break;
+        }
     }
     fclose(f);
     return out_finish(&o);
@@ -882,11 +1048,42 @@ int64_t xray_sys_thermals(uint8_t *buf, size_t cap) {
     return out_finish(&o);
 }
 
+/* Storage bytes a process has actually read and written. The kernel only shows this for the
+   caller's own processes unless running as root. */
+static bool linux_read_proc_io(int pid, uint64_t *rd, uint64_t *wr) {
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%d/io", pid);
+    if (!read_small_file(path, buf, sizeof(buf))) return false;
+    const char *r = strstr(buf, "\nread_bytes:");
+    const char *w = strstr(buf, "\nwrite_bytes:");
+    if (!r || !w) return false;
+    *rd = (uint64_t)strtoull(r + 12, NULL, 10);
+    *wr = (uint64_t)strtoull(w + 13, NULL, 10);
+    return true;
+}
+
+/* Swapped-out bytes of a process (0 for kernel threads, which have no VmSwap line). */
+static uint64_t linux_read_proc_swap(int pid) {
+    char path[64], buf[2048];
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    if (!read_small_file(path, buf, sizeof(buf))) return 0;
+    const char *v = strstr(buf, "\nVmSwap:");
+    if (!v) return 0;
+    return (uint64_t)strtoull(v + 8, NULL, 10) * 1024ULL;
+}
+
+/* Rows: pid, ppid, uid, rss bytes, cpu ticks, state, user, name, cmdline, mem known,
+   threads, age secs, nice, io read bytes, io write bytes, io known, swap bytes. */
 int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
     long page_sz = sysconf(_SC_PAGESIZE);
     uint64_t pg = (page_sz > 0) ? (uint64_t)page_sz : 4096ULL;
+    long tck_l = sysconf(_SC_CLK_TCK);
+    uint64_t tck = (tck_l > 0) ? (uint64_t)tck_l : 100ULL;
+    double uptime = 0.0;
+    char upbuf[64];
+    if (read_small_file("/proc/uptime", upbuf, sizeof(upbuf))) sscanf(upbuf, "%lf", &uptime);
 
     DIR *d = opendir("/proc");
     if (!d) return 0;
@@ -912,16 +1109,19 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
 
         char state = '?';
         int ppid = 0;
-        unsigned long long utime = 0, stime = 0;
+        unsigned long long utime = 0, stime = 0, starttime = 0;
+        long nice_v = 0, threads = 0;
         long long rss_pages = 0;
         /* Fields after ") ": state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9)
            minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15)
            cutime(16) cstime(17) prio(18) nice(19) threads(20) itreal(21) starttime(22) vsize(23) rss(24) */
         int parsed = sscanf(rp + 2,
-            "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %*d %*d %*d %*u %*u %lld",
-            &state, &ppid, &utime, &stime, &rss_pages);
-        if (parsed < 5) continue;
+            "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %ld %ld %*d %llu %*u %lld",
+            &state, &ppid, &utime, &stime, &nice_v, &threads, &starttime, &rss_pages);
+        if (parsed < 8) continue;
         uint64_t rss_bytes = (rss_pages > 0) ? ((uint64_t)rss_pages * pg) : 0;
+        double started = (double)starttime / (double)tck;
+        uint64_t age_secs = (uptime > started) ? (uint64_t)(uptime - started) : 0;
 
         /* UID from stat(/proc/<pid>) */
         struct stat st;
@@ -947,6 +1147,10 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
             trim_trailing_ws(cmd);
         }
 
+        uint64_t io_rd = 0, io_wr = 0;
+        bool io_known = linux_read_proc_io(pid, &io_rd, &io_wr);
+        uint64_t swap_bytes = linux_read_proc_swap(pid);
+
         if (!out_printf(&o, "%d\t%d\t%u\t%llu\t%llu\t%c\t",
                         pid, ppid, (unsigned)uid,
                         (unsigned long long)rss_bytes,
@@ -959,10 +1163,594 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, comm, 64)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, cmd[0] ? cmd : comm, 128)) break;
-        /* Trailing column: 1 when the memory figure is a real reading. */
-        if (!out_append_mem(&o, "\t1\n", 3)) break;
+        /* Column 10: 1 when the memory figure is a real reading. */
+        if (!out_printf(&o, "\t1\t%ld\t%llu\t%ld\t%llu\t%llu\t%d\t%llu\n",
+                        threads > 0 ? threads : 1L,
+                        (unsigned long long)age_secs, nice_v,
+                        (unsigned long long)io_rd, (unsigned long long)io_wr,
+                        io_known ? 1 : 0, (unsigned long long)swap_bytes)) {
+            break;
+        }
     }
     closedir(d);
+    return out_finish(&o);
+}
+
+/* Rows: name, model, kind, size bytes, read bytes, write bytes, read ops, write ops,
+   read ms, write ms, busy ms, temp C x10. */
+int64_t xray_sys_drives(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    FILE *f = fopen("/proc/diskstats", "r");
+    if (!f) return 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned int major = 0, minor = 0;
+        char dev[64];
+        unsigned long long rd_ios = 0, rd_merges = 0, rd_sectors = 0, rd_ticks = 0;
+        unsigned long long wr_ios = 0, wr_merges = 0, wr_sectors = 0, wr_ticks = 0;
+        unsigned long long in_flight = 0, io_ticks = 0;
+        int n = sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &major, &minor, dev, &rd_ios, &rd_merges, &rd_sectors, &rd_ticks,
+                       &wr_ios, &wr_merges, &wr_sectors, &wr_ticks, &in_flight, &io_ticks);
+        if (n < 13 || !linux_is_physical_disk(dev)) continue;
+
+        char path[384];
+        char model[96] = "";
+        snprintf(path, sizeof(path), "/sys/block/%s/device/model", dev);
+        if (read_small_file(path, model, sizeof(model))) trim_trailing_ws(model);
+
+        uint64_t sectors = 0, rotational = 0, removable = 0;
+        snprintf(path, sizeof(path), "/sys/block/%s/size", dev);
+        if (!read_u64_file(path, &sectors)) sectors = 0;
+        snprintf(path, sizeof(path), "/sys/block/%s/queue/rotational", dev);
+        if (!read_u64_file(path, &rotational)) rotational = 0;
+        snprintf(path, sizeof(path), "/sys/block/%s/removable", dev);
+        if (!read_u64_file(path, &removable)) removable = 0;
+        if (sectors == 0) continue; /* empty card reader slot */
+
+        const char *kind = "SSD";
+        if (strncmp(dev, "nvme", 4) == 0) kind = "NVMe";
+        else if (strncmp(dev, "mmcblk", 6) == 0) kind = "SD / eMMC";
+        else if (removable) kind = "Removable";
+        else if (rotational) kind = "HDD";
+
+        /* NVMe controllers publish their temperature through a hwmon child. */
+        uint32_t temp_x10 = 0;
+        snprintf(path, sizeof(path), "/sys/block/%s/device", dev);
+        DIR *hd = opendir(path);
+        if (hd) {
+            struct dirent *he;
+            while ((he = readdir(hd)) != NULL) {
+                if (strncmp(he->d_name, "hwmon", 5) != 0) continue;
+                char tpath[704];
+                int64_t mc = 0;
+                snprintf(tpath, sizeof(tpath), "%s/%s/temp1_input", path, he->d_name);
+                if (read_i64_file(tpath, &mc) && mc > 0 && mc < 150000) temp_x10 = (uint32_t)(mc / 100);
+                break;
+            }
+            closedir(hd);
+        }
+
+        if (!out_append_clean(&o, dev, 32)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, model[0] ? model : dev, 64)) break;
+        if (!out_printf(&o, "\t%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%u\n", kind,
+                        (unsigned long long)(sectors * 512ULL),
+                        (unsigned long long)(rd_sectors * 512ULL),
+                        (unsigned long long)(wr_sectors * 512ULL),
+                        rd_ios, wr_ios, rd_ticks, wr_ticks, io_ticks, temp_x10)) {
+            break;
+        }
+    }
+    fclose(f);
+    return out_finish(&o);
+}
+
+/* Rows: "fan", label, rpm | "power", label, milliwatts | "energy", label, microjoules, wrap. */
+int64_t xray_sys_sensors(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    int added = 0;
+    DIR *d = opendir("/sys/class/hwmon");
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && added < 32) {
+            if (ent->d_name[0] == '.') continue;
+            char base[320], chip[64], path[384], lbl[64], full[160];
+            snprintf(base, sizeof(base), "/sys/class/hwmon/%s", ent->d_name);
+            snprintf(path, sizeof(path), "%s/name", base);
+            if (!read_small_file(path, chip, sizeof(chip))) snprintf(chip, sizeof(chip), "%s", ent->d_name);
+            trim_trailing_ws(chip);
+            /* A battery's draw is already the header's battery_power_mw. */
+            if (strncmp(chip, "BAT", 3) == 0) continue;
+
+            for (int idx = 1; idx <= 8 && added < 32; idx++) {
+                uint64_t rpm = 0;
+                snprintf(path, sizeof(path), "%s/fan%d_input", base, idx);
+                if (!read_u64_file(path, &rpm) || rpm == 0 || rpm > 30000) continue;
+                snprintf(path, sizeof(path), "%s/fan%d_label", base, idx);
+                if (read_small_file(path, lbl, sizeof(lbl))) {
+                    trim_trailing_ws(lbl);
+                    snprintf(full, sizeof(full), "%s · %s", chip, lbl);
+                } else {
+                    snprintf(full, sizeof(full), "%s fan %d", chip, idx);
+                }
+                if (!out_append_mem(&o, "fan\t", 4)) break;
+                if (!out_append_clean(&o, full, 80)) break;
+                if (!out_printf(&o, "\t%llu\n", (unsigned long long)rpm)) break;
+                added++;
+            }
+            for (int idx = 1; idx <= 4 && added < 32; idx++) {
+                uint64_t uw = 0;
+                snprintf(path, sizeof(path), "%s/power%d_input", base, idx);
+                if (!read_u64_file(path, &uw)) {
+                    snprintf(path, sizeof(path), "%s/power%d_average", base, idx);
+                    if (!read_u64_file(path, &uw)) continue;
+                }
+                if (uw == 0 || uw > 2000000000ULL) continue;
+                snprintf(path, sizeof(path), "%s/power%d_label", base, idx);
+                if (read_small_file(path, lbl, sizeof(lbl))) {
+                    trim_trailing_ws(lbl);
+                    snprintf(full, sizeof(full), "%s · %s", chip, lbl);
+                } else {
+                    snprintf(full, sizeof(full), "%s power %d", chip, idx);
+                }
+                if (!out_append_mem(&o, "power\t", 6)) break;
+                if (!out_append_clean(&o, full, 80)) break;
+                if (!out_printf(&o, "\t%llu\n", (unsigned long long)(uw / 1000ULL))) break;
+                added++;
+            }
+        }
+        closedir(d);
+    }
+
+    /* RAPL energy counters (CPU package draw); most distributions restrict these to root. */
+    DIR *pd = opendir("/sys/class/powercap");
+    if (pd) {
+        struct dirent *ent;
+        while ((ent = readdir(pd)) != NULL && added < 40) {
+            /* Top-level zones only: "intel-rapl:0", not the "intel-rapl:0:0" sub-domains. */
+            if (strncmp(ent->d_name, "intel-rapl:", 11) != 0) continue;
+            if (strchr(ent->d_name + 11, ':') != NULL) continue;
+            char path[384], zone[64];
+            uint64_t uj = 0, wrap = 0;
+            snprintf(path, sizeof(path), "/sys/class/powercap/%s/energy_uj", ent->d_name);
+            if (!read_u64_file(path, &uj)) continue;
+            snprintf(path, sizeof(path), "/sys/class/powercap/%s/max_energy_range_uj", ent->d_name);
+            if (!read_u64_file(path, &wrap)) wrap = 0;
+            snprintf(path, sizeof(path), "/sys/class/powercap/%s/name", ent->d_name);
+            if (!read_small_file(path, zone, sizeof(zone))) snprintf(zone, sizeof(zone), "%s", ent->d_name);
+            trim_trailing_ws(zone);
+            if (!out_append_mem(&o, "energy\t", 7)) break;
+            if (!out_append_clean(&o, zone, 60)) break;
+            if (!out_printf(&o, "\t%llu\t%llu\n", (unsigned long long)uj, (unsigned long long)wrap)) break;
+            added++;
+        }
+        closedir(pd);
+    }
+    return out_finish(&o);
+}
+
+/* Emits "<prefix>_some10" / "_some60" / "_full10" (stall percent x100) from a PSI file. */
+static void linux_emit_pressure(OutBuf *o, const char *path, const char *prefix) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256], key[48];
+    while (fgets(line, sizeof(line), f)) {
+        double a10 = 0.0, a60 = 0.0;
+        if (sscanf(line, "some avg10=%lf avg60=%lf", &a10, &a60) == 2) {
+            snprintf(key, sizeof(key), "%s_some10", prefix);
+            kv_u64(o, key, (uint64_t)(a10 * 100.0 + 0.5));
+            snprintf(key, sizeof(key), "%s_some60", prefix);
+            kv_u64(o, key, (uint64_t)(a60 * 100.0 + 0.5));
+        } else if (sscanf(line, "full avg10=%lf avg60=%lf", &a10, &a60) == 2) {
+            snprintf(key, sizeof(key), "%s_full10", prefix);
+            kv_u64(o, key, (uint64_t)(a10 * 100.0 + 0.5));
+        }
+    }
+    fclose(f);
+}
+
+static void linux_emit_dmi(OutBuf *o, const char *key, const char *file) {
+    char path[128], val[128];
+    snprintf(path, sizeof(path), "/sys/class/dmi/id/%s", file);
+    if (!read_small_file(path, val, sizeof(val))) return;
+    trim_trailing_ws(val);
+    /* Boards that never had the field filled in ship these placeholders. */
+    if (strcmp(val, "Default string") == 0 || strcmp(val, "To Be Filled By O.E.M.") == 0 ||
+        strcmp(val, "System Product Name") == 0 || strcmp(val, "System manufacturer") == 0) {
+        return;
+    }
+    kv_str(o, key, val);
+}
+
+static void linux_emit_battery_health(OutBuf *o) {
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char path[512], type_buf[64];
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type", ent->d_name);
+        if (!read_small_file(path, type_buf, sizeof(type_buf))) continue;
+        trim_trailing_ws(type_buf);
+        if (strcmp(type_buf, "Battery") != 0) continue;
+        uint64_t cap_pct = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", ent->d_name);
+        if (!read_u64_file(path, &cap_pct)) continue; /* same battery linux_read_battery picked */
+
+        uint64_t full = 0, design = 0, now = 0, volt_uv = 0, cycles = 0, limit = 0;
+        bool in_wh = true;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_full", ent->d_name);
+        if (!read_u64_file(path, &full)) {
+            in_wh = false;
+            snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_full", ent->d_name);
+            if (!read_u64_file(path, &full)) full = 0;
+        }
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/%s", ent->d_name,
+                 in_wh ? "energy_full_design" : "charge_full_design");
+        if (!read_u64_file(path, &design)) design = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/%s", ent->d_name,
+                 in_wh ? "energy_now" : "charge_now");
+        if (!read_u64_file(path, &now)) now = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/voltage_now", ent->d_name);
+        if (!read_u64_file(path, &volt_uv)) volt_uv = 0;
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/cycle_count", ent->d_name);
+        if (read_u64_file(path, &cycles) && cycles > 0 && cycles < 100000) kv_u64(o, "bat_cycles", cycles);
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_control_end_threshold", ent->d_name);
+        if (read_u64_file(path, &limit) && limit > 0 && limit < 100) kv_u64(o, "bat_charge_limit", limit);
+
+        if (full > 0 && design > 0) {
+            uint64_t health = (full * 1000ULL) / design;
+            kv_u64(o, "bat_health_x10", health > 1200 ? 1200 : health);
+            /* Charge-based batteries report microamp-hours. Voltage sags as the battery drains,
+             * so converting to watt-hours would make the capacity appear to move; keep mAh. */
+            kv_u64(o, in_wh ? "bat_full_mwh" : "bat_full_mah", full / 1000ULL);
+            kv_u64(o, in_wh ? "bat_design_mwh" : "bat_design_mah", design / 1000ULL);
+        }
+
+        /* Minutes until full while charging, from the present charge rate. */
+        char status_buf[64];
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/status", ent->d_name);
+        if (read_small_file(path, status_buf, sizeof(status_buf)) && strncmp(status_buf, "Charging", 8) == 0 &&
+            full > now) {
+            uint64_t rate = 0;
+            snprintf(path, sizeof(path), "/sys/class/power_supply/%s/%s", ent->d_name,
+                     in_wh ? "power_now" : "current_now");
+            if (read_u64_file(path, &rate) && rate > 0) {
+                uint64_t mins = ((full - now) * 60ULL) / rate;
+                if (mins > 0 && mins < 24 * 60) kv_u64(o, "bat_mins_to_full", mins);
+            }
+        }
+        break;
+    }
+    closedir(d);
+}
+
+/* Default route and resolvers: enough to tell which network the machine is really using. */
+static void linux_emit_network_path(OutBuf *o) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char iface[32];
+            unsigned long dest = 1, gw = 0;
+            unsigned int flags = 0;
+            if (sscanf(line, "%31s %lx %lx %x", iface, &dest, &gw, &flags) != 4) continue;
+            if (dest != 0 || (flags & 0x2u) == 0 || gw == 0) continue; /* RTF_GATEWAY on 0.0.0.0 */
+            char ip[32];
+            snprintf(ip, sizeof(ip), "%lu.%lu.%lu.%lu", gw & 0xFF, (gw >> 8) & 0xFF, (gw >> 16) & 0xFF,
+                     (gw >> 24) & 0xFF);
+            kv_str(o, "net_gateway", ip);
+            kv_str(o, "net_gateway_iface", iface);
+            break;
+        }
+        fclose(f);
+    }
+    /* systemd-resolved keeps the real upstream servers here; /etc/resolv.conf only names its stub. */
+    f = fopen("/run/systemd/resolve/resolv.conf", "r");
+    if (!f) f = fopen("/etc/resolv.conf", "r");
+    if (f) {
+        char line[256], dns[128] = "";
+        int found = 0;
+        while (fgets(line, sizeof(line), f) && found < 2) {
+            char addr[64];
+            if (sscanf(line, "nameserver %63s", addr) != 1) continue;
+            size_t used = strlen(dns);
+            snprintf(dns + used, sizeof(dns) - used, "%s%s", found ? ", " : "", addr);
+            found++;
+        }
+        fclose(f);
+        kv_str(o, "net_dns", dns);
+    }
+}
+
+/* Everything that is one number or one string per machine, as "key\tvalue" lines. */
+int64_t xray_sys_vitals(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    long page_sz = sysconf(_SC_PAGESIZE);
+    uint64_t pg = (page_sz > 0) ? (uint64_t)page_sz : 4096ULL;
+
+    /* Pressure stall information: share of time tasks were stalled waiting for a resource. */
+    linux_emit_pressure(&o, "/proc/pressure/cpu", "psi_cpu");
+    linux_emit_pressure(&o, "/proc/pressure/memory", "psi_mem");
+    linux_emit_pressure(&o, "/proc/pressure/io", "psi_io");
+
+    /* What memory is made of. */
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        uint64_t mfree = 0, buffers = 0, cached = 0, sreclaim = 0, sunreclaim = 0, anon = 0, shmem = 0;
+        uint64_t kstack = 0, ptables = 0, dirty = 0, writeback = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long v = 0;
+            if (sscanf(line, "MemFree: %llu kB", &v) == 1) mfree = v;
+            else if (sscanf(line, "Buffers: %llu kB", &v) == 1) buffers = v;
+            else if (sscanf(line, "Cached: %llu kB", &v) == 1) cached = v;
+            else if (sscanf(line, "SReclaimable: %llu kB", &v) == 1) sreclaim = v;
+            else if (sscanf(line, "SUnreclaim: %llu kB", &v) == 1) sunreclaim = v;
+            else if (sscanf(line, "AnonPages: %llu kB", &v) == 1) anon = v;
+            else if (sscanf(line, "Shmem: %llu kB", &v) == 1) shmem = v;
+            else if (sscanf(line, "KernelStack: %llu kB", &v) == 1) kstack = v;
+            else if (sscanf(line, "PageTables: %llu kB", &v) == 1) ptables = v;
+            else if (sscanf(line, "Dirty: %llu kB", &v) == 1) dirty = v;
+            else if (sscanf(line, "Writeback: %llu kB", &v) == 1) writeback = v;
+        }
+        fclose(f);
+        /* Shmem is counted inside Cached but cannot be dropped like file cache can. */
+        uint64_t cache_kb = buffers + sreclaim + (cached > shmem ? cached - shmem : 0);
+        kv_u64(&o, "mem_apps", anon * 1024ULL);
+        kv_u64(&o, "mem_shared", shmem * 1024ULL);
+        kv_u64(&o, "mem_cache", cache_kb * 1024ULL);
+        kv_u64(&o, "mem_kernel", (sunreclaim + kstack + ptables) * 1024ULL);
+        kv_u64(&o, "mem_free", mfree * 1024ULL);
+        kv_u64(&o, "mem_dirty", (dirty + writeback) * 1024ULL);
+    }
+
+    /* zram: swap that lives compressed in RAM. mm_stat = orig, compressed, memory used, ... */
+    DIR *bd = opendir("/sys/block");
+    if (bd) {
+        uint64_t z_orig = 0, z_used = 0;
+        struct dirent *ent;
+        while ((ent = readdir(bd)) != NULL) {
+            if (strncmp(ent->d_name, "zram", 4) != 0) continue;
+            char path[320], mm[256];
+            snprintf(path, sizeof(path), "/sys/block/%s/mm_stat", ent->d_name);
+            if (!read_small_file(path, mm, sizeof(mm))) continue;
+            unsigned long long orig = 0, compr = 0, used = 0;
+            if (sscanf(mm, "%llu %llu %llu", &orig, &compr, &used) == 3) {
+                z_orig += (uint64_t)orig;
+                z_used += (uint64_t)used;
+            }
+        }
+        closedir(bd);
+        if (z_orig > 0) {
+            kv_u64(&o, "compressed_orig", z_orig);
+            kv_u64(&o, "mem_compressed", z_used);
+        }
+    }
+
+    /* Cumulative paging counters; the Blood side turns them into rates. */
+    f = fopen("/proc/vmstat", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long v = 0;
+            if (sscanf(line, "pswpin %llu", &v) == 1) kv_u64(&o, "swap_in_bytes", (uint64_t)v * pg);
+            else if (sscanf(line, "pswpout %llu", &v) == 1) kv_u64(&o, "swap_out_bytes", (uint64_t)v * pg);
+            else if (sscanf(line, "pgmajfault %llu", &v) == 1) kv_u64(&o, "major_faults", (uint64_t)v);
+            else if (sscanf(line, "oom_kill %llu", &v) == 1) kv_u64(&o, "oom_kills", (uint64_t)v);
+        }
+        fclose(f);
+    }
+
+    f = fopen("/proc/stat", "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long v = 0;
+            if (sscanf(line, "procs_running %llu", &v) == 1) kv_u64(&o, "procs_running", (uint64_t)v);
+            else if (sscanf(line, "procs_blocked %llu", &v) == 1) kv_u64(&o, "procs_blocked", (uint64_t)v);
+        }
+        fclose(f);
+    }
+
+    /* CPU frequency policy and physical topology. */
+    char sbuf[128];
+    if (read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", sbuf, sizeof(sbuf))) {
+        trim_trailing_ws(sbuf);
+        kv_str(&o, "cpu_governor", sbuf);
+    }
+    if (read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", sbuf, sizeof(sbuf))) {
+        trim_trailing_ws(sbuf);
+        kv_str(&o, "cpu_driver", sbuf);
+    }
+    if (read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", sbuf, sizeof(sbuf))) {
+        trim_trailing_ws(sbuf);
+        kv_str(&o, "cpu_epp", sbuf);
+    }
+    {
+        long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpu > 1024) ncpu = 1024;
+        uint32_t seen[1024];
+        int seen_n = 0;
+        uint64_t throttles = 0;
+        bool has_throttle = false;
+        for (long c = 0; c < ncpu; c++) {
+            char path[160];
+            uint64_t core = 0, pkg = 0, thr = 0;
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/topology/core_id", c);
+            if (!read_u64_file(path, &core)) continue;
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/topology/physical_package_id", c);
+            if (!read_u64_file(path, &pkg)) pkg = 0;
+            uint32_t tag = (uint32_t)((pkg << 16) | (core & 0xFFFF));
+            bool dup = false;
+            for (int i = 0; i < seen_n; i++) {
+                if (seen[i] == tag) { dup = true; break; }
+            }
+            if (!dup) {
+                seen[seen_n++] = tag;
+                /* Intel only: times this core was slowed down to stay under its thermal limit. */
+                snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/thermal_throttle/core_throttle_count", c);
+                if (read_u64_file(path, &thr)) {
+                    throttles += thr;
+                    has_throttle = true;
+                }
+            }
+        }
+        if (seen_n > 0) kv_u64(&o, "cpu_phys_cores", (uint64_t)seen_n);
+        if (has_throttle) kv_u64(&o, "cpu_throttle_count", throttles);
+    }
+
+    linux_emit_battery_health(&o);
+    linux_emit_network_path(&o);
+
+    /* Machine identity (static, but cheap enough to read with everything else). */
+    linux_emit_dmi(&o, "sys_vendor", "sys_vendor");
+    linux_emit_dmi(&o, "sys_model", "product_name");
+    linux_emit_dmi(&o, "sys_board", "board_name");
+    linux_emit_dmi(&o, "sys_bios", "bios_version");
+    linux_emit_dmi(&o, "sys_bios_date", "bios_date");
+    struct utsname un;
+    if (uname(&un) == 0) {
+        kv_str(&o, "sys_kernel", un.release);
+        kv_str(&o, "sys_arch", un.machine);
+    }
+    f = fopen("/etc/os-release", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "PRETTY_NAME=", 12) != 0) continue;
+            char *v = line + 12;
+            trim_trailing_ws(v);
+            size_t n = strlen(v);
+            if (n >= 2 && v[0] == '"' && v[n - 1] == '"') {
+                v[n - 1] = '\0';
+                v++;
+            }
+            kv_str(&o, "sys_os", v);
+            break;
+        }
+        fclose(f);
+    }
+    const char *desk = getenv("XDG_CURRENT_DESKTOP");
+    const char *sess = getenv("XDG_SESSION_TYPE");
+    if (desk && desk[0]) {
+        char dbuf[96];
+        if (sess && sess[0]) snprintf(dbuf, sizeof(dbuf), "%.60s (%.24s)", desk, sess);
+        else snprintf(dbuf, sizeof(dbuf), "%.60s", desk);
+        kv_str(&o, "sys_desktop", dbuf);
+    }
+    return out_finish(&o);
+}
+
+typedef struct {
+    unsigned long inode;
+    unsigned int port;
+    char scope; /* '*' every interface, 'l' loopback only, 'i' one specific address */
+    int pid;
+} LinuxListener;
+
+static int linux_collect_listeners(const char *path, bool v6, LinuxListener *out, int have, int max_out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return have;
+    char line[512];
+    bool first = true;
+    while (fgets(line, sizeof(line), f) && have < max_out) {
+        if (first) { first = false; continue; }
+        char local[80], remote[80];
+        unsigned int st = 0, uid = 0;
+        unsigned long inode = 0;
+        /* sl local rem st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode */
+        if (sscanf(line, " %*d: %79s %79s %x %*x:%*x %*x:%*x %*x %u %*d %lu",
+                   local, remote, &st, &uid, &inode) != 5) {
+            continue;
+        }
+        if (st != 0x0A || inode == 0) continue; /* TCP_LISTEN */
+        char *colon = strrchr(local, ':');
+        if (!colon) continue;
+        unsigned int port = (unsigned int)strtoul(colon + 1, NULL, 16);
+        *colon = '\0';
+        char scope = 'i';
+        if (v6) {
+            if (strcmp(local, "00000000000000000000000000000000") == 0) scope = '*';
+            else if (strcmp(local, "00000000000000000000000001000000") == 0) scope = 'l';
+            else if (strncmp(local, "0000000000000000FFFF0000", 24) == 0) {
+                /* v4-mapped: the last 8 hex digits are the IPv4 address in /proc/net/tcp form */
+                if (strcmp(local + 24, "00000000") == 0) scope = '*';
+                else if (strlen(local + 24) == 8 && strcmp(local + 30, "7F") == 0) scope = 'l';
+            }
+        } else {
+            if (strcmp(local, "00000000") == 0) scope = '*';
+            else if (strlen(local) == 8 && strcmp(local + 6, "7F") == 0) scope = 'l';
+        }
+        /* The same socket can appear once per address family; keep the widest scope. */
+        bool dup = false;
+        for (int i = 0; i < have; i++) {
+            if (out[i].inode == inode) { dup = true; break; }
+        }
+        if (dup) continue;
+        out[have].inode = inode;
+        out[have].port = port;
+        out[have].scope = scope;
+        out[have].pid = 0;
+        have++;
+    }
+    fclose(f);
+    return have;
+}
+
+/* Rows: port, scope ("*", "l" or "i"), pid. Listening TCP sockets whose owner can be found,
+   which without root means sockets of the caller's own processes. */
+int64_t xray_sys_ports(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    static LinuxListener ls[256];
+    int n = linux_collect_listeners("/proc/net/tcp", false, ls, 0, 256);
+    n = linux_collect_listeners("/proc/net/tcp6", true, ls, n, 256);
+    if (n == 0) return 0;
+
+    /* /proc/net/tcp names a socket by inode only; its owner is whichever process holds an fd on it. */
+    int unresolved = n;
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *ent;
+    while (unresolved > 0 && (ent = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        int pid = atoi(ent->d_name);
+        if (pid <= 0) continue;
+        char fdpath[64];
+        snprintf(fdpath, sizeof(fdpath), "/proc/%d/fd", pid);
+        DIR *fd_dir = opendir(fdpath);
+        if (!fd_dir) continue;
+        struct dirent *fe;
+        while (unresolved > 0 && (fe = readdir(fd_dir)) != NULL) {
+            if (!isdigit((unsigned char)fe->d_name[0])) continue;
+            char lpath[352], target[64];
+            snprintf(lpath, sizeof(lpath), "%s/%s", fdpath, fe->d_name);
+            ssize_t tn = readlink(lpath, target, sizeof(target) - 1);
+            if (tn <= 9) continue;
+            target[tn] = '\0';
+            if (strncmp(target, "socket:[", 8) != 0) continue;
+            unsigned long inode = strtoul(target + 8, NULL, 10);
+            for (int i = 0; i < n; i++) {
+                /* The first holder wins: a server's forked workers share the listening socket. */
+                if (ls[i].inode == inode && ls[i].pid == 0) {
+                    ls[i].pid = pid;
+                    unresolved--;
+                }
+            }
+        }
+        closedir(fd_dir);
+    }
+    closedir(d);
+
+    for (int i = 0; i < n; i++) {
+        if (ls[i].pid == 0) continue;
+        if (!out_printf(&o, "%u\t%c\t%d\n", ls[i].port, ls[i].scope, ls[i].pid)) break;
+    }
     return out_finish(&o);
 }
 
@@ -1292,6 +2080,13 @@ int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
     if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &info_cnt) != KERN_SUCCESS) {
         return 0;
     }
+    /* Apple Silicon numbers its efficiency cores first; perflevel1 is the efficiency cluster.
+       macOS publishes no per-core frequency, so those two columns stay 0. */
+    int eff_cores = 0;
+    size_t esz = sizeof(eff_cores);
+    if (sysctlbyname("hw.perflevel1.logicalcpu", &eff_cores, &esz, NULL, 0) != 0 || eff_cores < 0) {
+        eff_cores = 0;
+    }
     for (natural_t i = 0; i < ncpu; i++) {
         uint64_t u = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_USER];
         uint64_t sy = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_SYSTEM];
@@ -1299,7 +2094,10 @@ int64_t xray_sys_cores(uint8_t *buf, size_t cap) {
         uint64_t id = (uint64_t)info[i * CPU_STATE_MAX + CPU_STATE_IDLE];
         uint64_t active = u + sy + ni;
         uint64_t total = active + id;
-        if (!out_printf(&o, "%u\t%llu\t%llu\n", (unsigned)i, (unsigned long long)active, (unsigned long long)total)) {
+        const char *kind = "";
+        if (eff_cores > 0) kind = (i < (natural_t)eff_cores) ? "E" : "P";
+        if (!out_printf(&o, "%u\t%llu\t%llu\t0\t0\t%s\n", (unsigned)i,
+                        (unsigned long long)active, (unsigned long long)total, kind)) {
             break;
         }
     }
@@ -1452,7 +2250,10 @@ int64_t xray_sys_disks(uint8_t *buf, size_t cap) {
             break;
         }
         if (!out_append_clean(&o, label, 96)) break;
-        if (!out_printf(&o, "\t%d\t%d\n", is_sys, is_ro)) break;
+        if (!out_printf(&o, "\t%d\t%d\t%llu\t%llu\n", is_sys, is_ro,
+                        (unsigned long long)mnts[i].f_files, (unsigned long long)mnts[i].f_ffree)) {
+            break;
+        }
     }
     return out_finish(&o);
 }
@@ -1546,7 +2347,21 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
                     if (!out_append_clean(&o, kind, 16)) break;
                     if (!out_append_mem(&o, "\t", 1)) break;
                     if (!out_append_clean(&o, ipv4, 32)) break;
-                    if (!out_append_mem(&o, "\n", 1)) break;
+                    /* Link rate only where it means something; no public C API for Wi-Fi
+                       signal or network name, so those two columns stay empty. */
+                    uint64_t speed_mbps = 0;
+                    if (is_up && (strcmp(kind, "eth") == 0 || strcmp(kind, "wifi") == 0)) {
+                        speed_mbps = (uint64_t)if2m->ifm_data.ifi_baudrate / 1000000ULL;
+                        if (speed_mbps > 1000000ULL) speed_mbps = 0;
+                    }
+                    if (!out_printf(&o, "\t%llu\t0\t\t%llu\t%llu\t%llu\t%llu\n",
+                                    (unsigned long long)speed_mbps,
+                                    (unsigned long long)if2m->ifm_data.ifi_ipackets,
+                                    (unsigned long long)if2m->ifm_data.ifi_opackets,
+                                    (unsigned long long)if2m->ifm_data.ifi_ierrors,
+                                    (unsigned long long)if2m->ifm_data.ifi_oerrors)) {
+                        break;
+                    }
                 }
             }
         }
@@ -1657,6 +2472,9 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
     size_t count = 0;
     if (!mac_fetch_kinfo_procs(&kprocs, &count)) return 0;
 
+    struct timeval now_tv;
+    gettimeofday(&now_tv, NULL);
+
     for (size_t i = 0; i < count; i++) {
         const struct kinfo_proc *kp = &kprocs[i];
         pid_t pid = kp->kp_proc.p_pid;
@@ -1675,13 +2493,17 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         bool mem_known = has_ri;
         uint64_t cpu_ticks = has_ri ? ((uint64_t)ri.ri_user_time + (uint64_t)ri.ri_system_time) : 0;
 
-        if (!has_ri || mem_bytes == 0) {
-            struct proc_taskinfo ti;
-            if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
-                if (mem_bytes == 0) mem_bytes = (uint64_t)ti.pti_resident_size;
-                mem_known = true;
-                if (!has_ri) cpu_ticks = (uint64_t)ti.pti_total_user + (uint64_t)ti.pti_total_system;
-            }
+        /* Storage bytes read and written, from the same rusage record. */
+        uint64_t io_rd = has_ri ? (uint64_t)ri.ri_diskio_bytesread : 0;
+        uint64_t io_wr = has_ri ? (uint64_t)ri.ri_diskio_byteswritten : 0;
+
+        int threads = 0;
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
+            threads = (int)ti.pti_threadnum;
+            if (mem_bytes == 0) mem_bytes = (uint64_t)ti.pti_resident_size;
+            mem_known = true;
+            if (!has_ri) cpu_ticks = (uint64_t)ti.pti_total_user + (uint64_t)ti.pti_total_system;
         }
         uint64_t cpu_ns = mac_mach_ticks_to_ns(cpu_ticks);
 
@@ -1690,6 +2512,12 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (has_bi) {
             ppid = (int)bi.pbi_ppid;
             uid = bi.pbi_uid;
+        }
+
+        int nice_v = has_bi ? (int)bi.pbi_nice : (int)kp->kp_proc.p_nice;
+        uint64_t age_secs = 0;
+        if (has_bi && bi.pbi_start_tvsec > 0 && (uint64_t)now_tv.tv_sec > (uint64_t)bi.pbi_start_tvsec) {
+            age_secs = (uint64_t)now_tv.tv_sec - (uint64_t)bi.pbi_start_tvsec;
         }
 
         char state = 'S';
@@ -1733,9 +2561,350 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, name, 64)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, pathbuf, 128)) break;
-        if (!out_append_mem(&o, mem_known ? "\t1\n" : "\t0\n", 3)) break;
+        /* mem known, threads (0 = unreadable), age secs, nice, io read, io write, io known, swap */
+        if (!out_printf(&o, "\t%d\t%d\t%llu\t%d\t%llu\t%llu\t%d\t0\n",
+                        mem_known ? 1 : 0, threads, (unsigned long long)age_secs, nice_v,
+                        (unsigned long long)io_rd, (unsigned long long)io_wr, has_ri ? 1 : 0)) {
+            break;
+        }
     }
     free(kprocs);
+    return out_finish(&o);
+}
+
+static bool mac_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return false;
+    return CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out) ? true : false;
+}
+
+static bool mac_reg_i64(io_registry_entry_t entry, CFStringRef key, int64_t *out) {
+    CFTypeRef v = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!v) return false;
+    bool ok = false;
+    if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        ok = CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out) ? true : false;
+    }
+    CFRelease(v);
+    return ok;
+}
+
+/* Rows: name, model, kind, size bytes, read bytes, write bytes, read ops, write ops,
+   read ms, write ms, busy ms (0: not published on macOS), temp C x10 (0: unknown). */
+int64_t xray_sys_drives(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    io_iterator_t iter = 0;
+    CFMutableDictionaryRef match = IOServiceMatching(kIOBlockStorageDriverClass);
+    if (!match) return 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return 0;
+    io_registry_entry_t entry;
+    int idx = 0;
+    while ((entry = IOIteratorNext(iter)) != 0) {
+        int64_t rd_bytes = 0, wr_bytes = 0, rd_ops = 0, wr_ops = 0, rd_ns = 0, wr_ns = 0;
+        bool has_stats = false;
+        CFTypeRef stats = IORegistryEntryCreateCFProperty(entry, CFSTR(kIOBlockStorageDriverStatisticsKey),
+                                                          kCFAllocatorDefault, 0);
+        if (stats) {
+            if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef sd = (CFDictionaryRef)stats;
+                has_stats = true;
+                mac_dict_i64(sd, CFSTR(kIOBlockStorageDriverStatisticsBytesReadKey), &rd_bytes);
+                mac_dict_i64(sd, CFSTR(kIOBlockStorageDriverStatisticsBytesWrittenKey), &wr_bytes);
+                mac_dict_i64(sd, CFSTR(kIOBlockStorageDriverStatisticsReadsKey), &rd_ops);
+                mac_dict_i64(sd, CFSTR(kIOBlockStorageDriverStatisticsWritesKey), &wr_ops);
+                mac_dict_i64(sd, CFSTR(kIOBlockStorageDriverStatisticsTotalReadTimeKey), &rd_ns);
+                mac_dict_i64(sd, CFSTR(kIOBlockStorageDriverStatisticsTotalWriteTimeKey), &wr_ns);
+            }
+            CFRelease(stats);
+        }
+
+        /* The whole-disk IOMedia below the driver carries the BSD name and size. */
+        char name[32];
+        snprintf(name, sizeof(name), "disk%d", idx);
+        CFTypeRef bsd = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, CFSTR("BSD Name"),
+                                                        kCFAllocatorDefault, kIORegistryIterateRecursively);
+        if (bsd) {
+            if (CFGetTypeID(bsd) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)bsd, name, sizeof(name), kCFStringEncodingUTF8);
+            }
+            CFRelease(bsd);
+        }
+        int64_t size_bytes = 0;
+        CFTypeRef size_ref = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, CFSTR("Size"),
+                                                             kCFAllocatorDefault, kIORegistryIterateRecursively);
+        if (size_ref) {
+            if (CFGetTypeID(size_ref) == CFNumberGetTypeID()) {
+                CFNumberGetValue((CFNumberRef)size_ref, kCFNumberSInt64Type, &size_bytes);
+            }
+            CFRelease(size_ref);
+        }
+
+        /* The device above the driver describes the hardware. */
+        char model[96] = "";
+        const char *kind = "Disk";
+        CFTypeRef dc = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, CFSTR("Device Characteristics"),
+                                                       kCFAllocatorDefault,
+                                                       kIORegistryIterateRecursively | kIORegistryIterateParents);
+        if (dc) {
+            if (CFGetTypeID(dc) == CFDictionaryGetTypeID()) {
+                CFTypeRef pn = CFDictionaryGetValue((CFDictionaryRef)dc, CFSTR("Product Name"));
+                if (pn && CFGetTypeID(pn) == CFStringGetTypeID()) {
+                    CFStringGetCString((CFStringRef)pn, model, sizeof(model), kCFStringEncodingUTF8);
+                }
+                CFTypeRef mt = CFDictionaryGetValue((CFDictionaryRef)dc, CFSTR("Medium Type"));
+                if (mt && CFGetTypeID(mt) == CFStringGetTypeID()) {
+                    if (CFEqual(mt, CFSTR("Solid State"))) kind = "SSD";
+                    else if (CFEqual(mt, CFSTR("Rotational"))) kind = "HDD";
+                }
+            }
+            CFRelease(dc);
+        }
+        IOObjectRelease(entry);
+
+        /* Mounted disk images are files, not drives. */
+        if (!has_stats || size_bytes <= 0 || strstr(model, "Disk Image") != NULL) continue;
+        idx++;
+        if (!out_append_clean(&o, name, 32)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, model[0] ? model : name, 64)) break;
+        if (!out_printf(&o, "\t%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t0\t0\n", kind,
+                        (unsigned long long)size_bytes,
+                        (unsigned long long)(rd_bytes > 0 ? rd_bytes : 0),
+                        (unsigned long long)(wr_bytes > 0 ? wr_bytes : 0),
+                        (unsigned long long)(rd_ops > 0 ? rd_ops : 0),
+                        (unsigned long long)(wr_ops > 0 ? wr_ops : 0),
+                        (unsigned long long)(rd_ns > 0 ? rd_ns / 1000000 : 0),
+                        (unsigned long long)(wr_ns > 0 ? wr_ns / 1000000 : 0))) {
+            break;
+        }
+    }
+    IOObjectRelease(iter);
+    return out_finish(&o);
+}
+
+/* Fan speeds and power rails sit behind the SMC, which has no public API. */
+int64_t xray_sys_sensors(uint8_t *buf, size_t cap) {
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
+static void mac_emit_battery_health(OutBuf *o) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (svc == 0) return;
+    int64_t design = 0, full = 0, cycles = 0, volt_mv = 0, amps_ma = 0, to_full = 0;
+    /* AppleRawMaxCapacity is mAh; plain MaxCapacity is mAh on Intel but a percentage on Apple Silicon. */
+    if (!mac_reg_i64(svc, CFSTR("AppleRawMaxCapacity"), &full) || full <= 0) {
+        if (!mac_reg_i64(svc, CFSTR("MaxCapacity"), &full) || full <= 200) full = 0;
+    }
+    if (!mac_reg_i64(svc, CFSTR("DesignCapacity"), &design)) design = 0;
+    if (full > 0 && design > 0) {
+        uint64_t health = ((uint64_t)full * 1000ULL) / (uint64_t)design;
+        kv_u64(o, "bat_health_x10", health > 1200 ? 1200 : health);
+        kv_u64(o, "bat_full_mah", (uint64_t)full);
+        kv_u64(o, "bat_design_mah", (uint64_t)design);
+    }
+    if (mac_reg_i64(svc, CFSTR("CycleCount"), &cycles) && cycles > 0 && cycles < 100000) {
+        kv_u64(o, "bat_cycles", (uint64_t)cycles);
+    }
+    if (mac_reg_i64(svc, CFSTR("Voltage"), &volt_mv) && mac_reg_i64(svc, CFSTR("Amperage"), &amps_ma) &&
+        volt_mv > 0) {
+        int64_t ma = amps_ma < 0 ? -amps_ma : amps_ma;
+        if (ma > 0 && ma < 100000) kv_u64(o, "bat_power_mw", (uint64_t)(volt_mv * ma) / 1000ULL);
+    }
+    if (mac_reg_i64(svc, CFSTR("AvgTimeToFull"), &to_full) && to_full > 0 && to_full < 24 * 60) {
+        kv_u64(o, "bat_mins_to_full", (uint64_t)to_full);
+    }
+    IOObjectRelease(svc);
+}
+
+static void mac_emit_dict_str(OutBuf *o, CFDictionaryRef dict, CFStringRef key, const char *out_key) {
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    char text[96];
+    if (v && CFGetTypeID(v) == CFStringGetTypeID() &&
+        CFStringGetCString((CFStringRef)v, text, sizeof(text), kCFStringEncodingUTF8)) {
+        kv_str(o, out_key, text);
+    }
+}
+
+/* Default router and resolvers from the system configuration store. */
+static void mac_emit_network_path(OutBuf *o) {
+    SCDynamicStoreRef store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("xray"), NULL, NULL);
+    if (!store) return;
+    CFPropertyListRef v4 = SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
+    if (v4) {
+        if (CFGetTypeID(v4) == CFDictionaryGetTypeID()) {
+            mac_emit_dict_str(o, (CFDictionaryRef)v4, CFSTR("Router"), "net_gateway");
+            mac_emit_dict_str(o, (CFDictionaryRef)v4, CFSTR("PrimaryInterface"), "net_gateway_iface");
+        }
+        CFRelease(v4);
+    }
+    CFPropertyListRef dns = SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/DNS"));
+    if (dns) {
+        if (CFGetTypeID(dns) == CFDictionaryGetTypeID()) {
+            CFTypeRef servers = CFDictionaryGetValue((CFDictionaryRef)dns, CFSTR("ServerAddresses"));
+            if (servers && CFGetTypeID(servers) == CFArrayGetTypeID()) {
+                char joined[128] = "";
+                CFIndex total = CFArrayGetCount((CFArrayRef)servers);
+                int found = 0;
+                for (CFIndex i = 0; i < total && found < 2; i++) {
+                    CFTypeRef one = CFArrayGetValueAtIndex((CFArrayRef)servers, i);
+                    char addr[64];
+                    if (!one || CFGetTypeID(one) != CFStringGetTypeID() ||
+                        !CFStringGetCString((CFStringRef)one, addr, sizeof(addr), kCFStringEncodingUTF8)) {
+                        continue;
+                    }
+                    size_t used = strlen(joined);
+                    snprintf(joined + used, sizeof(joined) - used, "%s%s", found ? ", " : "", addr);
+                    found++;
+                }
+                kv_str(o, "net_dns", joined);
+            }
+        }
+        CFRelease(dns);
+    }
+    CFRelease(store);
+}
+
+/* Everything that is one number or one string per machine, as "key\tvalue" lines. */
+int64_t xray_sys_vitals(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    size_t sz = 0;
+
+    /* The kernel's own verdict on memory: 1 normal, 2 warning, 4 critical. */
+    int level = 0;
+    sz = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &sz, NULL, 0) == 0 && level > 0) {
+        kv_u64(&o, "mem_pressure_level", (uint64_t)level);
+    }
+
+    vm_size_t page_size = 4096;
+    host_page_size(mach_host_self(), &page_size);
+    uint64_t pg = (uint64_t)page_size;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vm_count) == KERN_SUCCESS) {
+        uint64_t app_pages = (vm.internal_page_count > vm.purgeable_count)
+            ? (uint64_t)(vm.internal_page_count - vm.purgeable_count) : 0;
+        kv_u64(&o, "mem_apps", app_pages * pg);
+        kv_u64(&o, "mem_wired", (uint64_t)vm.wire_count * pg);
+        kv_u64(&o, "mem_compressed", (uint64_t)vm.compressor_page_count * pg);
+        kv_u64(&o, "mem_cache", ((uint64_t)vm.external_page_count + (uint64_t)vm.purgeable_count) * pg);
+        kv_u64(&o, "mem_free", (uint64_t)vm.free_count * pg);
+        kv_u64(&o, "compressed_orig", (uint64_t)vm.total_uncompressed_pages_in_compressor * pg);
+        kv_u64(&o, "swap_in_bytes", (uint64_t)vm.swapins * pg);
+        kv_u64(&o, "swap_out_bytes", (uint64_t)vm.swapouts * pg);
+        kv_u64(&o, "major_faults", (uint64_t)vm.pageins);
+    }
+
+    int n = 0;
+    sz = sizeof(n);
+    if (sysctlbyname("hw.physicalcpu", &n, &sz, NULL, 0) == 0 && n > 0) kv_u64(&o, "cpu_phys_cores", (uint64_t)n);
+    sz = sizeof(n);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &sz, NULL, 0) == 0 && n > 0) {
+        int e = 0;
+        size_t esz = sizeof(e);
+        if (sysctlbyname("hw.perflevel1.physicalcpu", &e, &esz, NULL, 0) == 0 && e > 0) {
+            kv_u64(&o, "cpu_perf_cores", (uint64_t)n);
+            kv_u64(&o, "cpu_eff_cores", (uint64_t)e);
+        }
+    }
+
+    mac_emit_battery_health(&o);
+    mac_emit_network_path(&o);
+
+    char text[128];
+    sz = sizeof(text) - 1;
+    memset(text, 0, sizeof(text));
+    if (sysctlbyname("hw.model", text, &sz, NULL, 0) == 0) {
+        kv_str(&o, "sys_vendor", "Apple");
+        kv_str(&o, "sys_model", text);
+    }
+    sz = sizeof(text) - 1;
+    memset(text, 0, sizeof(text));
+    if (sysctlbyname("kern.osproductversion", text, &sz, NULL, 0) == 0 && text[0] != '\0') {
+        char os[160];
+        snprintf(os, sizeof(os), "macOS %s", text);
+        kv_str(&o, "sys_os", os);
+    }
+    struct utsname un;
+    if (uname(&un) == 0) {
+        char kern[160];
+        snprintf(kern, sizeof(kern), "%.60s %.60s", un.sysname, un.release);
+        kv_str(&o, "sys_kernel", kern);
+        kv_str(&o, "sys_arch", un.machine);
+    }
+    return out_finish(&o);
+}
+
+/* Rows: port, scope ("*" every interface, "l" loopback only, "i" one address), pid.
+   Only processes the caller may inspect are covered, which without root means its own. */
+int64_t xray_sys_ports(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) return 0;
+    size_t pid_cap = (size_t)n + 64;
+    pid_t *pids = (pid_t *)malloc(pid_cap * sizeof(pid_t));
+    if (!pids) return 0;
+    n = proc_listallpids(pids, (int)(pid_cap * sizeof(pid_t)));
+    if (n <= 0) {
+        free(pids);
+        return 0;
+    }
+    if ((size_t)n > pid_cap) n = (int)pid_cap;
+
+    enum { MAX_FDS = 4096, MAX_SEEN = 16 };
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc(MAX_FDS * sizeof(struct proc_fdinfo));
+    if (!fds) {
+        free(pids);
+        return 0;
+    }
+    bool full = false;
+    for (int i = 0; i < n && !full; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)(MAX_FDS * sizeof(struct proc_fdinfo)));
+        if (bytes <= 0) continue;
+        int nfd = bytes / (int)sizeof(struct proc_fdinfo);
+        /* A dual-stack server listens on the same port twice; report it once per process. */
+        unsigned int seen[MAX_SEEN];
+        int seen_n = 0;
+        for (int f = 0; f < nfd && !full; f++) {
+            if (fds[f].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+            struct socket_fdinfo si;
+            if (proc_pidfdinfo(pid, fds[f].proc_fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si)) != (int)sizeof(si)) {
+                continue;
+            }
+            if (si.psi.soi_kind != SOCKINFO_TCP) continue;
+            if (si.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) continue;
+            int family = si.psi.soi_family;
+            if (family != AF_INET && family != AF_INET6) continue;
+            unsigned int port = (unsigned int)ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+            if (port == 0) continue;
+            char scope = 'i';
+            if (family == AF_INET) {
+                in_addr_t a = si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr;
+                if (a == htonl(INADDR_ANY)) scope = '*';
+                else if (a == htonl(INADDR_LOOPBACK)) scope = 'l';
+            } else {
+                const struct in6_addr *a6 = &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_6;
+                if (IN6_IS_ADDR_UNSPECIFIED(a6)) scope = '*';
+                else if (IN6_IS_ADDR_LOOPBACK(a6)) scope = 'l';
+            }
+            bool dup = false;
+            for (int k = 0; k < seen_n; k++) {
+                if (seen[k] == port) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (seen_n < MAX_SEEN) seen[seen_n++] = port;
+            if (!out_printf(&o, "%u\t%c\t%d\n", port, scope, (int)pid)) full = true;
+        }
+    }
+    free(fds);
+    free(pids);
     return out_finish(&o);
 }
 
@@ -1752,4 +2921,8 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0
 int64_t xray_sys_gpus(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 int64_t xray_sys_thermals(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 int64_t xray_sys_procs(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_drives(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_sensors(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_vitals(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_ports(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 #endif

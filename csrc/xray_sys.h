@@ -56,6 +56,14 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap);
 int64_t xray_sys_gpus(uint8_t *buf, size_t cap);
 int64_t xray_sys_thermals(uint8_t *buf, size_t cap);
 int64_t xray_sys_procs(uint8_t *buf, size_t cap);
+/* Physical drives with cumulative I/O counters. */
+int64_t xray_sys_drives(uint8_t *buf, size_t cap);
+/* Fans, power draw and energy counters. */
+int64_t xray_sys_sensors(uint8_t *buf, size_t cap);
+/* Machine-wide "key\tvalue" lines: pressure, memory makeup, CPU policy, battery health, identity. */
+int64_t xray_sys_vitals(uint8_t *buf, size_t cap);
+/* Listening TCP ports and the process that owns each. */
+int64_t xray_sys_ports(uint8_t *buf, size_t cap);
 int32_t xray_sys_kill(int32_t pid);
 
 #ifdef __cplusplus

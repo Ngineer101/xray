@@ -46,6 +46,12 @@ pub struct DiskView {
     pub label: str = ""
     pub is_system: bool = false
     pub is_readonly: bool = false
+    /// Share of file slots (inodes) in use; 0 on filesystems that allocate them on demand.
+    pub inode_pct: f32 = 0.0
+    /// Seconds until the volume is full at the rate it has been filling; 0 when it is not filling
+    /// steadily or the forecast is beyond a day.
+    pub eta_full_secs: u64 = 0
+    pub fill_bps: u64 = 0
 }
 
 pub struct NetView {
@@ -58,6 +64,86 @@ pub struct NetView {
     pub label: str = ""
     pub kind: str = ""
     pub ipv4: str = ""
+    pub speed_mbps: u64 = 0
+    pub signal_dbm: i32 = 0
+    pub ssid: str = ""
+    /// Receive and transmit errors during the last interval, and their share of its packets.
+    pub errs_recent: u64 = 0
+    pub err_pct: f32 = 0.0
+}
+
+/// A physical drive: live throughput plus how hard it is being worked.
+pub struct DriveView {
+    pub name: str = ""
+    pub model: str = ""
+    pub kind: str = ""
+    pub size_bytes: u64 = 0
+    pub read_bps: u64 = 0
+    pub write_bps: u64 = 0
+    /// False where the OS does not track busy time (macOS).
+    pub has_busy: bool = false
+    /// Share of the last interval the drive had requests in flight.
+    pub busy_pct: f32 = 0.0
+    /// Mean time a request took in the last interval; 0 when the drive was idle.
+    pub latency_ms: f32 = 0.0
+    pub temp_c_x10: u32 = 0
+}
+
+pub struct FanView {
+    pub label: str = ""
+    pub rpm: u32 = 0
+}
+
+pub struct PowerView {
+    pub label: str = ""
+    pub mw: u64 = 0
+}
+
+/// How much of the last 10 seconds work sat stalled waiting for a resource (Linux PSI), or the
+/// kernel's own verdict on macOS. The clearest "is this machine struggling" signal there is.
+@derive(Copy, Eq)
+pub struct PressureView {
+    pub has_psi: bool = false
+    pub cpu_some: f32 = 0.0
+    pub mem_some: f32 = 0.0
+    pub mem_full: f32 = 0.0
+    pub io_some: f32 = 0.0
+    pub io_full: f32 = 0.0
+    pub cpu_some60: f32 = 0.0
+    pub mem_some60: f32 = 0.0
+    pub io_some60: f32 = 0.0
+    /// macOS: 1 normal, 2 warning, 4 critical; 0 when not reported.
+    pub mem_level: u32 = 0
+}
+
+/// What used memory is made of. `other` is whatever the listed parts leave unexplained.
+@derive(Eq)
+pub struct MemMakeup {
+    pub available: bool = false
+    pub apps: u64 = 0
+    pub shared: u64 = 0
+    pub cache: u64 = 0
+    pub kernel: u64 = 0
+    pub wired: u64 = 0
+    pub compressed: u64 = 0
+    pub other: u64 = 0
+    pub free: u64 = 0
+    /// Changed data still waiting to be written to disk.
+    pub dirty: u64 = 0
+    /// Size of what sits in compressed memory before compression.
+    pub compressed_orig: u64 = 0
+}
+
+pub struct SystemInfo {
+    pub vendor: str = ""
+    pub model: str = ""
+    pub board: str = ""
+    pub bios: str = ""
+    pub bios_date: str = ""
+    pub kernel: str = ""
+    pub arch: str = ""
+    pub os: str = ""
+    pub desktop: str = ""
 }
 
 pub struct GpuView {
@@ -76,11 +162,24 @@ pub struct BatteryView {
     pub state: u32 = 0
     pub power_mw: u32 = 0
     pub mins_left: u32 = 0
+    /// Full-charge capacity as a share of the design capacity, x10; 0 when unknown.
+    pub health_x10: u32 = 0
+    pub cycles: u32 = 0
+    /// Capacity in milliwatt-hours, or in milliamp-hours where the battery only reports charge.
+    pub full_mwh: u32 = 0
+    pub design_mwh: u32 = 0
+    pub full_mah: u32 = 0
+    pub design_mah: u32 = 0
+    pub mins_to_full: u32 = 0
+    /// Charge ceiling the firmware is set to stop at; 0 when there is none.
+    pub charge_limit: u32 = 0
 }
 
 pub struct ThermalView {
     pub label: str = ""
     pub temp_c_x10: u32 = 0
+    /// Hottest reading since xray started.
+    pub peak_c_x10: u32 = 0
 }
 
 pub struct ProcItem {
@@ -95,6 +194,24 @@ pub struct ProcItem {
     pub name: str = ""
     pub cmdline: str = ""
     pub mem_known: bool = true
+    /// 0 when the OS would not say.
+    pub threads: u32 = 0
+    pub age_secs: u64 = 0
+    pub nice: i32 = 0
+    pub io_known: bool = false
+    pub io_read_bps: u64 = 0
+    pub io_write_bps: u64 = 0
+    pub io_read_total: u64 = 0
+    pub io_write_total: u64 = 0
+    pub swap_bytes: u64 = 0
+    /// Listening TCP ports, and whether any accepts connections from other machines.
+    pub ports: Vec<u32> = []
+    pub ports_exposed: bool = false
+    /// Memory gained over `grow_secs` of steady growth; 0 when it is not climbing.
+    pub grow_bytes: u64 = 0
+    pub grow_secs: u64 = 0
+    /// How long it has held a full core without a break; 0 when it has not.
+    pub hot_secs: u64 = 0
 }
 
 pub struct Snapshot {
@@ -112,6 +229,35 @@ pub struct Snapshot {
     pub cpu_sys_pct: f32 = 0.0
     pub cpu_iowait_pct: f32 = 0.0
     pub core_pcts: Vec<f32> = []
+    /// Per-core clock in MHz (0 where unknown) and `xray.sys.CORE_KIND_*`.
+    pub core_mhz: Vec<u32> = []
+    pub core_kinds: Vec<u8> = []
+    pub cpu_freq_mhz: u32 = 0
+    pub cpu_freq_max_mhz: u32 = 0
+    pub cpu_governor: str = ""
+    pub cpu_driver: str = ""
+    pub cpu_epp: str = ""
+    pub cpu_phys_cores: u32 = 0
+    pub cpu_perf_cores: u32 = 0
+    pub cpu_eff_cores: u32 = 0
+    /// Times a core was slowed to stay under its thermal limit during the last interval.
+    pub cpu_throttle_recent: u64 = 0
+
+    pub pressure: PressureView = PressureView {}
+    pub mem: MemMakeup = MemMakeup {}
+    pub has_paging: bool = false
+    pub swap_in_bps: u64 = 0
+    pub swap_out_bps: u64 = 0
+    pub major_faults_ps: u64 = 0
+    /// Processes the kernel killed for lack of memory: since boot, and since xray started.
+    pub has_oom: bool = false
+    pub oom_kills_boot: u64 = 0
+    pub oom_kills_session: u64 = 0
+    pub procs_running: u32 = 0
+    pub procs_blocked: u32 = 0
+    pub zombie_count: u64 = 0
+    pub thread_total: u64 = 0
+    pub listening_count: u64 = 0
 
     pub mem_total_bytes: u64 = 0
     pub mem_used_bytes: u64 = 0
@@ -126,16 +272,25 @@ pub struct Snapshot {
     pub disk_read_bps: u64 = 0
     pub disk_write_bps: u64 = 0
     pub disks: Vec<DiskView> = []
+    pub drives: Vec<DriveView> = []
 
     pub net_rx_bps: u64 = 0
     pub net_tx_bps: u64 = 0
     pub net_rx_total: u64 = 0
     pub net_tx_total: u64 = 0
     pub nets: Vec<NetView> = []
+    pub net_gateway: str = ""
+    pub net_gateway_iface: str = ""
+    pub net_dns: str = ""
 
     pub gpus: Vec<GpuView> = []
     pub battery: BatteryView = BatteryView {}
     pub thermals: Vec<ThermalView> = []
+    pub fans: Vec<FanView> = []
+    pub powers: Vec<PowerView> = []
+    pub system: SystemInfo = SystemInfo {}
+    /// Findings worth a person's attention, most severe first.
+    pub insights: Vec<Insight> = []
     pub procs: Vec<ProcItem> = []
     pub proc_total_count: u32 = 0
     pub high_ram_count: u64 = 0
@@ -152,6 +307,7 @@ pub struct Snapshot {
 pub enum SortKey {
     Memory
     Cpu
+    Disk
     Name
     Pid
 }
@@ -177,12 +333,44 @@ pub struct DisplayRow {
     pub mem_known: bool = true
     /// Summary row that stands for no process and cannot be killed.
     pub is_synthetic: bool = false
+    /// Storage throughput; `io_known` is false when the OS reported it for none of the processes.
+    pub io_known: bool = false
+    pub io_read_bps: u64 = 0
+    pub io_write_bps: u64 = 0
+    pub io_read_total: u64 = 0
+    pub io_write_total: u64 = 0
+    pub threads: u64 = 0
+    /// Age of the longest-running process behind the row.
+    pub age_secs: u64 = 0
+    pub swap_bytes: u64 = 0
+    pub nice: i32 = 0
+    pub ports: Vec<u32> = []
+    pub ports_exposed: bool = false
+    pub grow_bytes: u64 = 0
+    pub grow_secs: u64 = 0
 }
 
 @derive(Copy)
 priv struct PrevNet {
     rx: u64 = 0
     tx: u64 = 0
+    pkts: u64 = 0
+    errs: u64 = 0
+}
+
+@derive(Copy)
+priv struct PrevIo {
+    rd: u64 = 0
+    wr: u64 = 0
+}
+
+@derive(Copy)
+priv struct PrevDrive {
+    rd: u64 = 0
+    wr: u64 = 0
+    ops: u64 = 0
+    op_ms: u64 = 0
+    busy_ms: u64 = 0
 }
 
 pub struct TelemetryEngine {
@@ -192,6 +380,18 @@ pub struct TelemetryEngine {
     pub prev_cores: Vec<xray.sys.RawCore> = []
     pub prev_nets: Map<str, PrevNet> = Map.new()
     pub prev_proc_ticks: Map<i32, u64> = Map.new()
+    pub prev_proc_io: Map<i32, PrevIo> = Map.new()
+    pub prev_drives: Map<str, PrevDrive> = Map.new()
+    pub prev_energy: Map<str, u64> = Map.new()
+    pub prev_vitals: xray.sys.RawVitals = xray.sys.RawVitals {}
+    /// Out-of-memory kill count at the first sample, so later ones can be told apart.
+    pub oom_base: u64 = 0
+    pub thermal_peaks: Map<str, u32> = Map.new()
+    /// Slow samples of each large process's memory and each volume's used space.
+    pub proc_trends: Map<i32, Trend> = Map.new()
+    pub disk_trends: Map<str, Trend> = Map.new()
+    /// When each process began its current unbroken run on a full core.
+    pub hot_since_ns: Map<i32, u64> = Map.new()
 
     pub cpu_history: RingHistory = RingHistory {}
     pub mem_history: RingHistory = RingHistory {}
@@ -230,6 +430,15 @@ priv fn ratio_pct(part: u64, whole: u64) -> f32 {
 priv fn rate_bps(delta_bytes: u64, dt_ns: u64) -> u64 {
     if dt_ns == 0 || delta_bytes == 0 { return 0 }
     ((delta_bytes.to_f64() * 1_000_000_000.0) / dt_ns.to_f64()).to_u64()
+}
+
+priv fn clamp_u32(v: u64) -> u32 {
+    if v > 4_000_000_000 { 4_000_000_000u32 } else { v.to_u32() }
+}
+
+/// Events per second over an interval, for counters that are not bytes.
+priv fn rate_per_sec(delta: u64, dt_ns: u64) -> u64 {
+    rate_bps(delta, dt_ns)
 }
 
 pub fn is_high_ram(rss_bytes: u64, mem_pct: f32) -> bool {
@@ -403,6 +612,11 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
 
     // Per-core CPU deltas
     let core_pcts = Vec.with_capacity<f32>(raw.cores.len())
+    let core_mhz = Vec.with_capacity<u32>(raw.cores.len())
+    let core_kinds = Vec.with_capacity<u8>(raw.cores.len())
+    let freq_sum_mhz: u64 = 0
+    let freq_cores: u64 = 0
+    let freq_max_mhz: u64 = 0
     for i in 0..raw.cores.len() {
         let c = raw.cores[i]
         let pct: f32 = 0.0
@@ -413,7 +627,16 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             pct = ratio_pct(da, dt)
         }
         core_pcts.push(pct)
+        let mhz = c.cur_khz / 1000
+        core_mhz.push(clamp_u32(mhz))
+        core_kinds.push(c.kind)
+        if mhz > 0 {
+            freq_sum_mhz += mhz
+            freq_cores += 1
+        }
+        if c.max_khz / 1000 > freq_max_mhz { freq_max_mhz = c.max_khz / 1000 }
     }
+    let cpu_freq_mhz: u32 = if freq_cores > 0 { clamp_u32(freq_sum_mhz / freq_cores) } else { 0u32 }
 
     // Memory & Swap
     let mem_pct = ratio_pct(raw.header.mem_used_bytes, raw.header.mem_total_bytes)
@@ -428,9 +651,31 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         disk_write_bps = rate_bps(sat_sub(raw.header.disk_write_bytes, eng.prev_header.disk_write_bytes), dt_ns)
     }
     let disks = Vec.with_capacity<DiskView>(raw.disks.len())
+    let next_disk_trends: Map<str, Trend> = Map.new()
     for i in 0..raw.disks.len() {
         let d = raw.disks[i]
         let lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
+        let inode_pct: f32 = if d.files_total > 0 {
+            ratio_pct(sat_sub(d.files_total, d.files_free), d.files_total)
+        } else {
+            0.0
+        }
+        // Watch writable volumes for a steady fill, so a runaway download or log gets a countdown.
+        let eta_full_secs: u64 = 0
+        let fill_bps: u64 = 0
+        if !d.is_readonly {
+            let trend = eng.disk_trends.remove(d.mount) ?? Trend {}
+            trend.push(raw.timestamp_ns, d.used_bytes, DISK_TREND_GAP_NS, DISK_TREND_CAP)
+            let (gain, span_secs) = trend.steady_growth(DISK_TREND_MIN_POINTS, DISK_TREND_MIN_GAIN, 0)
+            if gain > 0 && span_secs > 0 {
+                fill_bps = gain / span_secs
+                if fill_bps > 0 {
+                    let eta = d.avail_bytes / fill_bps
+                    if eta <= DISK_ETA_HORIZON_SECS { eta_full_secs = if eta == 0 { 1u64 } else { eta } }
+                }
+            }
+            next_disk_trends.insert(d.mount.clone(), move trend)
+        }
         disks.push(DiskView {
             mount: d.mount.clone()
             device: d.device.clone()
@@ -442,9 +687,43 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             label: move lbl
             is_system: d.is_system
             is_readonly: d.is_readonly
+            inode_pct
+            eta_full_secs
+            fill_bps
         })
     }
     disks.sort_by { a, b => compare_disks(a, b) }
+
+    // Physical drives: throughput, how busy they are, and how long a request takes
+    let next_drives: Map<str, PrevDrive> = Map.new()
+    let drives = Vec.with_capacity<DriveView>(raw.drives.len())
+    for i in 0..raw.drives.len() {
+        let d = raw.drives[i]
+        let ops = d.read_ops + d.write_ops
+        let op_ms = d.read_ms + d.write_ms
+        let view = DriveView {
+            name: d.name.clone()
+            model: d.model.clone()
+            kind: d.kind.clone()
+            size_bytes: d.size_bytes
+            has_busy: d.busy_ms > 0
+            temp_c_x10: d.temp_c_x10
+        }
+        if eng.has_prev && dt_ns > 0 {
+            if eng.prev_drives.get_view(d.name) is .Some(pd) {
+                view.read_bps = rate_bps(sat_sub(d.read_bytes, pd.rd), dt_ns)
+                view.write_bps = rate_bps(sat_sub(d.write_bytes, pd.wr), dt_ns)
+                let d_ops = sat_sub(ops, pd.ops)
+                if d_ops > 0 {
+                    view.latency_ms = (sat_sub(op_ms, pd.op_ms).to_f64() / d_ops.to_f64()).to_f32()
+                }
+                let dt_ms = dt_ns.to_f64() / 1_000_000.0
+                view.busy_pct = clamp_pct((sat_sub(d.busy_ms, pd.busy_ms).to_f64() * 100.0 / dt_ms).to_f32())
+            }
+        }
+        next_drives.insert(d.name.clone(), PrevDrive { rd: d.read_bytes, wr: d.write_bytes, ops, op_ms, busy_ms: d.busy_ms })
+        drives.push(view)
+    }
 
     // Network I/O rates & per-iface views
     let net_rx_bps: u64 = 0
@@ -459,13 +738,19 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         let n = raw.nets[i]
         let irx_bps: u64 = 0
         let itx_bps: u64 = 0
+        let pkts = n.rx_pkts + n.tx_pkts
+        let errs = n.rx_errs + n.tx_errs
+        let errs_recent: u64 = 0
+        let err_pct: f32 = 0.0
         if eng.has_prev && dt_ns > 0 {
             if eng.prev_nets.get_view(n.iface) is .Some(prev) {
                 irx_bps = rate_bps(sat_sub(n.rx_bytes, prev.rx), dt_ns)
                 itx_bps = rate_bps(sat_sub(n.tx_bytes, prev.tx), dt_ns)
+                errs_recent = sat_sub(errs, prev.errs)
+                err_pct = ratio_pct(errs_recent, sat_sub(pkts, prev.pkts) + errs_recent)
             }
         }
-        next_nets.insert(n.iface.clone(), PrevNet { rx: n.rx_bytes, tx: n.tx_bytes })
+        next_nets.insert(n.iface.clone(), PrevNet { rx: n.rx_bytes, tx: n.tx_bytes, pkts, errs })
         let nlbl = if n.label.is_empty() { n.iface.clone() } else { n.label.clone() }
         nets.push(NetView {
             iface: n.iface.clone()
@@ -477,6 +762,11 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             label: move nlbl
             kind: n.kind.clone()
             ipv4: n.ipv4.clone()
+            speed_mbps: n.speed_mbps
+            signal_dbm: n.signal_dbm
+            ssid: n.ssid.clone()
+            errs_recent
+            err_pct
         })
     }
     nets.sort_by { a, b => compare_nets(a, b) }
@@ -499,24 +789,128 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
     }
 
     // Battery
+    let vit = raw.vitals
     let battery = BatteryView {
         present: raw.header.battery_present != 0
         pct_x10: raw.header.battery_pct_x10
         state: raw.header.battery_state
-        power_mw: raw.header.battery_power_mw
+        power_mw: if raw.header.battery_power_mw > 0 { raw.header.battery_power_mw } else { vit.bat_power_mw }
         mins_left: raw.header.battery_mins_left
+        health_x10: vit.bat_health_x10
+        cycles: vit.bat_cycles
+        full_mwh: vit.bat_full_mwh
+        design_mwh: vit.bat_design_mwh
+        full_mah: vit.bat_full_mah
+        design_mah: vit.bat_design_mah
+        mins_to_full: vit.bat_mins_to_full
+        charge_limit: vit.bat_charge_limit
     }
 
-    // Thermals (sorted hottest first)
+    // Thermals (sorted hottest first), each with the hottest it has been this session
     let thermals = Vec.with_capacity<ThermalView>(raw.thermals.len())
     for i in 0..raw.thermals.len() {
         let t = raw.thermals[i]
-        thermals.push(ThermalView { label: t.label.clone(), temp_c_x10: t.temp_c_x10 })
+        let peak = t.temp_c_x10
+        if eng.thermal_peaks.get_view(t.label) is .Some(seen) {
+            if seen > peak { peak = seen }
+        }
+        eng.thermal_peaks.insert(t.label.clone(), peak)
+        thermals.push(ThermalView { label: t.label.clone(), temp_c_x10: t.temp_c_x10, peak_c_x10: peak })
     }
     thermals.sort_by { a, b => b.temp_c_x10.cmp(a.temp_c_x10) }
 
+    // Fans and power draw; energy counters become watts over the interval
+    let fans: Vec<FanView> = []
+    let powers: Vec<PowerView> = []
+    let next_energy: Map<str, u64> = Map.new()
+    for i in 0..raw.sensors.len() {
+        let sn = raw.sensors[i]
+        if sn.kind == "fan" {
+            fans.push(FanView { label: sn.label.clone(), rpm: clamp_u32(sn.value) })
+        } else if sn.kind == "power" {
+            powers.push(PowerView { label: sn.label.clone(), mw: sn.value })
+        } else if sn.kind == "energy" {
+            if eng.has_prev && dt_ns > 0 {
+                if eng.prev_energy.get_view(sn.label) is .Some(prev_uj) {
+                    let d_uj = if sn.value >= prev_uj {
+                        sn.value - prev_uj
+                    } else if sn.wrap > prev_uj {
+                        sn.value + (sn.wrap - prev_uj)
+                    } else {
+                        0u64
+                    }
+                    // microjoules per nanosecond x 1e6 is milliwatts
+                    let mw = (d_uj.to_f64() * 1_000_000.0 / dt_ns.to_f64()).to_u64()
+                    if mw > 0 { powers.push(PowerView { label: energy_zone_label(sn.label), mw }) }
+                }
+            }
+            next_energy.insert(sn.label.clone(), sn.value)
+        }
+    }
+
+    // Pressure, memory makeup and paging
+    let pressure = PressureView {
+        has_psi: vit.has_psi
+        cpu_some: vit.psi_cpu_some10.to_f32() / 100.0
+        mem_some: vit.psi_mem_some10.to_f32() / 100.0
+        mem_full: vit.psi_mem_full10.to_f32() / 100.0
+        io_some: vit.psi_io_some10.to_f32() / 100.0
+        io_full: vit.psi_io_full10.to_f32() / 100.0
+        cpu_some60: vit.psi_cpu_some60.to_f32() / 100.0
+        mem_some60: vit.psi_mem_some60.to_f32() / 100.0
+        io_some60: vit.psi_io_some60.to_f32() / 100.0
+        mem_level: vit.mem_pressure_level
+    }
+    let mem_parts = vit.mem_apps + vit.mem_shared + vit.mem_cache + vit.mem_kernel + vit.mem_wired + vit.mem_compressed + vit.mem_free
+    let mem = MemMakeup {
+        available: vit.has_mem_makeup
+        apps: vit.mem_apps
+        shared: vit.mem_shared
+        cache: vit.mem_cache
+        kernel: vit.mem_kernel
+        wired: vit.mem_wired
+        compressed: vit.mem_compressed
+        other: sat_sub(raw.header.mem_total_bytes, mem_parts)
+        free: vit.mem_free
+        dirty: vit.mem_dirty
+        compressed_orig: vit.compressed_orig
+    }
+    let swap_in_bps: u64 = 0
+    let swap_out_bps: u64 = 0
+    let major_faults_ps: u64 = 0
+    let cpu_throttle_recent: u64 = 0
+    if eng.has_prev && dt_ns > 0 {
+        if vit.has_paging && eng.prev_vitals.has_paging {
+            swap_in_bps = rate_bps(sat_sub(vit.swap_in_bytes, eng.prev_vitals.swap_in_bytes), dt_ns)
+            swap_out_bps = rate_bps(sat_sub(vit.swap_out_bytes, eng.prev_vitals.swap_out_bytes), dt_ns)
+            major_faults_ps = rate_per_sec(sat_sub(vit.major_faults, eng.prev_vitals.major_faults), dt_ns)
+        }
+        if vit.has_throttle && eng.prev_vitals.has_throttle {
+            cpu_throttle_recent = sat_sub(vit.cpu_throttle_count, eng.prev_vitals.cpu_throttle_count)
+        }
+    }
+    if vit.has_oom && !eng.has_prev { eng.oom_base = vit.oom_kills }
+    let oom_kills_session = if vit.has_oom { sat_sub(vit.oom_kills, eng.oom_base) } else { 0u64 }
+
+    // Which process is listening on which port
+    let ports_by_pid: Map<i32, Vec<u32>> = Map.new()
+    let exposed_pids: Set<i32> = Set.new()
+    for i in 0..raw.ports.len() {
+        let pt = raw.ports[i]
+        let list = ports_by_pid.remove(pt.pid) ?? []
+        if !list.contains(pt.port) { list.push(pt.port) }
+        ports_by_pid.insert(pt.pid, move list)
+        if pt.scope == "*" || pt.scope == "i" { let _ = exposed_pids.insert(pt.pid) }
+    }
+
     // Processes
     let next_proc_ticks: Map<i32, u64> = Map.new()
+    let next_proc_io: Map<i32, PrevIo> = Map.new()
+    let next_proc_trends: Map<i32, Trend> = Map.new()
+    let next_hot: Map<i32, u64> = Map.new()
+    let zombie_count: u64 = 0
+    let thread_total: u64 = 0
+    let listening_count: u64 = 0
     let procs = Vec.with_capacity<ProcItem>(raw.procs.len())
     let high_ram_count: u64 = 0
     let mem_unreadable_count: u64 = 0
@@ -538,6 +932,48 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             }
         }
         next_proc_ticks.insert(p.pid, p.cpu_ticks)
+
+        let io_read_bps: u64 = 0
+        let io_write_bps: u64 = 0
+        if p.io_known {
+            if eng.has_prev && dt_ns > 0 {
+                if eng.prev_proc_io.get_view(p.pid) is .Some(pio) {
+                    io_read_bps = rate_bps(sat_sub(p.io_read_bytes, pio.rd), dt_ns)
+                    io_write_bps = rate_bps(sat_sub(p.io_write_bytes, pio.wr), dt_ns)
+                }
+            }
+            next_proc_io.insert(p.pid, PrevIo { rd: p.io_read_bytes, wr: p.io_write_bytes })
+        }
+
+        // Only sizeable processes are worth watching for steady memory growth.
+        let grow_bytes: u64 = 0
+        let grow_secs: u64 = 0
+        if p.mem_known && p.rss_bytes >= PROC_TREND_MIN_RSS {
+            let trend = eng.proc_trends.remove(p.pid) ?? Trend {}
+            trend.push(raw.timestamp_ns, p.rss_bytes, PROC_TREND_GAP_NS, PROC_TREND_CAP)
+            let (gain, span_secs) = trend.steady_growth(PROC_TREND_MIN_POINTS, PROC_TREND_MIN_GAIN, PROC_TREND_MIN_GAIN_PCT)
+            grow_bytes = gain
+            grow_secs = span_secs
+            next_proc_trends.insert(p.pid, move trend)
+        }
+
+        // A process that never leaves a full core is either working hard or stuck in a loop.
+        let hot_secs: u64 = 0
+        if p_cpu >= HOT_CPU_PCT {
+            let since = raw.timestamp_ns
+            if eng.hot_since_ns.get_view(p.pid) is .Some(started) { since = started }
+            next_hot.insert(p.pid, since)
+            hot_secs = sat_sub(raw.timestamp_ns, since) / 1_000_000_000
+        }
+
+        if p.state == "Z" { zombie_count += 1 }
+        thread_total += p.threads.to_u64()
+        let ports: Vec<u32> = []
+        if ports_by_pid.get_view(p.pid) is .Some(plist) {
+            for j in 0..plist.len() { ports.push(plist[j]) }
+            ports.sort()
+            listening_count += 1
+        }
         let p_mem = ratio_pct(p.rss_bytes, raw.header.mem_total_bytes)
         if is_high_ram(p.rss_bytes, p_mem) { high_ram_count += 1 }
         if p.mem_known {
@@ -557,6 +993,20 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             name: p.name.clone()
             cmdline: p.cmdline.clone()
             mem_known: p.mem_known
+            threads: p.threads
+            age_secs: p.age_secs
+            nice: p.nice
+            io_known: p.io_known
+            io_read_bps
+            io_write_bps
+            io_read_total: p.io_read_bytes
+            io_write_total: p.io_write_bytes
+            swap_bytes: p.swap_bytes
+            ports: move ports
+            ports_exposed: exposed_pids.contains(p.pid)
+            grow_bytes
+            grow_secs
+            hot_secs
         })
     }
     let mem_unattributed_bytes = sat_sub(raw.header.mem_used_bytes, mem_attributed_bytes)
@@ -576,8 +1026,15 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
     eng.prev_cores = raw.cores.clone()
     eng.prev_nets = move next_nets
     eng.prev_proc_ticks = move next_proc_ticks
+    eng.prev_proc_io = move next_proc_io
+    eng.prev_drives = move next_drives
+    eng.prev_energy = move next_energy
+    eng.prev_vitals = raw.vitals.clone()
+    eng.proc_trends = move next_proc_trends
+    eng.disk_trends = move next_disk_trends
+    eng.hot_since_ns = move next_hot
 
-    Snapshot {
+    let snap = Snapshot {
         hostname: raw.hostname.clone()
         cpu_brand: raw.cpu_brand.clone()
         os_label: raw.os_label.clone()
@@ -591,6 +1048,31 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         cpu_sys_pct
         cpu_iowait_pct
         core_pcts
+        core_mhz
+        core_kinds
+        cpu_freq_mhz
+        cpu_freq_max_mhz: clamp_u32(freq_max_mhz)
+        cpu_governor: raw.vitals.cpu_governor.clone()
+        cpu_driver: raw.vitals.cpu_driver.clone()
+        cpu_epp: raw.vitals.cpu_epp.clone()
+        cpu_phys_cores: raw.vitals.cpu_phys_cores
+        cpu_perf_cores: raw.vitals.cpu_perf_cores
+        cpu_eff_cores: raw.vitals.cpu_eff_cores
+        cpu_throttle_recent
+        pressure
+        mem
+        has_paging: raw.vitals.has_paging
+        swap_in_bps
+        swap_out_bps
+        major_faults_ps
+        has_oom: raw.vitals.has_oom
+        oom_kills_boot: raw.vitals.oom_kills
+        oom_kills_session
+        procs_running: raw.vitals.procs_running
+        procs_blocked: raw.vitals.procs_blocked
+        zombie_count
+        thread_total
+        listening_count
         mem_total_bytes: raw.header.mem_total_bytes
         mem_used_bytes: raw.header.mem_used_bytes
         mem_cached_bytes: raw.header.mem_cached_bytes
@@ -603,14 +1085,31 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         disk_read_bps
         disk_write_bps
         disks
+        drives
         net_rx_bps
         net_tx_bps
         net_rx_total: raw.header.net_rx_bytes
         net_tx_total: raw.header.net_tx_bytes
         nets
+        net_gateway: raw.vitals.net_gateway.clone()
+        net_gateway_iface: raw.vitals.net_gateway_iface.clone()
+        net_dns: raw.vitals.net_dns.clone()
         gpus
         battery
         thermals
+        fans
+        powers
+        system: SystemInfo {
+            vendor: raw.vitals.sys_vendor.clone()
+            model: raw.vitals.sys_model.clone()
+            board: raw.vitals.sys_board.clone()
+            bios: raw.vitals.sys_bios.clone()
+            bios_date: raw.vitals.sys_bios_date.clone()
+            kernel: raw.vitals.sys_kernel.clone()
+            arch: raw.vitals.sys_arch.clone()
+            os: raw.vitals.sys_os.clone()
+            desktop: raw.vitals.sys_desktop.clone()
+        }
         procs
         proc_total_count: raw.header.proc_total_count
         high_ram_count
@@ -618,6 +1117,9 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         mem_unreadable_count
         mem_unattributed_bytes
     }
+    let found = derive_insights(snap)
+    snap.insights = move found
+    snap
 }
 
 priv fn cmp_f32(a: f32, b: f32) -> Ordering {
@@ -633,7 +1135,50 @@ priv fn matches_query(p: ProcItem, query_lower: str) -> bool {
     let cmd_l = std.text.ascii_lower_str(p.cmdline)
     if cmd_l.contains(query_lower) { return true }
     let pid_s = "${p.pid}"
-    pid_s.contains(query_lower)
+    if pid_s.contains(query_lower) { return true }
+    // ":3000" finds whoever is listening on that port.
+    for i in 0..p.ports.len() {
+        let port_s = ":${p.ports[i]}"
+        if port_s.contains(query_lower) { return true }
+    }
+    false
+}
+
+/// The row for one process, as a top-level entry or as a child under its app group.
+priv fn proc_row(p: ProcItem, group_name: str, is_child: bool) -> DisplayRow {
+    let pids: Vec<i32> = [p.pid]
+    DisplayRow {
+        row_key: "p:${p.pid}"
+        group_name: group_name.clone()
+        name: p.name.clone()
+        subtitle: p.cmdline.clone()
+        pid_label: "${p.pid}"
+        user: p.user.clone()
+        state: p.state.clone()
+        cpu_pct: p.cpu_pct
+        rss_bytes: p.rss_bytes
+        mem_pct: p.mem_pct
+        is_high_ram: is_high_ram(p.rss_bytes, p.mem_pct)
+        is_group: false
+        is_child
+        expanded: false
+        proc_count: 1
+        target_pids: move pids
+        mem_known: p.mem_known
+        io_known: p.io_known
+        io_read_bps: p.io_read_bps
+        io_write_bps: p.io_write_bps
+        io_read_total: p.io_read_total
+        io_write_total: p.io_write_total
+        threads: p.threads.to_u64()
+        age_secs: p.age_secs
+        swap_bytes: p.swap_bytes
+        nice: p.nice
+        ports: p.ports.clone()
+        ports_exposed: p.ports_exposed
+        grow_bytes: p.grow_bytes
+        grow_secs: p.grow_secs
+    }
 }
 
 priv struct GroupAccum {
@@ -646,12 +1191,46 @@ priv struct GroupAccum {
     pids: Vec<i32> = []
     children: Vec<ProcItem> = []
     any_mem_known: bool = false
+    any_io_known: bool = false
+    io_read_bps: u64 = 0
+    io_write_bps: u64 = 0
+    io_read_total: u64 = 0
+    io_write_total: u64 = 0
+    threads: u64 = 0
+    age_secs: u64 = 0
+    swap_bytes: u64 = 0
+    ports: Vec<u32> = []
+    ports_exposed: bool = false
+    grow_bytes: u64 = 0
+    grow_secs: u64 = 0
+}
+
+/// Folds one more process into its app group's totals.
+priv fn GroupAccum.absorb(mut g: GroupAccum, p: ProcItem) {
+    if p.io_known { g.any_io_known = true }
+    g.io_read_bps += p.io_read_bps
+    g.io_write_bps += p.io_write_bps
+    g.io_read_total += p.io_read_total
+    g.io_write_total += p.io_write_total
+    g.threads += p.threads.to_u64()
+    if p.age_secs > g.age_secs { g.age_secs = p.age_secs }
+    g.swap_bytes += p.swap_bytes
+    for i in 0..p.ports.len() {
+        if !g.ports.contains(p.ports[i]) { g.ports.push(p.ports[i]) }
+    }
+    if p.ports_exposed { g.ports_exposed = true }
+    // The group reports its fastest-growing member rather than a sum that hides which one it is.
+    if p.grow_bytes > g.grow_bytes {
+        g.grow_bytes = p.grow_bytes
+        g.grow_secs = p.grow_secs
+    }
 }
 
 priv fn compare_rows(a: DisplayRow, b: DisplayRow, sort_key: SortKey, desc: bool) -> Ordering {
     let base = match sort_key {
         .Memory => a.rss_bytes.cmp(b.rss_bytes)
         .Cpu => cmp_f32(a.cpu_pct, b.cpu_pct)
+        .Disk => (a.io_read_bps + a.io_write_bps).cmp(b.io_read_bps + b.io_write_bps)
         .Name => {
             let la = std.text.ascii_lower_str(a.name)
             let lb = std.text.ascii_lower_str(b.name)
@@ -679,10 +1258,18 @@ priv fn compare_rows(a: DisplayRow, b: DisplayRow, sort_key: SortKey, desc: bool
     }
 }
 
+priv fn sorted_ports(ports: Vec<u32>) -> Vec<u32> {
+    let out = ports.clone()
+    out.sort()
+    out
+}
+
 pub struct RowFilter {
     pub query: str = ""
     pub grouped: bool = true
     pub high_ram_only: bool = false
+    /// Keep only processes listening on a TCP port.
+    pub ports_only: bool = false
     pub sort_key: SortKey = .Memory
     pub sort_desc: bool = true
     /// When above `UNATTRIBUTED_MIN_BYTES`, adds a summary row so the list reconciles with used memory.
@@ -697,7 +1284,7 @@ priv const UNATTRIBUTED_MIN_BYTES: u64 = 16 * 1024 * 1024
 /// negligible or a filter is narrowing the list to real processes.
 priv fn unattributed_row(filter: RowFilter, q_lower: str, mem_total_bytes: u64) -> Option<DisplayRow> {
     if filter.unattributed_bytes < UNATTRIBUTED_MIN_BYTES { return .None }
-    if !q_lower.is_empty() || filter.high_ram_only { return .None }
+    if !q_lower.is_empty() || filter.high_ram_only || filter.ports_only { return .None }
     let sub = if filter.unreadable_count > 0 {
         "Kernel, wired memory and ${filter.unreadable_count} processes that need root to read"
     } else {
@@ -725,6 +1312,7 @@ pub fn build_display_rows(
     let q_lower = std.text.ascii_lower_str(filter.query.trim())
     let grouped = filter.grouped
     let high_ram_only = filter.high_ram_only
+    let ports_only = filter.ports_only
     let sort_key = filter.sort_key
     let sort_desc = filter.sort_desc
 
@@ -733,28 +1321,9 @@ pub fn build_display_rows(
         for i in 0..procs.len() {
             let p = procs[i]
             if !matches_query(p, q_lower) { continue }
-            let hi = is_high_ram(p.rss_bytes, p.mem_pct)
-            if high_ram_only && !hi { continue }
-            let pids: Vec<i32> = [p.pid]
-            rows.push(DisplayRow {
-                row_key: "p:${p.pid}"
-                group_name: p.name.clone()
-                name: p.name.clone()
-                subtitle: p.cmdline.clone()
-                pid_label: "${p.pid}"
-                user: p.user.clone()
-                state: p.state.clone()
-                cpu_pct: p.cpu_pct
-                rss_bytes: p.rss_bytes
-                mem_pct: p.mem_pct
-                is_high_ram: hi
-                is_group: false
-                is_child: false
-                expanded: false
-                proc_count: 1
-                target_pids: move pids
-                mem_known: p.mem_known
-            })
+            if high_ram_only && !is_high_ram(p.rss_bytes, p.mem_pct) { continue }
+            if ports_only && p.ports.is_empty() { continue }
+            rows.push(proc_row(p, p.name, false))
         }
         if unattributed_row(filter, q_lower, mem_total_bytes) is .Some(urow) { rows.push(urow) }
         rows.sort_by { a, b => compare_rows(a, b, sort_key, sort_desc) }
@@ -774,6 +1343,7 @@ pub fn build_display_rows(
             groups[gix].pids.push(p.pid)
             groups[gix].children.push(p.clone())
             if p.mem_known { groups[gix].any_mem_known = true }
+            groups[gix].absorb(p)
         } else {
             let gix = groups.len()
             idx_by_name.insert(p.name.clone(), gix)
@@ -790,6 +1360,7 @@ pub fn build_display_rows(
                 children: move kids
                 any_mem_known: p.mem_known
             })
+            groups[gix].absorb(p)
         }
     }
 
@@ -801,6 +1372,7 @@ pub fn build_display_rows(
         let g_mem_pct = ratio_pct(g.total_rss, mem_total_bytes)
         let hi = is_high_ram(g.total_rss, g_mem_pct)
         if high_ram_only && !hi { continue }
+        if ports_only && g.ports.is_empty() { continue }
         let count = g.pids.len()
         let is_multi = count > 1
         let is_exp = is_multi && expanded_groups.contains(g.name)
@@ -835,6 +1407,19 @@ pub fn build_display_rows(
             proc_count: count
             target_pids: g.pids.clone()
             mem_known: g.any_mem_known
+            io_known: g.any_io_known
+            io_read_bps: g.io_read_bps
+            io_write_bps: g.io_write_bps
+            io_read_total: g.io_read_total
+            io_write_total: g.io_write_total
+            threads: g.threads
+            age_secs: g.age_secs
+            swap_bytes: g.swap_bytes
+            nice: if g.children.is_empty() { 0i32 } else { g.children[0].nice }
+            ports: sorted_ports(g.ports)
+            ports_exposed: g.ports_exposed
+            grow_bytes: g.grow_bytes
+            grow_secs: g.grow_secs
         })
     }
     if unattributed_row(filter, q_lower, mem_total_bytes) is .Some(urow) { top_rows.push(urow) }
@@ -849,27 +1434,7 @@ pub fn build_display_rows(
         if was_exp {
             if group_children_map.get_view(gname) is .Some(kids_v) {
                 for j in 0..kids_v.len() {
-                    let c = kids_v[j]
-                    let c_pids: Vec<i32> = [c.pid]
-                    out.push(DisplayRow {
-                        row_key: "p:${c.pid}"
-                        group_name: gname.clone()
-                        name: c.name.clone()
-                        subtitle: c.cmdline.clone()
-                        pid_label: "${c.pid}"
-                        user: c.user.clone()
-                        state: c.state.clone()
-                        cpu_pct: c.cpu_pct
-                        rss_bytes: c.rss_bytes
-                        mem_pct: c.mem_pct
-                        is_high_ram: is_high_ram(c.rss_bytes, c.mem_pct)
-                        is_group: false
-                        is_child: true
-                        expanded: false
-                        proc_count: 1
-                        target_pids: move c_pids
-                        mem_known: c.mem_known
-                    })
+                    out.push(proc_row(kids_v[j], gname, true))
                 }
             }
         }

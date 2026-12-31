@@ -41,11 +41,20 @@ pub struct RawHeader {
     pub is_root: u32 = 0
 }
 
+pub const CORE_KIND_UNKNOWN: u8 = 0
+pub const CORE_KIND_PERF: u8 = 1
+pub const CORE_KIND_EFF: u8 = 2
+
 @derive(Copy, Eq)
 pub struct RawCore {
     pub id: u32 = 0
     pub active: u64 = 0
     pub total: u64 = 0
+    /// Current and maximum clock in kHz; 0 where the OS does not publish it.
+    pub cur_khz: u64 = 0
+    pub max_khz: u64 = 0
+    /// `CORE_KIND_*`: performance or efficiency core on hybrid CPUs.
+    pub kind: u8 = 0
 }
 
 @derive(Eq)
@@ -59,6 +68,9 @@ pub struct RawDisk {
     pub label: str = ""
     pub is_system: bool = false
     pub is_readonly: bool = false
+    /// Inode capacity; both 0 on filesystems that allocate inodes on demand.
+    pub files_total: u64 = 0
+    pub files_free: u64 = 0
 }
 
 @derive(Eq)
@@ -70,6 +82,121 @@ pub struct RawNet {
     pub label: str = ""
     pub kind: str = ""
     pub ipv4: str = ""
+    /// Negotiated link rate; 0 when unknown.
+    pub speed_mbps: u64 = 0
+    /// Wi-Fi signal strength; 0 when unknown.
+    pub signal_dbm: i32 = 0
+    pub ssid: str = ""
+    pub rx_pkts: u64 = 0
+    pub tx_pkts: u64 = 0
+    pub rx_errs: u64 = 0
+    pub tx_errs: u64 = 0
+}
+
+/// A physical drive with its cumulative I/O counters.
+@derive(Eq)
+pub struct RawDrive {
+    pub name: str = ""
+    pub model: str = ""
+    pub kind: str = ""
+    pub size_bytes: u64 = 0
+    pub read_bytes: u64 = 0
+    pub write_bytes: u64 = 0
+    pub read_ops: u64 = 0
+    pub write_ops: u64 = 0
+    pub read_ms: u64 = 0
+    pub write_ms: u64 = 0
+    /// Milliseconds the drive had work in flight; 0 where the OS does not track it.
+    pub busy_ms: u64 = 0
+    pub temp_c_x10: u32 = 0
+}
+
+/// `kind` is "fan" (rpm), "power" (milliwatts) or "energy" (cumulative microjoules, wrapping at `wrap`).
+@derive(Eq)
+pub struct RawSensor {
+    pub kind: str = ""
+    pub label: str = ""
+    pub value: u64 = 0
+    pub wrap: u64 = 0
+}
+
+/// A listening TCP port. `scope` is "*" (every interface), "l" (loopback only) or "i" (one address).
+@derive(Eq)
+pub struct RawPort {
+    pub port: u32 = 0
+    pub scope: str = ""
+    pub pid: i32 = 0
+}
+
+/// One-per-machine readings. Each group has a flag because a zero is a real reading for most of them.
+@derive(Eq)
+pub struct RawVitals {
+    /// Linux pressure stall information, in hundredths of a percent of wall time.
+    pub has_psi: bool = false
+    pub psi_cpu_some10: u32 = 0
+    pub psi_cpu_some60: u32 = 0
+    pub psi_mem_some10: u32 = 0
+    pub psi_mem_some60: u32 = 0
+    pub psi_mem_full10: u32 = 0
+    pub psi_io_some10: u32 = 0
+    pub psi_io_some60: u32 = 0
+    pub psi_io_full10: u32 = 0
+    /// macOS memory pressure verdict: 1 normal, 2 warning, 4 critical, 0 unknown.
+    pub mem_pressure_level: u32 = 0
+
+    pub has_mem_makeup: bool = false
+    pub mem_apps: u64 = 0
+    pub mem_shared: u64 = 0
+    pub mem_cache: u64 = 0
+    pub mem_kernel: u64 = 0
+    pub mem_wired: u64 = 0
+    pub mem_compressed: u64 = 0
+    pub mem_free: u64 = 0
+    pub mem_dirty: u64 = 0
+    /// Size of the data held in compressed memory before it was compressed.
+    pub compressed_orig: u64 = 0
+
+    pub has_paging: bool = false
+    pub swap_in_bytes: u64 = 0
+    pub swap_out_bytes: u64 = 0
+    pub major_faults: u64 = 0
+    pub has_oom: bool = false
+    pub oom_kills: u64 = 0
+    pub procs_running: u32 = 0
+    pub procs_blocked: u32 = 0
+
+    pub cpu_governor: str = ""
+    pub cpu_driver: str = ""
+    pub cpu_epp: str = ""
+    pub cpu_phys_cores: u32 = 0
+    pub cpu_perf_cores: u32 = 0
+    pub cpu_eff_cores: u32 = 0
+    pub has_throttle: bool = false
+    pub cpu_throttle_count: u64 = 0
+
+    pub bat_health_x10: u32 = 0
+    pub bat_cycles: u32 = 0
+    pub bat_full_mwh: u32 = 0
+    pub bat_design_mwh: u32 = 0
+    pub bat_full_mah: u32 = 0
+    pub bat_design_mah: u32 = 0
+    pub bat_mins_to_full: u32 = 0
+    pub bat_charge_limit: u32 = 0
+    pub bat_power_mw: u32 = 0
+
+    pub net_gateway: str = ""
+    pub net_gateway_iface: str = ""
+    pub net_dns: str = ""
+
+    pub sys_vendor: str = ""
+    pub sys_model: str = ""
+    pub sys_board: str = ""
+    pub sys_bios: str = ""
+    pub sys_bios_date: str = ""
+    pub sys_kernel: str = ""
+    pub sys_arch: str = ""
+    pub sys_os: str = ""
+    pub sys_desktop: str = ""
 }
 
 @derive(Eq)
@@ -100,6 +227,16 @@ pub struct RawProc {
     pub cmdline: str = ""
     /// False when the OS refused to report this process's memory (another user's process, no root).
     pub mem_known: bool = true
+    /// 0 when unreadable.
+    pub threads: u32 = 0
+    pub age_secs: u64 = 0
+    pub nice: i32 = 0
+    /// Cumulative bytes this process moved to and from storage.
+    pub io_read_bytes: u64 = 0
+    pub io_write_bytes: u64 = 0
+    /// False when the OS refused to report this process's I/O.
+    pub io_known: bool = false
+    pub swap_bytes: u64 = 0
 }
 
 pub struct RawSample {
@@ -114,6 +251,10 @@ pub struct RawSample {
     pub gpus: Vec<RawGpu> = []
     pub thermals: Vec<RawThermal> = []
     pub procs: Vec<RawProc> = []
+    pub drives: Vec<RawDrive> = []
+    pub sensors: Vec<RawSensor> = []
+    pub ports: Vec<RawPort> = []
+    pub vitals: RawVitals = RawVitals {}
 }
 
 @derive(Copy, Eq)
@@ -133,6 +274,10 @@ pub extern service XraySys {
     fn gpus(mut buf: [u8]) -> i64 = "xray_sys_gpus"
     fn thermals(mut buf: [u8]) -> i64 = "xray_sys_thermals"
     fn procs(mut buf: [u8]) -> i64 = "xray_sys_procs"
+    fn drives(mut buf: [u8]) -> i64 = "xray_sys_drives"
+    fn sensors(mut buf: [u8]) -> i64 = "xray_sys_sensors"
+    fn vitals(mut buf: [u8]) -> i64 = "xray_sys_vitals"
+    fn ports(mut buf: [u8]) -> i64 = "xray_sys_ports"
     fn kill_pid(pid: i32) -> i32 = "xray_sys_kill"
 }
 
@@ -178,10 +323,22 @@ pub fn parse_cores(text: str) -> Vec<RawCore> {
         if line.is_empty() { continue }
         let cols = line.split("\t")
         if cols.len() < 3 { continue }
+        let kind: u8 = if cols.len() < 6 {
+            CORE_KIND_UNKNOWN
+        } else if cols[5] == "P" {
+            CORE_KIND_PERF
+        } else if cols[5] == "E" {
+            CORE_KIND_EFF
+        } else {
+            CORE_KIND_UNKNOWN
+        }
         out.push(RawCore {
             id: parse_u64_or_zero(cols[0]).to_u32()
             active: parse_u64_or_zero(cols[1])
             total: parse_u64_or_zero(cols[2])
+            cur_khz: if cols.len() >= 4 { parse_u64_or_zero(cols[3]) } else { 0 }
+            max_khz: if cols.len() >= 5 { parse_u64_or_zero(cols[4]) } else { 0 }
+            kind
         })
     }
     out
@@ -206,6 +363,8 @@ pub fn parse_disks(text: str) -> Vec<RawDisk> {
             label: move lbl
             is_system: is_sys
             is_readonly: is_ro
+            files_total: if cols.len() >= 11 { parse_u64_or_zero(cols[9]) } else { 0 }
+            files_free: if cols.len() >= 11 { parse_u64_or_zero(cols[10]) } else { 0 }
         })
     }
     out
@@ -228,6 +387,13 @@ pub fn parse_nets(text: str) -> Vec<RawNet> {
             label: move lbl
             kind: move knd
             ipv4: move ip
+            speed_mbps: if cols.len() >= 8 { parse_u64_or_zero(cols[7]) } else { 0 }
+            signal_dbm: if cols.len() >= 9 { parse_i32_or_zero(cols[8]) } else { 0 }
+            ssid: if cols.len() >= 10 { cols[9].clone() } else { "" }
+            rx_pkts: if cols.len() >= 14 { parse_u64_or_zero(cols[10]) } else { 0 }
+            tx_pkts: if cols.len() >= 14 { parse_u64_or_zero(cols[11]) } else { 0 }
+            rx_errs: if cols.len() >= 14 { parse_u64_or_zero(cols[12]) } else { 0 }
+            tx_errs: if cols.len() >= 14 { parse_u64_or_zero(cols[13]) } else { 0 }
         })
     }
     out
@@ -270,6 +436,7 @@ pub fn parse_procs(text: str) -> Vec<RawProc> {
         if line.is_empty() { continue }
         let cols = line.split("\t")
         if cols.len() < 9 { continue }
+        let has_detail = cols.len() >= 17
         out.push(RawProc {
             pid: parse_i32_or_zero(cols[0])
             ppid: parse_i32_or_zero(cols[1])
@@ -281,9 +448,163 @@ pub fn parse_procs(text: str) -> Vec<RawProc> {
             name: cols[7].clone()
             cmdline: cols[8].clone()
             mem_known: cols.len() < 10 || cols[9] != "0"
+            threads: if has_detail { parse_u64_or_zero(cols[10]).to_u32() } else { 0 }
+            age_secs: if has_detail { parse_u64_or_zero(cols[11]) } else { 0 }
+            nice: if has_detail { parse_i32_or_zero(cols[12]) } else { 0 }
+            io_read_bytes: if has_detail { parse_u64_or_zero(cols[13]) } else { 0 }
+            io_write_bytes: if has_detail { parse_u64_or_zero(cols[14]) } else { 0 }
+            io_known: has_detail && cols[15] == "1"
+            swap_bytes: if has_detail { parse_u64_or_zero(cols[16]) } else { 0 }
         })
     }
     out
+}
+
+pub fn parse_drives(text: str) -> Vec<RawDrive> {
+    let out: Vec<RawDrive> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 12 { continue }
+        out.push(RawDrive {
+            name: cols[0].clone()
+            model: cols[1].trim()
+            kind: cols[2].clone()
+            size_bytes: parse_u64_or_zero(cols[3])
+            read_bytes: parse_u64_or_zero(cols[4])
+            write_bytes: parse_u64_or_zero(cols[5])
+            read_ops: parse_u64_or_zero(cols[6])
+            write_ops: parse_u64_or_zero(cols[7])
+            read_ms: parse_u64_or_zero(cols[8])
+            write_ms: parse_u64_or_zero(cols[9])
+            busy_ms: parse_u64_or_zero(cols[10])
+            temp_c_x10: parse_u64_or_zero(cols[11]).to_u32()
+        })
+    }
+    out
+}
+
+pub fn parse_sensors(text: str) -> Vec<RawSensor> {
+    let out: Vec<RawSensor> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 3 { continue }
+        out.push(RawSensor {
+            kind: cols[0].clone()
+            label: cols[1].clone()
+            value: parse_u64_or_zero(cols[2])
+            wrap: if cols.len() >= 4 { parse_u64_or_zero(cols[3]) } else { 0 }
+        })
+    }
+    out
+}
+
+pub fn parse_ports(text: str) -> Vec<RawPort> {
+    let out: Vec<RawPort> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 3 { continue }
+        let port = parse_u64_or_zero(cols[0])
+        let pid = parse_i32_or_zero(cols[2])
+        if port == 0 || port > 65535 || pid <= 0 { continue }
+        out.push(RawPort { port: port.to_u32(), scope: cols[1].clone(), pid })
+    }
+    out
+}
+
+priv fn parse_u32_or_zero(s: str) -> u32 {
+    let v = parse_u64_or_zero(s)
+    if v > 4_000_000_000 { 4_000_000_000u32 } else { v.to_u32() }
+}
+
+/// Decodes `key\tvalue` lines, skipping any key this build does not know.
+pub fn parse_vitals(text: str) -> RawVitals {
+    let v = RawVitals {}
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 2 { continue }
+        let val = cols[1].clone()
+        match cols[0] {
+            "psi_cpu_some10" => {
+                v.has_psi = true
+                v.psi_cpu_some10 = parse_u32_or_zero(val)
+            }
+            "psi_cpu_some60" => v.psi_cpu_some60 = parse_u32_or_zero(val)
+            "psi_mem_some10" => {
+                v.has_psi = true
+                v.psi_mem_some10 = parse_u32_or_zero(val)
+            }
+            "psi_mem_some60" => v.psi_mem_some60 = parse_u32_or_zero(val)
+            "psi_mem_full10" => v.psi_mem_full10 = parse_u32_or_zero(val)
+            "psi_io_some10" => {
+                v.has_psi = true
+                v.psi_io_some10 = parse_u32_or_zero(val)
+            }
+            "psi_io_some60" => v.psi_io_some60 = parse_u32_or_zero(val)
+            "psi_io_full10" => v.psi_io_full10 = parse_u32_or_zero(val)
+            "mem_pressure_level" => v.mem_pressure_level = parse_u32_or_zero(val)
+            "mem_apps" => {
+                v.has_mem_makeup = true
+                v.mem_apps = parse_u64_or_zero(val)
+            }
+            "mem_shared" => v.mem_shared = parse_u64_or_zero(val)
+            "mem_cache" => v.mem_cache = parse_u64_or_zero(val)
+            "mem_kernel" => v.mem_kernel = parse_u64_or_zero(val)
+            "mem_wired" => v.mem_wired = parse_u64_or_zero(val)
+            "mem_compressed" => v.mem_compressed = parse_u64_or_zero(val)
+            "mem_free" => v.mem_free = parse_u64_or_zero(val)
+            "mem_dirty" => v.mem_dirty = parse_u64_or_zero(val)
+            "compressed_orig" => v.compressed_orig = parse_u64_or_zero(val)
+            "swap_in_bytes" => {
+                v.has_paging = true
+                v.swap_in_bytes = parse_u64_or_zero(val)
+            }
+            "swap_out_bytes" => v.swap_out_bytes = parse_u64_or_zero(val)
+            "major_faults" => v.major_faults = parse_u64_or_zero(val)
+            "oom_kills" => {
+                v.has_oom = true
+                v.oom_kills = parse_u64_or_zero(val)
+            }
+            "procs_running" => v.procs_running = parse_u32_or_zero(val)
+            "procs_blocked" => v.procs_blocked = parse_u32_or_zero(val)
+            "cpu_governor" => v.cpu_governor = val
+            "cpu_driver" => v.cpu_driver = val
+            "cpu_epp" => v.cpu_epp = val
+            "cpu_phys_cores" => v.cpu_phys_cores = parse_u32_or_zero(val)
+            "cpu_perf_cores" => v.cpu_perf_cores = parse_u32_or_zero(val)
+            "cpu_eff_cores" => v.cpu_eff_cores = parse_u32_or_zero(val)
+            "cpu_throttle_count" => {
+                v.has_throttle = true
+                v.cpu_throttle_count = parse_u64_or_zero(val)
+            }
+            "bat_health_x10" => v.bat_health_x10 = parse_u32_or_zero(val)
+            "bat_cycles" => v.bat_cycles = parse_u32_or_zero(val)
+            "bat_full_mwh" => v.bat_full_mwh = parse_u32_or_zero(val)
+            "bat_design_mwh" => v.bat_design_mwh = parse_u32_or_zero(val)
+            "bat_full_mah" => v.bat_full_mah = parse_u32_or_zero(val)
+            "bat_design_mah" => v.bat_design_mah = parse_u32_or_zero(val)
+            "bat_mins_to_full" => v.bat_mins_to_full = parse_u32_or_zero(val)
+            "bat_charge_limit" => v.bat_charge_limit = parse_u32_or_zero(val)
+            "bat_power_mw" => v.bat_power_mw = parse_u32_or_zero(val)
+            "net_gateway" => v.net_gateway = val
+            "net_gateway_iface" => v.net_gateway_iface = val
+            "net_dns" => v.net_dns = val
+            "sys_vendor" => v.sys_vendor = val
+            "sys_model" => v.sys_model = val
+            "sys_board" => v.sys_board = val
+            "sys_bios" => v.sys_bios = val
+            "sys_bios_date" => v.sys_bios_date = val
+            "sys_kernel" => v.sys_kernel = val
+            "sys_arch" => v.sys_arch = val
+            "sys_os" => v.sys_os = val
+            "sys_desktop" => v.sys_desktop = val
+            _ => {}
+        }
+    }
+    v
 }
 
 priv const OVERFLOW_CODE: i64 = -2
@@ -380,6 +701,34 @@ priv fn read_procs_text() -> str needs { XraySys } {
     ""
 }
 
+priv const PROBE_DRIVES: u8 = 0
+priv const PROBE_SENSORS: u8 = 1
+priv const PROBE_VITALS: u8 = 2
+priv const PROBE_PORTS: u8 = 3
+
+/// Reads one of the newer text probes, growing the buffer until the C side stops reporting overflow.
+priv fn read_probe_text(which: u8) -> str needs { XraySys } {
+    let cap: u64 = 16384
+    while cap <= MAX_BUF_CAP {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let n = if which == PROBE_DRIVES {
+            XraySys.drives(mut buf.items.slice_mut(0, cap))
+        } else if which == PROBE_SENSORS {
+            XraySys.sensors(mut buf.items.slice_mut(0, cap))
+        } else if which == PROBE_VITALS {
+            XraySys.vitals(mut buf.items.slice_mut(0, cap))
+        } else {
+            XraySys.ports(mut buf.items.slice_mut(0, cap))
+        }
+        if n == OVERFLOW_CODE {
+            cap = cap * 2
+        } else {
+            return bytes_to_str(buf, n)
+        }
+    }
+    ""
+}
+
 pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
     fn sample() -> RawSample {
         let hdr = RawHeader {}
@@ -393,6 +742,10 @@ pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
         let gpus = parse_gpus(read_gpus_text())
         let thermals = parse_thermals(read_thermals_text())
         let procs = parse_procs(read_procs_text())
+        let drives = parse_drives(read_probe_text(PROBE_DRIVES))
+        let sensors = parse_sensors(read_probe_text(PROBE_SENSORS))
+        let vitals = parse_vitals(read_probe_text(PROBE_VITALS))
+        let ports = parse_ports(read_probe_text(PROBE_PORTS))
 
         RawSample {
             timestamp_ns: std.perf.now_ns()
@@ -406,6 +759,10 @@ pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
             gpus
             thermals
             procs
+            drives
+            sensors
+            ports
+            vitals
         }
     }
 

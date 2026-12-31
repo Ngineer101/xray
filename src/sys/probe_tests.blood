@@ -60,3 +60,49 @@ test "parse_procs reads the memory-known flag and treats a missing column as kno
     assert procs[1].mem_known
     assert procs[2].mem_known
 }
+
+test "parsers read the detail columns and stay compatible with rows that lack them" {
+    let cores = parse_cores("0\t10\t100\t3400000\t4800000\tP\n1\t10\t100\t1200000\t4800000\tE\n2\t5\t50\n")
+    assert cores[0].cur_khz == 3_400_000 && cores[0].max_khz == 4_800_000 && cores[0].kind == CORE_KIND_PERF
+    assert cores[1].kind == CORE_KIND_EFF
+    assert cores[2].cur_khz == 0 && cores[2].kind == CORE_KIND_UNKNOWN
+
+    let nets = parse_nets("wlan0\t1000\t2000\t1\tWi-Fi\twifi\t10.0.0.5\t866\t-61\tHome 5G\t900\t400\t3\t1\n")
+    assert nets[0].speed_mbps == 866 && nets[0].signal_dbm == -61 && nets[0].ssid == "Home 5G"
+    assert nets[0].rx_pkts == 900 && nets[0].tx_pkts == 400 && nets[0].rx_errs == 3 && nets[0].tx_errs == 1
+
+    let procs = parse_procs("4242\t1\t1000\t134217728\t512\tS\talice\tfirefox\t/usr/bin/firefox\t1\t87\t3600\t-5\t1000\t2000\t1\t4096\n")
+    assert procs[0].threads == 87 && procs[0].age_secs == 3600 && procs[0].nice == -5
+    assert procs[0].io_read_bytes == 1000 && procs[0].io_write_bytes == 2000 && procs[0].io_known
+    assert procs[0].swap_bytes == 4096
+}
+
+test "parse_drives, parse_sensors and parse_ports decode their rows and drop malformed ones" {
+    let drives = parse_drives("nvme0n1\tSamsung SSD 990 PRO  \tNVMe\t1000204886016\t100\t200\t3\t4\t5\t6\t7\t418\nbroken\trow\n")
+    assert drives.len() == 1
+    assert drives[0].name == "nvme0n1" && drives[0].model == "Samsung SSD 990 PRO" && drives[0].kind == "NVMe"
+    assert drives[0].size_bytes == 1_000_204_886_016 && drives[0].busy_ms == 7 && drives[0].temp_c_x10 == 418
+
+    let sensors = parse_sensors("fan\tCPU fan\t1840\npower\tGPU\t9915\nenergy\tpackage-0\t123456\t262143328850\n")
+    assert sensors.len() == 3
+    assert sensors[0].kind == "fan" && sensors[0].value == 1840
+    assert sensors[2].kind == "energy" && sensors[2].wrap == 262_143_328_850
+
+    // Port 0, ports past 65535 and rows without an owner are not listeners anyone can act on.
+    let ports = parse_ports("3000\t*\t1001\n5432\tl\t77\n0\t*\t5\n70000\t*\t5\n22\t*\t0\n")
+    assert ports.len() == 2
+    assert ports[0].port == 3000 && ports[0].scope == "*" && ports[0].pid == 1001
+    assert ports[1].port == 5432 && ports[1].scope == "l"
+}
+
+test "parse_vitals sets a capability flag only for what the OS actually reported" {
+    let v = parse_vitals("psi_mem_some10\t1250\npsi_mem_full10\t300\nmem_apps\t1024\nmem_cache\t2048\noom_kills\t3\ncpu_governor\tpowersave\nsys_model\tLaptop 13\nfuture_key\t9\n")
+    assert v.has_psi && v.psi_mem_some10 == 1250 && v.psi_mem_full10 == 300
+    assert v.has_mem_makeup && v.mem_apps == 1024 && v.mem_cache == 2048
+    assert v.has_oom && v.oom_kills == 3
+    assert v.cpu_governor == "powersave" && v.sys_model == "Laptop 13"
+    assert !v.has_paging && !v.has_throttle
+
+    let none = parse_vitals("")
+    assert !none.has_psi && !none.has_mem_makeup && !none.has_oom
+}

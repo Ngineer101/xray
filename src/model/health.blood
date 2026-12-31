@@ -1,0 +1,467 @@
+namespace xray.model
+
+// Trend tracking and the insights engine: turns raw readings into the few findings a person
+// would act on. Thresholds here are deliberately conservative; a finding that fires on a healthy
+// machine teaches people to ignore the list.
+
+priv const MIB: u64 = 1024 * 1024
+priv const GIB: u64 = 1024 * 1024 * 1024
+priv const NS_PER_SEC: u64 = 1_000_000_000
+
+/// Processes below this size are not worth watching for growth.
+pub const PROC_TREND_MIN_RSS: u64 = 64 * MIB
+pub const PROC_TREND_GAP_NS: u64 = 30 * NS_PER_SEC
+pub const PROC_TREND_CAP: u64 = 12
+pub const PROC_TREND_MIN_POINTS: u64 = 7
+pub const PROC_TREND_MIN_GAIN: u64 = 128 * MIB
+pub const PROC_TREND_MIN_GAIN_PCT: u64 = 15
+
+pub const DISK_TREND_GAP_NS: u64 = 30 * NS_PER_SEC
+pub const DISK_TREND_CAP: u64 = 20
+pub const DISK_TREND_MIN_POINTS: u64 = 6
+pub const DISK_TREND_MIN_GAIN: u64 = 512 * MIB
+/// A fill rate measured over minutes says nothing about next week, so forecasts stop at a day.
+pub const DISK_ETA_HORIZON_SECS: u64 = 24 * 3600
+
+/// One core is 100%; this is "has the core to itself".
+pub const HOT_CPU_PCT: f32 = 90.0
+priv const HOT_REPORT_SECS: u64 = 300
+
+priv const TEMP_WARN_X10: u32 = 900
+priv const TEMP_CRIT_X10: u32 = 980
+
+@derive(Copy)
+pub struct TrendPoint {
+    pub ts_ns: u64 = 0
+    pub val: u64 = 0
+}
+
+/// A short, slowly sampled history of one quantity.
+pub struct Trend {
+    pub points: Vec<TrendPoint> = []
+}
+
+/// Records `val` unless the last point is newer than `min_gap_ns`, keeping at most `cap` points.
+pub fn Trend.push(mut t: Trend, ts_ns: u64, val: u64, min_gap_ns: u64, cap: u64) {
+    let n = t.points.len()
+    if n > 0 {
+        let last = t.points[n - 1]
+        if ts_ns < last.ts_ns + min_gap_ns { return }
+    }
+    if cap > 0 && n >= cap {
+        let kept = Vec.with_capacity<TrendPoint>(cap)
+        for i in 1..n { kept.push(t.points[i]) }
+        t.points = move kept
+    }
+    t.points.push(TrendPoint { ts_ns, val })
+}
+
+/// `(gain, seconds)` when the series has climbed steadily across the window and is still at its
+/// high, otherwise `(0, 0)`. Steady means at least three steps in four went up or held; a single
+/// jump or a sawtooth does not qualify. The gain must exceed both `min_gain` and `min_gain_pct`
+/// percent of the starting value.
+pub fn Trend.steady_growth(t: Trend, min_points: u64, min_gain: u64, min_gain_pct: u64) -> (u64, u64) {
+    let n = t.points.len()
+    if n < 2 || n < min_points { return (0, 0) }
+    let first = t.points[0]
+    let last = t.points[n - 1]
+    if last.val <= first.val || last.ts_ns <= first.ts_ns { return (0, 0) }
+    let gain = last.val - first.val
+    if gain < min_gain { return (0, 0) }
+    if gain.to_f64() * 100.0 < first.val.to_f64() * min_gain_pct.to_f64() { return (0, 0) }
+    let rises: u64 = 0
+    let peak: u64 = 0
+    for i in 0..n {
+        if t.points[i].val > peak { peak = t.points[i].val }
+        if i > 0 && t.points[i].val >= t.points[i - 1].val { rises += 1 }
+    }
+    if rises * 4 < (n - 1) * 3 { return (0, 0) }
+    // Fallen back from its high: whatever grew has been released.
+    if last.val.to_f64() < peak.to_f64() * 0.98 { return (0, 0) }
+    // A step that happened once and then sat flat is a load, not a climb.
+    let mid = t.points[n / 2]
+    if mid.val <= first.val || last.val <= mid.val { return (0, 0) }
+    (gain, (last.ts_ns - first.ts_ns) / NS_PER_SEC)
+}
+
+/// Friendly name for a RAPL energy zone.
+pub fn energy_zone_label(zone: str) -> str {
+    if zone.starts_with("package") {
+        "CPU package"
+    } else if zone == "psys" {
+        "Whole platform"
+    } else if zone == "dram" {
+        "Memory"
+    } else {
+        zone.clone()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Info
+    Warn
+    Critical
+}
+
+pub fn Severity.rank(s: Severity) -> u32 {
+    match s {
+        .Info => 0u32
+        .Warn => 1u32
+        .Critical => 2u32
+    }
+}
+
+/// One finding, phrased for a person: what is wrong, the evidence, and where to look.
+pub struct Insight {
+    /// Stable identity, so a dismissed finding stays dismissed until it changes.
+    pub key: str = ""
+    pub severity: Severity = .Info
+    pub title: str = ""
+    pub detail: str = ""
+    /// App to jump to in the process list, or "".
+    pub focus_proc: str = ""
+    /// True when the Hardware tab holds the supporting detail.
+    pub open_hardware: bool = false
+    priv order: u64 = 0
+}
+
+/// Combined figures for every process sharing an executable name.
+priv struct AppTotal {
+    name: str = ""
+    rss: u64 = 0
+    cpu: f32 = 0.0
+    io_bps: u64 = 0
+    write_bps: u64 = 0
+}
+
+priv fn app_totals(procs: Vec<ProcItem>) -> Vec<AppTotal> {
+    let idx: Map<str, u64> = Map.new()
+    let out: Vec<AppTotal> = []
+    for i in 0..procs.len() {
+        let p = procs[i]
+        let io = p.io_read_bps + p.io_write_bps
+        if idx.get_view(p.name) is .Some(ix) {
+            out[ix].rss += p.rss_bytes
+            out[ix].cpu += p.cpu_pct
+            out[ix].io_bps += io
+            out[ix].write_bps += p.io_write_bps
+        } else {
+            idx.insert(p.name.clone(), out.len())
+            out.push(AppTotal { name: p.name.clone(), rss: p.rss_bytes, cpu: p.cpu_pct, io_bps: io, write_bps: p.io_write_bps })
+        }
+    }
+    out
+}
+
+priv fn top_by_rss(apps: Vec<AppTotal>) -> Option<AppTotal> {
+    let best: u64 = 0
+    let found = false
+    for i in 0..apps.len() {
+        if !found || apps[i].rss > apps[best].rss {
+            best = i
+            found = true
+        }
+    }
+    if found { .Some(apps[best].clone()) } else { .None }
+}
+
+priv fn top_by_cpu(apps: Vec<AppTotal>) -> Option<AppTotal> {
+    let best: u64 = 0
+    let found = false
+    for i in 0..apps.len() {
+        if !found || apps[i].cpu > apps[best].cpu {
+            best = i
+            found = true
+        }
+    }
+    if found { .Some(apps[best].clone()) } else { .None }
+}
+
+priv fn top_by_io(apps: Vec<AppTotal>) -> Option<AppTotal> {
+    let best: u64 = 0
+    let found = false
+    for i in 0..apps.len() {
+        if apps[i].io_bps == 0 { continue }
+        if !found || apps[i].io_bps > apps[best].io_bps {
+            best = i
+            found = true
+        }
+    }
+    if found { .Some(apps[best].clone()) } else { .None }
+}
+
+priv fn top_writer(apps: Vec<AppTotal>) -> Option<AppTotal> {
+    let best: u64 = 0
+    let found = false
+    for i in 0..apps.len() {
+        if apps[i].write_bps == 0 { continue }
+        if !found || apps[i].write_bps > apps[best].write_bps {
+            best = i
+            found = true
+        }
+    }
+    if found { .Some(apps[best].clone()) } else { .None }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { one.clone() } else { many.clone() }
+}
+
+priv fn note(mut out: Vec<Insight>, key: str, severity: Severity, title: str, detail: str, focus_proc: str, open_hardware: bool) {
+    let order = out.len()
+    out.push(Insight {
+        key: key.clone()
+        severity
+        title: title.clone()
+        detail: detail.clone()
+        focus_proc: focus_proc.clone()
+        open_hardware
+        order
+    })
+}
+
+priv fn memory_insights(snap: Snapshot, apps: Vec<AppTotal>, mut out: Vec<Insight>) {
+    let pr = snap.pressure
+    let top = top_by_rss(apps)
+    let holder = if top is .Some(t) {
+        "${t.name} holds ${format_bytes(t.rss)} (${format_pct_int(ratio_pct(t.rss, snap.mem_total_bytes))})."
+    } else {
+        ""
+    }
+    let focus = if top is .Some(t) { t.name.clone() } else { "" }
+
+    let exhausted = (pr.has_psi && pr.mem_full >= 5.0) || pr.mem_level >= 4
+    let pressed = (pr.has_psi && pr.mem_some >= 10.0 && pr.mem_some60 >= 5.0) || pr.mem_level >= 2
+    if exhausted {
+        let why = if pr.has_psi {
+            "Everything stalled ${format_pct(pr.mem_full)} of the last 10 seconds waiting for memory."
+        } else {
+            "macOS reports critical memory pressure."
+        }
+        note(mut out, "mem:crit", .Critical, "Memory is exhausted", "${why} ${holder}", focus, false)
+    } else if pressed {
+        let why = if pr.has_psi {
+            "Work stalled ${format_pct(pr.mem_some)} of the last 10 seconds waiting for memory."
+        } else {
+            "macOS reports memory pressure."
+        }
+        note(mut out, "mem:warn", .Warn, "Memory is under pressure", "${why} ${holder}", focus, false)
+    } else if snap.mem_pct >= 92.0 {
+        let left = format_bytes(snap.mem_available_bytes)
+        note(mut out, "mem:full", .Warn, "Memory is nearly full", "Only ${left} is still available. ${holder}", focus, false)
+    }
+
+    if snap.swap_in_bps >= 8 * MIB {
+        let rate = format_rate(snap.swap_in_bps)
+        note(mut out, "swap", .Warn, "Swapping heavily", "Reading ${rate} back from swap; anything that touches that memory waits for it.", focus, true)
+    }
+
+    if snap.has_oom && snap.oom_kills_session > 0 {
+        let n = snap.oom_kills_session
+        let detail = "${n} ${plural(n, "process was", "processes were")} killed since xray started (${snap.oom_kills_boot} since boot). An app that vanished was the victim."
+        note(mut out, "oom:${snap.oom_kills_boot}", .Warn, "The kernel killed a process to free memory", detail, "", false)
+    } else if snap.has_oom && snap.oom_kills_boot > 0 {
+        let n = snap.oom_kills_boot
+        let detail = "The kernel ended ${n} ${plural(n, "process", "processes")} since boot because memory ran out. That is why an app may have vanished."
+        note(mut out, "oom:${n}", .Info, "Memory ran out earlier this uptime", detail, "", false)
+    }
+
+    // Steady growth is only worth raising for the fastest climber.
+    let best: u64 = 0
+    let found = false
+    for i in 0..snap.procs.len() {
+        if snap.procs[i].grow_bytes == 0 { continue }
+        if !found || snap.procs[i].grow_bytes > snap.procs[best].grow_bytes {
+            best = i
+            found = true
+        }
+    }
+    if found {
+        let p = snap.procs[best]
+        let detail = "PID ${p.pid} gained ${format_bytes(p.grow_bytes)} over the last ${format_span(p.grow_secs)} and is now at ${format_bytes(p.rss_bytes)}. Steady growth like this is how a leak looks."
+        note(mut out, "grow:${p.pid}", .Info, "${p.name} keeps growing", detail, p.name, false)
+    }
+}
+
+priv fn cpu_insights(snap: Snapshot, apps: Vec<AppTotal>, mut out: Vec<Insight>) {
+    let pr = snap.pressure
+    let threads = if snap.cpu_count == 0 { 1u32 } else { snap.cpu_count }
+    let queued = if pr.has_psi {
+        pr.cpu_some60 >= 30.0 && snap.cpu_total_pct >= 85.0
+    } else {
+        snap.load_1m_x100 >= threads * 150 && snap.cpu_total_pct >= 85.0
+    }
+    if queued {
+        let top = top_by_cpu(apps)
+        let who = if top is .Some(t) { " ${t.name} is using ${format_pct_int_wide(t.cpu)} of a core." } else { "" }
+        let focus = if top is .Some(t) { t.name.clone() } else { "" }
+        let detail = "Load is ${format_load(snap.load_1m_x100)} on ${threads} threads, so tasks are queuing for a core.${who}"
+        note(mut out, "cpu", .Warn, "CPU is saturated", detail, focus, false)
+    }
+
+    let best: u64 = 0
+    let found = false
+    for i in 0..snap.procs.len() {
+        if snap.procs[i].hot_secs < HOT_REPORT_SECS { continue }
+        if !found || snap.procs[i].hot_secs > snap.procs[best].hot_secs {
+            best = i
+            found = true
+        }
+    }
+    if found {
+        let p = snap.procs[best]
+        let detail = "PID ${p.pid} is at ${format_pct_int_wide(p.cpu_pct)} of a core. Normal for a build or a render; a stuck loop if you were not expecting it."
+        note(mut out, "hot:${p.pid}", .Info, "${p.name} has held a full core for ${format_span(p.hot_secs)}", detail, p.name, false)
+    }
+}
+
+priv fn thermal_insights(snap: Snapshot, mut out: Vec<Insight>) {
+    if !snap.thermals.is_empty() {
+        let t = snap.thermals[0]
+        let detail = "${t.label} is at ${format_temp(t.temp_c_x10)} (peak ${format_temp(t.peak_c_x10)} this session)."
+        if t.temp_c_x10 >= TEMP_CRIT_X10 {
+            note(mut out, "temp:crit", .Critical, "Running very hot", "${detail} Hardware protects itself at this point by slowing down or shutting off.", "", true)
+        } else if t.temp_c_x10 >= TEMP_WARN_X10 {
+            note(mut out, "temp:warn", .Warn, "Running hot", "${detail} Check airflow, or see what is loading the CPU.", "", true)
+        }
+    }
+    if snap.cpu_throttle_recent > 0 {
+        let n = snap.cpu_throttle_recent
+        let detail = "${n} thermal throttle ${plural(n, "event", "events")} in the last few seconds. The CPU is running slower than it could until it cools."
+        note(mut out, "throttle", .Warn, "CPU is being slowed to cool down", detail, "", true)
+    }
+}
+
+priv fn storage_insights(snap: Snapshot, apps: Vec<AppTotal>, mut out: Vec<Insight>) {
+    for i in 0..snap.disks.len() {
+        let d = snap.disks[i]
+        if d.is_readonly || (d.is_system && d.mount != "/") { continue }
+        let name = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
+        let room = "${format_bytes(d.avail_bytes)} free of ${format_bytes(d.total_bytes)}."
+        if d.eta_full_secs > 0 {
+            let writer = top_writer(apps)
+            let who = if writer is .Some(w) { " ${w.name} is writing ${format_rate(w.write_bps)}." } else { "" }
+            let focus = if writer is .Some(w) { w.name.clone() } else { "" }
+            let sev: Severity = if d.eta_full_secs < 900 { .Critical } else { .Warn }
+            let detail = "Filling at ${format_rate(d.fill_bps)} with ${format_bytes(d.avail_bytes)} left.${who}"
+            note(mut out, "disk-eta:${d.mount}", sev, "${name} will be full in about ${format_span(d.eta_full_secs)}", detail, focus, false)
+        } else if d.used_pct >= 95.0 || (d.total_bytes >= 8 * GIB && d.avail_bytes < GIB) {
+            note(mut out, "disk-crit:${d.mount}", .Critical, "${name} is almost full", room, "", true)
+        } else if d.used_pct >= 90.0 {
+            note(mut out, "disk-warn:${d.mount}", .Warn, "${name} is ${format_pct_int(d.used_pct)} full", room, "", true)
+        }
+        if d.inode_pct >= 90.0 {
+            let detail = "${format_pct_int(d.inode_pct)} of its file slots (inodes) are taken. Creating files will fail even though space remains."
+            note(mut out, "inode:${d.mount}", .Warn, "${name} is running out of file slots", detail, "", true)
+        }
+    }
+
+    let pr = snap.pressure
+    if pr.has_psi && pr.io_full >= 25.0 && pr.io_some60 >= 15.0 {
+        let top = top_by_io(apps)
+        let who = if top is .Some(t) { " ${t.name} is moving ${format_rate(t.io_bps)}." } else { "" }
+        let focus = if top is .Some(t) { t.name.clone() } else { "" }
+        let detail = "Everything stalled ${format_pct(pr.io_full)} of the last 10 seconds waiting on disk.${who}"
+        note(mut out, "io", .Warn, "Storage is the bottleneck", detail, focus, false)
+    }
+}
+
+priv fn battery_insights(snap: Snapshot, mut out: Vec<Insight>) {
+    let b = snap.battery
+    if !b.present { return }
+    let pct = b.pct_x10 / 10
+    if b.state == 2 && pct < 10 {
+        let left = format_mins(b.mins_left)
+        let detail = if left.is_empty() { "Plug in soon." } else { "About ${left} at the current draw." }
+        note(mut out, "bat-low", .Warn, "Battery at ${pct}%", detail, "", true)
+    }
+    if b.health_x10 > 0 && b.health_x10 < 800 {
+        let cycles = if b.cycles > 0 { "After ${b.cycles} charge cycles it" } else { "It" }
+        let detail = "${cycles} runs for noticeably less time than when new."
+        let sev: Severity = if b.health_x10 < 600 { .Warn } else { .Info }
+        note(mut out, "bat-health", sev, "Battery holds ${b.health_x10 / 10}% of its original capacity", detail, "", true)
+    }
+}
+
+priv fn network_insights(snap: Snapshot, mut out: Vec<Insight>) {
+    let primary = primary_net_iface(snap.nets)
+    for i in 0..snap.nets.len() {
+        let n = snap.nets[i]
+        let name = if n.label.is_empty() || n.label == n.iface { n.iface.clone() } else { "${n.label} (${n.iface})" }
+        if n.errs_recent >= 20 && n.err_pct >= 1.0 {
+            let detail = "${n.errs_recent} errors in the last few seconds, ${format_pct(n.err_pct)} of its traffic. Check the cable, the port or the signal."
+            note(mut out, "net-err:${n.iface}", .Warn, "${name} is losing packets", detail, "", true)
+        }
+        if n.iface == primary && n.kind == "wifi" && n.signal_dbm != 0 && n.signal_dbm <= -78 {
+            let net = if n.ssid.is_empty() { "The connection" } else { n.ssid.clone() }
+            let detail = "${net} is at ${n.signal_dbm} dBm. Expect slow or unstable transfers until you are closer to the access point."
+            note(mut out, "wifi", .Info, "Wi-Fi signal is weak", detail, "", true)
+        }
+    }
+}
+
+priv fn process_insights(snap: Snapshot, mut out: Vec<Insight>) {
+    if snap.zombie_count >= 5 {
+        let detail = "Finished processes whose parent never collected them. They hold no memory, but each keeps a process slot until the parent exits."
+        note(mut out, "zombie", .Info, "${snap.zombie_count} zombie processes", detail, "", false)
+    }
+
+    // Ports reachable from other machines: fine for a server, a surprise for a dev tool.
+    let listed = ""
+    let key = "ports"
+    let count: u64 = 0
+    let first_name = ""
+    for i in 0..snap.procs.len() {
+        let p = snap.procs[i]
+        if !p.ports_exposed || p.ports.is_empty() { continue }
+        for j in 0..p.ports.len() {
+            count += 1
+            key.push(":${p.ports[j]}")
+            if count <= 4 {
+                if !listed.is_empty() { listed.push(", ") }
+                listed.push(":${p.ports[j]} ${p.name}")
+            }
+        }
+        if first_name.is_empty() { first_name = p.name.clone() }
+    }
+    if count > 0 {
+        let more = if count > 4 { " and ${count - 4} more" } else { "" }
+        let title = "${count} ${plural(count, "port accepts", "ports accept")} connections from other machines"
+        let detail = "${listed}${more}. Expected for a server; worth a look if it is a dev tool you meant to keep local."
+        note(mut out, key, .Info, title, detail, first_name, false)
+    }
+}
+
+/// Everything about this snapshot a person should know, most severe first.
+pub fn derive_insights(snap: Snapshot) -> Vec<Insight> {
+    let out: Vec<Insight> = []
+    let apps = app_totals(snap.procs)
+    memory_insights(snap, apps, mut out)
+    cpu_insights(snap, apps, mut out)
+    thermal_insights(snap, mut out)
+    storage_insights(snap, apps, mut out)
+    battery_insights(snap, mut out)
+    network_insights(snap, mut out)
+    process_insights(snap, mut out)
+    out.sort_by { a, b =>
+        let ra = a.severity.rank()
+        let rb = b.severity.rank()
+        if ra != rb { rb.cmp(ra) } else { a.order.cmp(b.order) }
+    }
+    out
+}
+
+/// The worst severity present, or `.None` for a clean bill of health.
+pub fn worst_severity(insights: Vec<Insight>) -> Option<Severity> {
+    let worst: Option<Severity> = .None
+    for i in 0..insights.len() {
+        let s = insights[i].severity
+        if worst is .Some(w) {
+            if s.rank() > w.rank() { worst = .Some(s) }
+        } else {
+            worst = .Some(s)
+        }
+    }
+    worst
+}

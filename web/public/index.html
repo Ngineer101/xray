@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>xray — Minimalist Resource Monitor for macOS &amp; Linux</title>
-  <meta name="description" content="A calm, minimalist desktop monitor for macOS and Linux. Track CPU, memory, disk, network, GPU, battery, and thermals in one place — and stop runaway apps cleanly." />
+  <meta name="description" content="A calm desktop monitor for macOS and Linux that tells you what is wrong in plain words. CPU, memory, disk, network, GPU, battery, fans, and thermals in one place — and stop runaway apps cleanly." />
   <meta property="og:title" content="xray — Minimalist Resource Monitor for macOS &amp; Linux" />
   <meta property="og:description" content="See every system resource at a glance and stop runaway RAM hogs cleanly. Native desktop monitor for macOS and Linux." />
   <meta property="og:image" content="https://xray.minimalizt.dev/screenshots/overview.png" />
@@ -387,7 +387,7 @@
         <article class="bento-card span-5 reveal">
           <div class="bento-copy">
             <h3>Every sensor, one click away</h3>
-            <p>Switch to Hardware to check per-core CPU load, drive space, active network interfaces, GPU usage, battery health, and temperatures.</p>
+            <p>Switch to Hardware for per-core load and clock speed, what your memory is made of, drive temperature and response time, Wi-Fi signal, battery wear, fan speeds, and power draw.</p>
           </div>
           <div class="bento-visual">
             <div class="sensor-pills tnum">
@@ -413,6 +413,36 @@
             <div class="cmp-row">
               <div class="cmp-label"><span style="color:var(--ink-secondary);">Typical browser-based monitor</span><span style="color:var(--ink-muted);"><span data-count="180">180</span>+ MB</span></div>
               <div class="cmp-track"><div class="cmp-fill-electron"></div></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Wide 5: Findings -->
+        <article class="bento-card span-7 reveal">
+          <div class="bento-copy">
+            <h3>It tells you what's wrong</h3>
+            <p>xray reads the numbers for you. When memory runs short, a disk is about to fill, an app keeps growing, or the CPU is being slowed to cool down, it says so in a sentence, names the app responsible, and takes you to it. When nothing is wrong, it says so.</p>
+          </div>
+          <div class="bento-visual">
+            <div class="guard-list">
+              <div class="guard-row"><span>Memory is under pressure · chrome holds 9.2 GB</span><span class="guard-tag danger">Show in list</span></div>
+              <div class="guard-row"><span>/home will be full in about 40m</span><span class="guard-tag danger">Show in list</span></div>
+              <div class="guard-row"><span>node keeps growing · +400 MB in 4m</span><span class="guard-tag">Show in list</span></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Narrow 6: Disk & ports -->
+        <article class="bento-card span-5 reveal">
+          <div class="bento-copy">
+            <h3>Who is on the disk? What is on port 3000?</h3>
+            <p>Every app shows its live disk activity and the ports it listens on. Type <strong>:3000</strong> to find the owner of a port, and see at a glance which ones other machines can reach.</p>
+          </div>
+          <div class="bento-visual">
+            <div class="guard-list tnum">
+              <div class="guard-row"><span>postgres</span><span class="guard-tag">:5432 · this machine only</span></div>
+              <div class="guard-row"><span>vite</span><span class="guard-tag danger">:3000 · open to the network</span></div>
+              <div class="guard-row"><span>rsync</span><span class="guard-tag">disk 84 MB/s</span></div>
             </div>
           </div>
         </article>

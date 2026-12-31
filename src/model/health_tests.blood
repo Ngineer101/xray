@@ -1,0 +1,226 @@
+namespace xray.model
+
+priv const T_MIB: u64 = 1024 * 1024
+priv const T_GIB: u64 = 1024 * 1024 * 1024
+priv const T_SEC: u64 = 1_000_000_000
+
+priv fn quiet_sample(ts_ns: u64) -> xray.sys.RawSample {
+    xray.sys.RawSample {
+        timestamp_ns: ts_ns
+        header: xray.sys.RawHeader {
+            cpu_count: 8
+            cpu_total_user: ts_ns / T_SEC * 10
+            cpu_total_idle: ts_ns / T_SEC * 790
+            mem_total_bytes: 32 * T_GIB
+            mem_used_bytes: 8 * T_GIB
+            mem_available_bytes: 24 * T_GIB
+            clk_tck: 100
+        }
+        hostname: "devbox"
+        os_label: "Linux"
+    }
+}
+
+priv fn has_key(insights: Vec<Insight>, prefix: str) -> bool {
+    for i in 0..insights.len() {
+        if insights[i].key.starts_with(prefix) { return true }
+    }
+    false
+}
+
+test "new formatters read naturally" {
+    assert format_span(45) == "45s" && format_span(720) == "12m"
+    assert format_span(11_520) == "3h 12m" && format_span(187_200) == "2d 4h"
+    assert format_freq(3420) == "3.42 GHz" && format_freq(4005) == "4.01 GHz" && format_freq(800) == "800 MHz"
+    assert format_watts(9915) == "9.9 W" && format_watts(45_000) == "45.0 W"
+    assert format_link_speed(866) == "866 Mb/s" && format_link_speed(1000) == "1 Gb/s" && format_link_speed(2500) == "2.5 Gb/s"
+    assert format_signal_quality(-50) == "excellent" && format_signal_quality(-60) == "good"
+    assert format_signal_quality(-72) == "fair" && format_signal_quality(-85) == "weak"
+    assert format_count(7) == "7" && format_count(12_345) == "12,345" && format_count(1_002_003) == "1,002,003"
+    let ports: Vec<u32> = [3000, 5432, 8080, 9000]
+    assert format_ports(ports, 2) == ":3000 :5432 +2"
+    assert format_ports(ports, 4) == ":3000 :5432 :8080 :9000"
+}
+
+test "a trend reports steady growth and ignores a jump, a sawtooth and a released peak" {
+    let climb = Trend {}
+    for i in 0..8u64 { climb.push(i * 30 * T_SEC, (500 + i * 40) * T_MIB, 30 * T_SEC, 12) }
+    let (gain, secs) = climb.steady_growth(7, 128 * T_MIB, 15)
+    assert gain == 280 * T_MIB && secs == 210
+
+    // Samples closer together than the gap are dropped, and the window never exceeds its cap.
+    let dense = Trend {}
+    for i in 0..40u64 { dense.push(i * 10 * T_SEC, i, 30 * T_SEC, 5) }
+    assert dense.points.len() == 5
+
+    let jump = Trend {}
+    for i in 0..8u64 { jump.push(i * 30 * T_SEC, (if i == 0 { 500u64 } else { 900u64 }) * T_MIB, 30 * T_SEC, 12) }
+    let (jump_gain, _) = jump.steady_growth(7, 128 * T_MIB, 15)
+    assert jump_gain == 0
+
+    let saw = Trend {}
+    for i in 0..8u64 { saw.push(i * 30 * T_SEC, (if i % 2 == 0 { 500u64 } else { 900u64 }) * T_MIB, 30 * T_SEC, 12) }
+    let (saw_gain, _) = saw.steady_growth(7, 128 * T_MIB, 15)
+    assert saw_gain == 0
+
+    let released = Trend {}
+    for i in 0..8u64 { released.push(i * 30 * T_SEC, (if i == 7 { 700u64 } else { 500 + i * 60 }) * T_MIB, 30 * T_SEC, 12) }
+    let (rel_gain, _) = released.steady_growth(7, 128 * T_MIB, 15)
+    assert rel_gain == 0
+}
+
+test "engine turns counters into per-process disk rates, drive latency, link errors and watts" {
+    let eng = TelemetryEngine.new()
+    let s1 = quiet_sample(10 * T_SEC)
+    s1.procs = [xray.sys.RawProc { pid: 100, rss_bytes: 200 * T_MIB, name: "builder", user: "dev", threads: 12, age_secs: 60, io_read_bytes: 1000, io_write_bytes: 5000, io_known: true }]
+    s1.drives = [xray.sys.RawDrive { name: "nvme0n1", model: "Fast SSD", kind: "NVMe", read_bytes: 0, write_bytes: 0, read_ops: 100, write_ops: 100, read_ms: 50, write_ms: 50, busy_ms: 1000 }]
+    s1.nets = [xray.sys.RawNet { iface: "eth0", is_up: true, kind: "eth", rx_pkts: 1000, tx_pkts: 1000 }]
+    s1.sensors = [xray.sys.RawSensor { kind: "energy", label: "package-0", value: 1_000_000, wrap: 4_000_000 }]
+    s1.vitals = xray.sys.RawVitals { has_oom: true, oom_kills: 2, has_paging: true, swap_in_bytes: 0 }
+    let first = eng.ingest(s1)
+    // Nothing can be a rate on the first sample, and kills from before xray started are not "new".
+    assert first.procs[0].io_write_bps == 0 && first.oom_kills_session == 0 && first.oom_kills_boot == 2
+
+    let s2 = quiet_sample(12 * T_SEC)
+    s2.procs = [
+        xray.sys.RawProc { pid: 100, rss_bytes: 200 * T_MIB, name: "builder", user: "dev", threads: 12, age_secs: 62, io_read_bytes: 1000 + 4 * T_MIB, io_write_bytes: 5000 + 20 * T_MIB, io_known: true }
+        xray.sys.RawProc { pid: 200, rss_bytes: 10 * T_MIB, name: "secret", user: "root", state: "Z" }
+    ]
+    s2.drives = [xray.sys.RawDrive { name: "nvme0n1", model: "Fast SSD", kind: "NVMe", read_bytes: 4 * T_MIB, write_bytes: 20 * T_MIB, read_ops: 150, write_ops: 250, read_ms: 150, write_ms: 350, busy_ms: 2000 }]
+    s2.nets = [xray.sys.RawNet { iface: "eth0", is_up: true, kind: "eth", rx_pkts: 1900, tx_pkts: 2000, rx_errs: 90, tx_errs: 10 }]
+    s2.sensors = [xray.sys.RawSensor { kind: "energy", label: "package-0", value: 31_000_000, wrap: 4_000_000_000 }]
+    s2.vitals = xray.sys.RawVitals { has_oom: true, oom_kills: 3, has_paging: true, swap_in_bytes: 16 * T_MIB }
+    s2.ports = [xray.sys.RawPort { port: 8080, scope: "*", pid: 100 }, xray.sys.RawPort { port: 22, scope: "l", pid: 999 }]
+    let snap = eng.ingest(s2)
+
+    let p = snap.procs[0]
+    assert p.name == "builder" && p.io_known
+    assert p.io_read_bps == 2 * T_MIB && p.io_write_bps == 10 * T_MIB
+    assert p.io_write_total == 5000 + 20 * T_MIB && p.threads == 12
+    assert p.ports.len() == 1 && p.ports[0] == 8080 && p.ports_exposed
+    // The OS reported no I/O for the other process: unknown, not zero.
+    assert !snap.procs[1].io_known
+    assert snap.zombie_count == 1 && snap.thread_total == 12
+
+    let d = snap.drives[0]
+    assert d.read_bps == 2 * T_MIB && d.write_bps == 10 * T_MIB
+    assert d.has_busy && d.busy_pct == 50.0
+    // 400 ms of request time across 200 requests.
+    assert d.latency_ms == 2.0
+
+    assert snap.nets[0].errs_recent == 100 && snap.nets[0].err_pct == 5.0
+    // 30 J in 2 s.
+    assert snap.powers.len() == 1 && snap.powers[0].mw == 15_000
+    assert snap.oom_kills_session == 1 && snap.oom_kills_boot == 3
+    assert snap.swap_in_bps == 8 * T_MIB
+    assert snap.listening_count == 1
+
+    assert has_key(snap.insights, "oom:")
+    assert has_key(snap.insights, "swap")
+    assert has_key(snap.insights, "net-err:eth0")
+    assert has_key(snap.insights, "ports:8080")
+}
+
+test "a quiet machine produces no findings" {
+    let eng = TelemetryEngine.new()
+    let _ = eng.ingest(quiet_sample(10 * T_SEC))
+    let s = quiet_sample(15 * T_SEC)
+    s.disks = [xray.sys.RawDisk { mount: "/", device: "/dev/nvme0n1p2", fstype: "ext4", total_bytes: 500 * T_GIB, used_bytes: 200 * T_GIB, avail_bytes: 300 * T_GIB, files_total: 1000, files_free: 900 }]
+    s.thermals = [xray.sys.RawThermal { label: "CPU", temp_c_x10: 520 }]
+    s.procs = [xray.sys.RawProc { pid: 100, rss_bytes: 900 * T_MIB, name: "editor", user: "dev", cpu_ticks: 5 }]
+    s.vitals = xray.sys.RawVitals { has_psi: true, psi_cpu_some10: 150, psi_mem_some10: 0, has_oom: true, oom_kills: 0 }
+    let snap = eng.ingest(s)
+    assert snap.insights.is_empty()
+    assert worst_severity(snap.insights) is .None
+}
+
+test "findings name the cause and sort the most severe first" {
+    let eng = TelemetryEngine.new()
+    let _ = eng.ingest(quiet_sample(10 * T_SEC))
+    let s = quiet_sample(15 * T_SEC)
+    s.header.mem_used_bytes = 30 * T_GIB
+    s.header.mem_available_bytes = 2 * T_GIB
+    s.disks = [
+        xray.sys.RawDisk { mount: "/", device: "/dev/nvme0n1p2", fstype: "ext4", total_bytes: 500 * T_GIB, used_bytes: 490 * T_GIB, avail_bytes: 10 * T_GIB, files_total: 1000, files_free: 50 }
+        xray.sys.RawDisk { mount: "/mnt/iso", device: "/dev/loop0", fstype: "iso9660", total_bytes: 4 * T_GIB, used_bytes: 4 * T_GIB, avail_bytes: 0, is_readonly: true }
+    ]
+    s.thermals = [xray.sys.RawThermal { label: "CPU Package", temp_c_x10: 930 }]
+    s.procs = [
+        xray.sys.RawProc { pid: 100, rss_bytes: 20 * T_GIB, name: "hog", user: "dev" }
+        xray.sys.RawProc { pid: 101, rss_bytes: 1 * T_GIB, name: "editor", user: "dev" }
+    ]
+    s.vitals = xray.sys.RawVitals { has_psi: true, psi_mem_some10: 4000, psi_mem_some60: 2000, psi_mem_full10: 900 }
+    s.header.battery_present = 1
+    s.header.battery_pct_x10 = 600
+    s.header.battery_state = 1
+    s.vitals.bat_health_x10 = 710
+    s.vitals.bat_cycles = 900
+    let snap = eng.ingest(s)
+    let found = snap.insights
+
+    assert found.len() >= 5
+    assert worst_severity(found) is .Some(sev) && sev.rank() == Severity.Critical.rank()
+    for i in 1..found.len() { assert found[i - 1].severity.rank() >= found[i].severity.rank() }
+
+    // Memory exhaustion points at the app holding the most.
+    let mem = found[0]
+    assert mem.key == "mem:crit" && mem.focus_proc == "hog" && mem.detail.contains("hog holds 20.0 GB")
+    assert has_key(found, "disk-crit:/")
+    assert has_key(found, "inode:/")
+    assert has_key(found, "temp:warn")
+    assert has_key(found, "bat-health")
+    // A full read-only image is how it is meant to be.
+    assert !has_key(found, "disk-crit:/mnt/iso") && !has_key(found, "disk-warn:/mnt/iso")
+}
+
+test "a steadily growing process and a steadily filling disk are called out with a forecast" {
+    let eng = TelemetryEngine.new()
+    let snap = Snapshot {}
+    for i in 0..9u64 {
+        let s = quiet_sample((10 + i * 30) * T_SEC)
+        s.procs = [
+            xray.sys.RawProc { pid: 100, rss_bytes: (600 + i * 50) * T_MIB, name: "leaky", user: "dev" }
+            xray.sys.RawProc { pid: 101, rss_bytes: 800 * T_MIB, name: "steady", user: "dev" }
+        ]
+        // 2 GiB every 30 s into 40 GiB of room.
+        let used = (400 + i * 2) * T_GIB
+        s.disks = [xray.sys.RawDisk { mount: "/", device: "/dev/sda1", fstype: "ext4", total_bytes: 456 * T_GIB, used_bytes: used, avail_bytes: 456 * T_GIB - used }]
+        snap = eng.ingest(s)
+    }
+    let leaky = for i in 0..snap.procs.len() {
+        if snap.procs[i].name == "leaky" { break snap.procs[i].clone() }
+    } else {
+        ProcItem {}
+    }
+    assert leaky.grow_bytes == 400 * T_MIB && leaky.grow_secs == 240
+    assert has_key(snap.insights, "grow:100")
+    for i in 0..snap.procs.len() {
+        if snap.procs[i].name == "steady" { assert snap.procs[i].grow_bytes == 0 }
+    }
+
+    let d = snap.disks[0]
+    assert d.fill_bps > 60 * T_MIB && d.fill_bps < 72 * T_MIB
+    assert d.eta_full_secs > 500 && d.eta_full_secs < 700
+    assert has_key(snap.insights, "disk-eta:/")
+
+    let rows = build_display_rows(snap.procs, snap.mem_total_bytes, RowFilter { grouped: true }, Set.new())
+    let row = for i in 0..rows.len() {
+        if rows[i].name == "leaky" { break rows[i].clone() }
+    } else {
+        DisplayRow {}
+    }
+    assert row.grow_bytes == 400 * T_MIB
+}
+
+test "the disk sort ranks by throughput and rows without a reading sink to the bottom" {
+    let procs: Vec<ProcItem> = [
+        ProcItem { pid: 1, name: "idle", rss_bytes: 900 * T_MIB, io_known: true }
+        ProcItem { pid: 2, name: "writer", rss_bytes: 100 * T_MIB, io_known: true, io_write_bps: 30 * T_MIB }
+        ProcItem { pid: 3, name: "reader", rss_bytes: 50 * T_MIB, io_known: true, io_read_bps: 5 * T_MIB }
+        ProcItem { pid: 4, name: "hidden", rss_bytes: 10 * T_MIB, io_known: false }
+    ]
+    let rows = build_display_rows(procs, 32 * T_GIB, RowFilter { grouped: false, sort_key: .Disk, sort_desc: true }, Set.new())
+    assert rows.len() == 4
+    assert rows[0].name == "writer" && rows[1].name == "reader"
+    assert rows[3].name == "hidden" && !rows[3].io_known
+}

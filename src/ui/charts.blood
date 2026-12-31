@@ -167,3 +167,37 @@ pub fn draw_stacked_meter_fill<Msg>(
         v.spacer("rest", .Fill, .Fixed(height))
     }
 }
+
+/// A meter of any number of coloured segments that spans its parent's width. `shares` are
+/// fractions of the whole; what they leave over shows as empty track.
+pub fn draw_segment_meter<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    height: f32,
+    shares: Vec<f32>,
+    colors: Vec<ui.Color>,
+) {
+    let cols: Vec<ui.GridTrack> = []
+    let used: f32 = 0.0
+    for i in 0..shares.len() {
+        let room = 1.0 - used
+        let want = clamp01(shares[i])
+        let share = if want > room { room } else { want }
+        used += share
+        cols.push(meter_track(share))
+    }
+    cols.push(meter_track(1.0 - used))
+    let track_st = v.style(ui.Style {
+        bg: .Some(bg_track())
+        radius: height * 0.5
+        clip_children: true
+    })
+    v.grid(key, ui.Box { style: track_st, w: .Fill, h: .Fixed(height), gap: 0.0 }, cols.view_of()) { mut v =>
+        for i in 0..shares.len() {
+            let col = if i < colors.len() { colors[i] } else { bar_primary() }
+            let st = v.style(ui.Style { bg: .Some(col) })
+            v.rect("s${i}", ui.Box { style: st, w: .Fill, h: .Fixed(height) })
+        }
+        v.spacer("rest", .Fill, .Fixed(height))
+    }
+}

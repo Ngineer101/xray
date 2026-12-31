@@ -1,0 +1,699 @@
+namespace xray.ui
+
+/// Styles shared by every card on the Hardware tab, interned once per frame.
+@derive(Copy)
+priv struct HwStyles {
+    card: ui.StyleId
+    cell: ui.StyleId
+    title: ui.StyleId
+    lbl: ui.StyleId
+    val: ui.StyleId
+    val_ice: ui.StyleId
+    val_warn: ui.StyleId
+    sub: ui.StyleId
+    dim: ui.StyleId
+    tag: ui.StyleId
+    tag_warn: ui.StyleId
+}
+
+/// One labelled figure with a line of plain-word context under it.
+priv struct Tile {
+    label: str = ""
+    value: str = ""
+    sub: str = ""
+    warn: bool = false
+}
+
+priv fn hw_styles(mut v: ui.View<Msg>) -> HwStyles {
+    HwStyles {
+        card: card_style(mut v)
+        cell: v.style(ui.Style {
+            bg: .Some(bg_elevated())
+            border: .Some(border_subtle())
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+        title: v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(14.0, ui.FACE_SEMIBOLD) })
+        lbl: v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(10.0) })
+        val: v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.5, ui.FACE_MEDIUM) })
+        val_ice: v.style(ui.Style { color: .Some(accent_ice()), font: font_num(12.5, ui.FACE_SEMIBOLD) })
+        val_warn: v.style(ui.Style { color: .Some(accent_warn()), font: font_num(12.5, ui.FACE_SEMIBOLD) })
+        sub: v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+        dim: v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+        tag: tag_style(mut v, ink_muted())
+        tag_warn: tag_style(mut v, accent_warn())
+    }
+}
+
+priv fn join_parts(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(" · ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// A row of equal-width tiles; draws nothing when there are none.
+priv fn draw_tiles(mut v: ui.View<Msg>, st: HwStyles, key: str, tiles: Vec<Tile>) {
+    if tiles.is_empty() { return }
+    let cols: Vec<ui.GridTrack> = []
+    for _ in 0..tiles.len() { cols.push(.Fr(1.0)) }
+    v.grid(key, ui.Box { gap: CORE_GRID_GAP }, cols.view_of()) { mut v =>
+        for i in 0..tiles.len() {
+            let t = tiles[i]
+            v.col_ix(i, ui.Box { style: st.cell, h: .Fill, gap: 3.0 }) { mut v =>
+                v.text("l", t.label, st.lbl)
+                v.text("v", t.value, if t.warn { st.val_warn } else { st.val })
+                if !t.sub.is_empty() {
+                    v.text("s", t.sub, st.dim)
+                }
+            }
+        }
+    }
+}
+
+/// How the logical CPUs divide into cores: "6 performance + 8 efficiency cores", "8 cores · 16 threads".
+pub fn cpu_topology_label(snap: xray.model.Snapshot) -> str {
+    if snap.cpu_perf_cores > 0 && snap.cpu_eff_cores > 0 {
+        "${snap.cpu_perf_cores} performance + ${snap.cpu_eff_cores} efficiency cores"
+    } else if snap.cpu_phys_cores > 0 && snap.cpu_phys_cores != snap.cpu_count {
+        "${snap.cpu_phys_cores} cores · ${snap.cpu_count} threads"
+    } else if snap.cpu_phys_cores > 0 {
+        "${snap.cpu_phys_cores} cores"
+    } else {
+        "${snap.cpu_count} logical threads"
+    }
+}
+
+/// Kernel names such as "balance_performance" read as words.
+priv fn spaced(s: str) -> str {
+    let parts = s.split("_")
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(" ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn cpu_tiles(snap: xray.model.Snapshot) -> Vec<Tile> {
+    let tiles: Vec<Tile> = []
+    if snap.cpu_freq_mhz > 0 {
+        let sub = if snap.cpu_freq_max_mhz > 0 { "of ${xray.model.format_freq(snap.cpu_freq_max_mhz)} max" } else { "average across cores" }
+        tiles.push(Tile { label: "CLOCK", value: xray.model.format_freq(snap.cpu_freq_mhz), sub })
+    }
+    if !snap.cpu_governor.is_empty() {
+        let sub = if !snap.cpu_epp.is_empty() { spaced(snap.cpu_epp) } else { snap.cpu_driver.clone() }
+        tiles.push(Tile { label: "POWER MODE", value: spaced(snap.cpu_governor), sub })
+    }
+    let pr = snap.pressure
+    if pr.has_psi {
+        // Pressure is the share of recent time something sat waiting, which usage alone cannot show.
+        tiles.push(Tile { label: "WAITING FOR CPU", value: xray.model.format_pct(pr.cpu_some), sub: "of the last 10 s", warn: pr.cpu_some >= 30.0 })
+        tiles.push(Tile { label: "WAITING FOR MEMORY", value: xray.model.format_pct(pr.mem_some), sub: "of the last 10 s", warn: pr.mem_some >= 10.0 })
+        tiles.push(Tile { label: "WAITING FOR DISK", value: xray.model.format_pct(pr.io_some), sub: "of the last 10 s", warn: pr.io_some >= 25.0 })
+    } else if snap.procs_running > 0 {
+        tiles.push(Tile { label: "RUN QUEUE", value: "${snap.procs_running} running", sub: "${snap.procs_blocked} waiting on disk" })
+    }
+    if snap.cpu_throttle_recent > 0 {
+        tiles.push(Tile { label: "THERMAL THROTTLING", value: "${snap.cpu_throttle_recent} events", sub: "slowed to stay cool", warn: true })
+    }
+    tiles
+}
+
+priv fn draw_cpu_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    let core_inner_w = card_inner_w(v.width(), 1, 0.0)
+    let core_col_count = core_grid_cols(s.snap.core_pcts.len(), core_grid_max_cols(core_inner_w))
+    v.col("hw_cpu_card", ui.Box { style: st.card, gap: 10.0 }) { mut v =>
+        v.row("hw_cpu_head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("hw_cpu_left", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                icon_cpu(mut v, "hw_cpu_ico", 15.0, ink_icon())
+                v.col("hw_cpu_t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("t", "Processor & Cores", st.title)
+                    v.text("brand", "${s.snap.cpu_brand} · ${cpu_topology_label(s.snap)}", st.sub)
+                }
+            }
+            v.col("hw_cpu_load", ui.Box { w: .Hug, align: .End, gap: 2.0 }) { mut v =>
+                let l1 = xray.model.format_load(s.snap.load_1m_x100)
+                let l5 = xray.model.format_load(s.snap.load_5m_x100)
+                let l15 = xray.model.format_load(s.snap.load_15m_x100)
+                v.text("loads", "Load ${l1} · ${l5} · ${l15}", st.sub)
+                v.text("loads_k", "1, 5 and 15 min · ${s.snap.cpu_count} means every thread is busy", st.dim)
+            }
+        }
+        draw_tiles(mut v, st, "cpu_tiles", cpu_tiles(s.snap))
+        let core_cols: Vec<ui.GridTrack> = []
+        for _ in 0..core_col_count { core_cols.push(.Fr(1.0)) }
+        v.grid("core_grid", ui.Box { gap: CORE_GRID_GAP }, core_cols.view_of()) { mut v =>
+            for i in 0..s.snap.core_pcts.len() {
+                let pct = s.snap.core_pcts[i]
+                let kind = if i < s.snap.core_kinds.len() { s.snap.core_kinds[i] } else { xray.sys.CORE_KIND_UNKNOWN }
+                let mhz = if i < s.snap.core_mhz.len() { s.snap.core_mhz[i] } else { 0u32 }
+                let name = if kind == xray.sys.CORE_KIND_PERF {
+                    "P-core ${i}"
+                } else if kind == xray.sys.CORE_KIND_EFF {
+                    "E-core ${i}"
+                } else {
+                    "Core ${i}"
+                }
+                v.col_ix(i, ui.Box { style: st.cell, gap: 5.0 }) { mut v =>
+                    v.row("ch", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("cid", name, st.dim)
+                        v.text("cpct", xray.model.format_pct(pct), if pct >= 70.0 { st.val_ice } else { st.val })
+                    }
+                    draw_meter_fill(mut v, "cbar", 4.0, pct, bar_usage_color(pct))
+                    if mhz > 0 {
+                        v.text("cmhz", xray.model.format_freq(mhz), st.dim)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// "3.5×" for how far compressed memory was squeezed; "" when there is nothing to compare.
+pub fn compression_ratio_label(orig: u64, stored: u64) -> str {
+    if orig == 0 || stored == 0 || orig < stored { return "" }
+    let x10 = (orig * 10 + stored / 2) / stored
+    "${x10 / 10}.${x10 % 10}×"
+}
+
+priv fn mem_pressure_word(level: u32) -> str {
+    if level >= 4 {
+        "Critical"
+    } else if level >= 2 {
+        "Warning"
+    } else {
+        "Normal"
+    }
+}
+
+priv fn draw_memory_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    let snap = s.snap
+    let m = snap.mem
+    v.col("hw_mem_card", ui.Box { style: st.card, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("mh", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("mtitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_memory(mut v, "hm_ico", 14.0, ink_icon())
+                v.text("mt", "Memory", st.title)
+            }
+            v.text("mtot", "${xray.model.format_bytes(snap.mem_used_bytes)} of ${xray.model.format_bytes(snap.mem_total_bytes)} · ${xray.model.format_pct(snap.mem_pct)}", st.sub)
+        }
+
+        if m.available && snap.mem_total_bytes > 0 {
+            // What the used figure is made of, brightest for what apps hold.
+            let names: [str; 7] = ["Apps", "Shared", "Kernel", "Wired", "Compressed", "Other", "Cache"]
+            let sizes: [u64; 7] = [m.apps, m.shared, m.kernel, m.wired, m.compressed, m.other, m.cache]
+            let inks: [ui.Color; 7] = [seg_apps(), seg_shared(), seg_kernel(), seg_kernel(), seg_compressed(), seg_other(), seg_cache()]
+            let shares: Vec<f32> = []
+            let colors: Vec<ui.Color> = []
+            let shown: Vec<u64> = []
+            let total = snap.mem_total_bytes.to_f32()
+            for i in 0..7u64 {
+                if sizes[i] == 0 { continue }
+                shares.push(sizes[i].to_f32() / total)
+                colors.push(inks[i])
+                shown.push(i)
+            }
+            draw_segment_meter(mut v, "mseg", 8.0, shares, colors)
+            let legend_cols: [ui.GridTrack; 3] = [.Fr(1.0), .Fr(1.0), .Fr(1.0)]
+            v.grid("mlegend", ui.Box { gap: 6.0 }, legend_cols) { mut v =>
+                for k in 0..shown.len() {
+                    let i = shown[k]
+                    let dot_st = v.style(ui.Style { bg: .Some(inks[i]), radius: 2.0 })
+                    v.row_ix(k, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        v.rect("dot", ui.Box { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                        v.text("n", names[i], st.sub)
+                        v.text("b", xray.model.format_bytes_compact(sizes[i]), st.val)
+                    }
+                }
+                let free_dot_st = v.style(ui.Style { bg: .Some(bg_track()), border: .Some(border_subtle()), border_w: 1.0, radius: 2.0 })
+                v.row("free", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.rect("dot", ui.Box { style: free_dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                    v.text("n", "Free", st.sub)
+                    v.text("b", xray.model.format_bytes_compact(m.free), st.val)
+                }
+            }
+            v.text("mavail", "${xray.model.format_bytes(snap.mem_available_bytes)} can be handed to apps right now: free memory plus cache, which is given back on demand.", st.dim)
+        } else {
+            draw_stacked_meter_fill(mut v, "mbar", 8.0, snap.mem_pct, bar_usage_color(snap.mem_pct), snap.mem_cached_pct, bar_secondary())
+            v.text("mavail", "${xray.model.format_bytes(snap.mem_available_bytes)} available · ${xray.model.format_bytes(snap.mem_cached_bytes)} cache", st.dim)
+        }
+
+        // Swap, and how hard it is being worked
+        v.col("swap_box", ui.Box { style: st.cell, gap: 5.0 }) { mut v =>
+            if snap.swap_total_bytes > 0 {
+                v.row("sr1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("sl", "Swap", st.val)
+                    v.text("sv", "${xray.model.format_bytes(snap.swap_used_bytes)} of ${xray.model.format_bytes(snap.swap_total_bytes)}", st.sub)
+                }
+                draw_meter_fill(mut v, "sbar", 5.0, snap.swap_pct, bar_usage_color(snap.swap_pct))
+            } else {
+                v.text("sl", "Swap is off", st.val)
+            }
+            let facts: Vec<str> = []
+            if snap.has_paging && snap.swap_total_bytes > 0 {
+                facts.push("in ${xray.model.format_rate(snap.swap_in_bps)}")
+                facts.push("out ${xray.model.format_rate(snap.swap_out_bps)}")
+            }
+            let ratio = compression_ratio_label(m.compressed_orig, m.compressed)
+            if !ratio.is_empty() {
+                facts.push("${xray.model.format_bytes(m.compressed_orig)} compressed into ${xray.model.format_bytes(m.compressed)} (${ratio})")
+            }
+            if !facts.is_empty() {
+                v.text("sfacts", join_parts(facts), st.dim)
+            }
+        }
+
+        let tiles: Vec<Tile> = []
+        if snap.pressure.mem_level > 0 {
+            tiles.push(Tile { label: "PRESSURE", value: mem_pressure_word(snap.pressure.mem_level), sub: "as macOS rates it", warn: snap.pressure.mem_level >= 2 })
+        }
+        if snap.has_paging {
+            tiles.push(Tile { label: "READ BACK FROM DISK", value: "${xray.model.format_count(snap.major_faults_ps)}/s", sub: "page faults that had to wait", warn: snap.major_faults_ps >= 500 })
+        }
+        if m.available && m.dirty > 0 {
+            tiles.push(Tile { label: "NOT YET ON DISK", value: xray.model.format_bytes(m.dirty), sub: "changes waiting to be written" })
+        }
+        if snap.has_oom {
+            let sub = if snap.oom_kills_session > 0 { "${snap.oom_kills_session} since xray started" } else { "since boot" }
+            tiles.push(Tile { label: "OUT-OF-MEMORY KILLS", value: "${snap.oom_kills_boot}", sub, warn: snap.oom_kills_session > 0 })
+        }
+        draw_tiles(mut v, st, "mem_tiles", tiles)
+    }
+}
+
+priv fn draw_storage_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    let toggle_disk_st = pill_style(mut v, s.show_system_disks)
+    v.col("hw_disks_card", ui.Box { style: st.card, h: .Fill, gap: 10.0 }) { mut v =>
+        let sys_disk_cnt: u64 = 0
+        let vis_disk_cnt: u64 = 0
+        for i in 0..s.snap.disks.len() {
+            if s.snap.disks[i].is_system {
+                sys_disk_cnt += 1
+                if s.show_system_disks { vis_disk_cnt += 1 }
+            } else {
+                vis_disk_cnt += 1
+            }
+        }
+        v.row("dh", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("dtitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_disk(mut v, "hd_ico", 14.0, ink_icon())
+                v.text("dt", "Storage", st.title)
+            }
+            v.row("d_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("dio", "R ${xray.model.format_rate(s.snap.disk_read_bps)} · W ${xray.model.format_rate(s.snap.disk_write_bps)}", st.sub)
+                if sys_disk_cnt > 0 {
+                    v.button_styled("btn_sys_disks", "System (${sys_disk_cnt})", toggle_disk_st, .ToggleSystemDisks)
+                }
+            }
+        }
+        if s.snap.disks.is_empty() {
+            v.text("no_disks", "No mounted storage volumes detected", st.dim)
+        } else if vis_disk_cnt == 0 {
+            v.text("no_user_disks", "No user volumes (${sys_disk_cnt} system mounts hidden)", st.dim)
+        }
+        for i in 0..s.snap.disks.len() {
+            let d = s.snap.disks[i]
+            if d.is_system && !s.show_system_disks { continue }
+            let muted_vol = d.is_readonly || d.is_system
+            let bar_col = if muted_vol { bar_secondary() } else { bar_usage_color(d.used_pct) }
+            let title_lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
+            v.col_ix(i, ui.Box { style: st.cell, gap: 5.0 }) { mut v =>
+                v.row("dr1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("dm_grp", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        v.text("dm", xray.model.truncate_text(title_lbl, 30), if muted_vol { st.sub } else { st.val })
+                        if d.is_readonly {
+                            v.text("dro", "read-only", st.tag)
+                        } else if d.is_system {
+                            v.text("dsys", "system", st.tag)
+                        }
+                        if d.eta_full_secs > 0 {
+                            v.text("deta", "full in ~${xray.model.format_span(d.eta_full_secs)}", st.tag_warn)
+                        }
+                        if d.inode_pct >= 80.0 {
+                            // A volume can run out of file slots while it still has free space.
+                            v.text("dino", "file slots ${xray.model.format_pct_int(d.inode_pct)}", st.tag_warn)
+                        }
+                    }
+                    v.text("dp", xray.model.format_pct(d.used_pct), if muted_vol { st.dim } else { st.val })
+                }
+                draw_meter_fill(mut v, "dbar", 5.0, d.used_pct, bar_col)
+                v.row("dr2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("dd", xray.model.truncate_text("${d.mount} · ${d.fstype} · ${d.device}", 38), st.dim)
+                    v.text("du", "${xray.model.format_bytes(d.used_bytes)} / ${xray.model.format_bytes(d.total_bytes)} (${xray.model.format_bytes(d.avail_bytes)} free)", st.dim)
+                }
+            }
+        }
+
+        if !s.snap.drives.is_empty() {
+            v.text("drv_lbl", "PHYSICAL DRIVES", st.lbl)
+        }
+        for i in 0..s.snap.drives.len() {
+            let d = s.snap.drives[i]
+            let title_lbl = if d.model.is_empty() { d.name.clone() } else { d.model.clone() }
+            v.col("drv${i}", ui.Box { style: st.cell, gap: 5.0 }) { mut v =>
+                v.row("r1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("grp", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        v.text("nm", xray.model.truncate_text(title_lbl, 30), st.val)
+                        if !d.kind.is_empty() {
+                            v.text("kind", d.kind, st.tag)
+                        }
+                        if d.temp_c_x10 > 0 {
+                            v.text("temp", xray.model.format_temp(d.temp_c_x10), if d.temp_c_x10 >= 700 { st.tag_warn } else { st.tag })
+                        }
+                    }
+                    v.text("rw", "R ${xray.model.format_rate(d.read_bps)} · W ${xray.model.format_rate(d.write_bps)}", st.sub)
+                }
+                if d.has_busy {
+                    draw_meter_fill(mut v, "busy", 4.0, d.busy_pct, bar_usage_color(d.busy_pct))
+                }
+                let facts: Vec<str> = []
+                facts.push(d.name.clone())
+                if d.size_bytes > 0 { facts.push(xray.model.format_bytes(d.size_bytes)) }
+                if d.has_busy { facts.push("busy ${xray.model.format_pct_int(d.busy_pct)} of the time") }
+                if d.latency_ms > 0.0 {
+                    let x10 = (d.latency_ms * 10.0 + 0.5).to_u64()
+                    facts.push("${x10 / 10}.${x10 % 10} ms per request")
+                }
+                v.text("facts", join_parts(facts), st.dim)
+            }
+        }
+    }
+}
+
+/// The line under an interface that says how good the link is.
+pub fn net_link_label(n: xray.model.NetView) -> str {
+    let parts: Vec<str> = []
+    if !n.ssid.is_empty() {
+        parts.push("“${xray.model.truncate_text(n.ssid, 24)}”")
+    }
+    if n.signal_dbm < 0 {
+        parts.push("signal ${n.signal_dbm} dBm (${xray.model.format_signal_quality(n.signal_dbm)})")
+    }
+    if n.speed_mbps > 0 {
+        parts.push("link ${xray.model.format_link_speed(n.speed_mbps)}")
+    }
+    join_parts(parts)
+}
+
+priv fn draw_network_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    let toggle_net_st = pill_style(mut v, s.show_idle_nets)
+    v.col("hw_nets_card", ui.Box { style: st.card, h: .Fill, gap: 10.0 }) { mut v =>
+        let idle_net_cnt: u64 = 0
+        let vis_net_cnt: u64 = 0
+        for i in 0..s.snap.nets.len() {
+            if xray.model.is_net_active(s.snap.nets[i]) {
+                vis_net_cnt += 1
+            } else {
+                idle_net_cnt += 1
+                if s.show_idle_nets { vis_net_cnt += 1 }
+            }
+        }
+        v.row("nh", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("ntitle", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_network(mut v, "hn_ico", 14.0, ink_icon())
+                v.text("nt", "Network", st.title)
+            }
+            v.row("n_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("nio", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)} · ↑ ${xray.model.format_rate(s.snap.net_tx_bps)}", st.sub)
+                if idle_net_cnt > 0 {
+                    v.button_styled("btn_idle_nets", "Idle (${idle_net_cnt})", toggle_net_st, .ToggleIdleNets)
+                }
+            }
+        }
+        let route: Vec<str> = []
+        if !s.snap.net_gateway.is_empty() {
+            let via = if s.snap.net_gateway_iface.is_empty() { "" } else { " via ${s.snap.net_gateway_iface}" }
+            route.push("Router ${s.snap.net_gateway}${via}")
+        }
+        if !s.snap.net_dns.is_empty() {
+            route.push("DNS ${s.snap.net_dns}")
+        }
+        if !route.is_empty() {
+            v.text("nroute", join_parts(route), st.sub)
+        }
+        if s.snap.nets.is_empty() {
+            v.text("no_nets", "No network interfaces detected", st.dim)
+        } else if vis_net_cnt == 0 {
+            v.text("no_act_nets", "No active network interfaces (${idle_net_cnt} idle)", st.dim)
+        }
+        for i in 0..s.snap.nets.len() {
+            let n = s.snap.nets[i]
+            let active = xray.model.is_net_active(n)
+            if !active && !s.show_idle_nets { continue }
+            let n_col = if active && n.is_up { accent_ice() } else { ink_muted() }
+            let title_lbl = if n.label.is_empty() { n.iface.clone() } else { n.label.clone() }
+            v.col_ix(i, ui.Box { style: st.cell, gap: 4.0 }) { mut v =>
+                v.row("nr1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("ni", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        if n.kind == "wifi" {
+                            icon_wifi(mut v, "nico", 13.0, n_col)
+                        } else if n.kind == "vpn" {
+                            icon_shield(mut v, "nico", 13.0, n_col)
+                        } else if n.kind == "eth" {
+                            icon_ethernet(mut v, "nico", 13.0, n_col)
+                        } else {
+                            icon_network(mut v, "nico", 13.0, n_col)
+                        }
+                        v.text("nname", xray.model.truncate_text(title_lbl, 22), if active { st.val } else { st.sub })
+                        if title_lbl != n.iface {
+                            v.text("nbsd", n.iface, st.tag)
+                        }
+                        if !n.ipv4.is_empty() {
+                            v.text("nip", n.ipv4, st.tag)
+                        }
+                    }
+                    v.text("nrate", "↓ ${xray.model.format_rate(n.rx_bps)} · ↑ ${xray.model.format_rate(n.tx_bps)}", st.sub)
+                }
+                let link = net_link_label(n)
+                if !link.is_empty() {
+                    v.text("nlink", link, st.sub)
+                }
+                let foot = if n.rx_bytes == 0 && n.tx_bytes == 0 && n.ipv4.is_empty() {
+                    "Idle · no traffic"
+                } else {
+                    "Session totals: ↓ ${xray.model.format_bytes(n.rx_bytes)} · ↑ ${xray.model.format_bytes(n.tx_bytes)}"
+                }
+                v.row("nr3", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("ntot", foot, st.dim)
+                    if n.errs_recent > 0 {
+                        v.text("nerr", "${xray.model.format_count(n.errs_recent)} errors (${xray.model.format_pct(n.err_pct)})", st.tag_warn)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Battery wear in one line: "Health 92% · 412 cycles · holds 58.2 of 63.0 Wh"; "" when unknown.
+pub fn battery_health_label(b: xray.model.BatteryView) -> str {
+    let parts: Vec<str> = []
+    if b.health_x10 > 0 {
+        parts.push("Health ${xray.model.format_pct_int(b.health_x10.to_f32() / 10.0)}")
+    }
+    if b.cycles > 0 {
+        parts.push("${xray.model.format_count(b.cycles.to_u64())} cycles")
+    }
+    if b.full_mwh > 0 && b.design_mwh > 0 {
+        let f = (b.full_mwh + 50) / 100
+        let d = (b.design_mwh + 50) / 100
+        parts.push("holds ${f / 10}.${f % 10} of ${d / 10}.${d % 10} Wh")
+    } else if b.full_mah > 0 && b.design_mah > 0 {
+        parts.push("holds ${xray.model.format_count(b.full_mah.to_u64())} of ${xray.model.format_count(b.design_mah.to_u64())} mAh")
+    }
+    if b.charge_limit > 0 && b.charge_limit < 100 {
+        parts.push("stops charging at ${b.charge_limit}%")
+    }
+    join_parts(parts)
+}
+
+priv fn draw_power_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    v.col("hw_sensors_card", ui.Box { style: st.card, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("stitle", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, gap: 8.0 }) { mut v =>
+            icon_thermal(mut v, "ht_ico", 14.0, ink_icon())
+            v.text("st", "Power, Fans & Temperatures", st.title)
+        }
+        if s.snap.battery.present {
+            let b = s.snap.battery
+            let bpct = b.pct_x10.to_f32() / 10.0
+            let bcol = if bpct < 20.0 { accent_danger() } else { bar_primary() }
+            v.col("bat_box", ui.Box { style: st.cell, gap: 5.0 }) { mut v =>
+                v.row("br1", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("bl", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        icon_battery(mut v, "hb_ico", 13.0, ink_icon())
+                        v.text("bt", "Battery · ${xray.model.format_battery_state(b.state)}", st.val)
+                    }
+                    v.text("bp", xray.model.format_pct(bpct), st.val)
+                }
+                draw_meter_fill(mut v, "bbar", 5.0, bpct, bcol)
+                let now: Vec<str> = []
+                if b.power_mw > 0 { now.push(xray.model.format_watts(b.power_mw.to_u64())) }
+                let rem = xray.model.format_mins(b.mins_left)
+                if !rem.is_empty() { now.push(rem) }
+                if b.mins_to_full > 0 { now.push("full in ${xray.model.format_span(b.mins_to_full.to_u64() * 60)}") }
+                if !now.is_empty() {
+                    v.text("bdet", join_parts(now), st.dim)
+                }
+                let health = battery_health_label(b)
+                if !health.is_empty() {
+                    v.text("bhealth", health, if b.health_x10 > 0 && b.health_x10 < 800 { st.val_warn } else { st.sub })
+                }
+            }
+        } else if s.snap.powers.is_empty() {
+            v.text("no_bat", "Desktop / AC power (no battery detected)", st.dim)
+        }
+
+        // What the machine is drawing, where the hardware meters it
+        let plimit = if s.snap.powers.len() > 4 { 4u64 } else { s.snap.powers.len() }
+        for i in 0..plimit {
+            let p = s.snap.powers[i]
+            v.row("pw${i}", ui.Box { style: st.cell, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "Power · ${xray.model.truncate_text(p.label, 30)}", st.sub)
+                v.text("v", xray.model.format_watts(p.mw), st.val)
+            }
+        }
+        let flimit = if s.snap.fans.len() > 4 { 4u64 } else { s.snap.fans.len() }
+        for i in 0..flimit {
+            let f = s.snap.fans[i]
+            let reading = if f.rpm == 0 { "stopped" } else { "${xray.model.format_count(f.rpm.to_u64())} rpm" }
+            v.row("fan${i}", ui.Box { style: st.cell, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "Fan · ${xray.model.truncate_text(f.label, 30)}", st.sub)
+                v.text("v", reading, st.val)
+            }
+        }
+
+        if s.snap.thermals.is_empty() {
+            v.text("no_therm", "No thermal sensors exposed", st.dim)
+        }
+        let tlimit = if s.snap.thermals.len() > 10 { 10u64 } else { s.snap.thermals.len() }
+        for i in 0..tlimit {
+            let t = s.snap.thermals[i]
+            let tv_st = v.style(ui.Style { color: .Some(thermal_color(t.temp_c_x10)), font: font_num(12.0, ui.FACE_MEDIUM) })
+            v.row_ix(i, ui.Box { style: st.cell, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.text("tl", xray.model.truncate_text(t.label, 30), st.sub)
+                v.row("tr", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    // The session peak tells whether it ran hot while nobody was watching.
+                    if t.peak_c_x10 > t.temp_c_x10 + 20 {
+                        v.text("tp", "peak ${xray.model.format_temp(t.peak_c_x10)}", st.dim)
+                    }
+                    v.text("tv", xray.model.format_temp(t.temp_c_x10), tv_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gpu_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    v.col("hw_gpu_card", ui.Box { style: st.card, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("gtitle", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, gap: 8.0 }) { mut v =>
+            icon_gpu(mut v, "hg_ico", 14.0, ink_icon())
+            v.text("gt", "Graphics (GPU)", st.title)
+        }
+        if s.snap.gpus.is_empty() {
+            v.text("no_gpu", "No GPU performance counters exposed by current driver", st.dim)
+        }
+        for i in 0..s.snap.gpus.len() {
+            let g = s.snap.gpus[i]
+            v.col_ix(i, ui.Box { style: st.cell, gap: 6.0 }) { mut v =>
+                v.row("gr1", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("gname", g.name, st.val)
+                    let gmeta = if g.temp_c_x10 > 0 {
+                        "${xray.model.format_pct_int(g.util_pct)} · ${xray.model.format_temp(g.temp_c_x10)}"
+                    } else {
+                        xray.model.format_pct_int(g.util_pct)
+                    }
+                    v.text("gmeta", gmeta, st.sub)
+                }
+                draw_meter_fill(mut v, "gbar", 5.0, g.util_pct, bar_usage_color(g.util_pct))
+                if g.vram_total_bytes > 0 {
+                    v.row("gvram_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("gvl", "VRAM", st.lbl)
+                        v.text("gvv", "${xray.model.format_bytes(g.vram_used_bytes)} / ${xray.model.format_bytes(g.vram_total_bytes)}", st.dim)
+                    }
+                    draw_meter_fill(mut v, "gvbar", 4.0, g.vram_pct, accent_ice())
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_fact(mut v: ui.View<Msg>, st: HwStyles, key: str, label: str, value: str, warn: bool) {
+    if value.is_empty() { return }
+    v.row(key, ui.Box { align: .Start, gap: 10.0 }) { mut v =>
+        v.text_box("l", label, .Fixed(86.0), .Hug, st.lbl)
+        v.text_box("v", value, .Fill, .Hug, if warn { st.val_warn } else { st.sub })
+    }
+}
+
+priv fn draw_system_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
+    let snap = s.snap
+    let sys = snap.system
+    v.col("hw_sys_card", ui.Box { style: st.card, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("ytitle", ui.Box { h: .Fixed(HW_CARD_HEAD_H), align: .Center, gap: 8.0 }) { mut v =>
+            icon_pulse(mut v, "hy_ico", 14.0, ink_icon())
+            v.text("yt", "This Machine", st.title)
+        }
+        v.col("sys_box", ui.Box { style: st.cell, gap: 7.0 }) { mut v =>
+            let machine = if sys.vendor.is_empty() {
+                sys.model.clone()
+            } else if sys.model.is_empty() {
+                sys.vendor.clone()
+            } else {
+                "${sys.vendor} ${sys.model}"
+            }
+            draw_fact(mut v, st, "f_machine", "MACHINE", machine, false)
+            draw_fact(mut v, st, "f_board", "BOARD", sys.board, false)
+            let firmware = if !sys.bios.is_empty() && !sys.bios_date.is_empty() { "${sys.bios} · ${sys.bios_date}" } else { sys.bios.clone() }
+            draw_fact(mut v, st, "f_fw", "FIRMWARE", firmware, false)
+            draw_fact(mut v, st, "f_os", "SYSTEM", if sys.os.is_empty() { snap.os_label.clone() } else { sys.os.clone() }, false)
+            let kernel = if !sys.kernel.is_empty() && !sys.arch.is_empty() { "${sys.kernel} · ${sys.arch}" } else { sys.kernel.clone() }
+            draw_fact(mut v, st, "f_kernel", "KERNEL", kernel, false)
+            draw_fact(mut v, st, "f_desktop", "DESKTOP", sys.desktop, false)
+            draw_fact(mut v, st, "f_up", "UPTIME", xray.model.format_uptime(snap.uptime_secs), false)
+            let work = if snap.thread_total > 0 {
+                "${xray.model.format_count(snap.proc_total_count.to_u64())} processes · ${xray.model.format_count(snap.thread_total)} threads"
+            } else {
+                "${xray.model.format_count(snap.proc_total_count.to_u64())} processes"
+            }
+            draw_fact(mut v, st, "f_procs", "RUNNING", work, false)
+            if snap.listening_count > 0 {
+                let noun = if snap.listening_count == 1 { "app accepts" } else { "apps accept" }
+                draw_fact(mut v, st, "f_listen", "LISTENING", "${snap.listening_count} ${noun} network connections", false)
+            }
+            if snap.zombie_count > 0 {
+                let noun = if snap.zombie_count == 1 { "process" } else { "processes" }
+                draw_fact(mut v, st, "f_zombie", "ZOMBIES", "${snap.zombie_count} exited ${noun} never collected by a parent", snap.zombie_count >= 5)
+            }
+        }
+    }
+}
+
+priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
+    let st = hw_styles(mut v)
+    // The body is at least as tall as the space under the header and the last row takes what the
+    // others leave, so a tall window is filled and a short one scrolls instead of squashing cards.
+    let toast_h: f32 = if s.toast is .Some(_) { HW_TOAST_EST_H } else { 0.0 }
+    let body_min_h = v.height() - ROOT_PAD * 2.0 - HW_HEADER_EST_H - MAIN_GAP - toast_h
+    let two_cols: [ui.GridTrack; 2] = [.Fr(1.0), .Fr(1.0)]
+
+    v.scroll("hw_scroll", ui.Box.fill()) { mut v =>
+        v.col("hw_body", ui.Box { h: .Hug, min_h: body_min_h, gap: HW_ROW_GAP }) { mut v =>
+            draw_cpu_card(s, mut v, st)
+            v.grid("hw_mid_grid", ui.Box { h: .Hug, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                draw_memory_card(s, mut v, st)
+                draw_storage_card(s, mut v, st)
+            }
+            v.grid("hw_net_grid", ui.Box { h: .Hug, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                draw_network_card(s, mut v, st)
+                draw_power_card(s, mut v, st)
+            }
+            v.grid("hw_bot_grid", ui.Box { h: .Fill, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                draw_gpu_card(s, mut v, st)
+                draw_system_card(s, mut v, st)
+            }
+        }
+    }
+}

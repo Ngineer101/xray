@@ -7,13 +7,17 @@
 
 #include "xray_sys.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -486,6 +490,204 @@ static void test_kill_guards(void) {
     CHECK(xray_sys_kill((int32_t)getpid()) == EPERM, "kill(self) must return EPERM");
 }
 
+/* Copies the tab-separated row whose first column is `first` into `out`; false if absent. */
+static bool find_row(const char *text, const char *first, char *out, size_t out_cap) {
+    size_t flen = strlen(first);
+    const char *line = text;
+    while (line && *line) {
+        const char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        if (len > flen && strncmp(line, first, flen) == 0 && line[flen] == '\t') {
+            if (len >= out_cap) len = out_cap - 1;
+            memcpy(out, line, len);
+            out[len] = '\0';
+            return true;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    return false;
+}
+
+/* Splits `row` in place on tabs, keeping empty columns; returns the column count. */
+static size_t split_tabs(char *row, char **cols, size_t max_cols) {
+    size_t n = 0;
+    char *p = row;
+    while (n < max_cols) {
+        cols[n++] = p;
+        char *tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab = '\0';
+        p = tab + 1;
+    }
+    return n;
+}
+
+/* True when every non-empty line of `text` has at least `min_cols` and at most `max_cols` columns. */
+static bool rows_have_cols(const char *text, size_t min_cols, size_t max_cols) {
+    const char *line = text;
+    while (line && *line) {
+        const char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        if (len > 0) {
+            size_t cols = 1;
+            for (size_t i = 0; i < len; i++) {
+                if (line[i] == '\t') cols++;
+            }
+            if (cols < min_cols || cols > max_cols) return false;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    return true;
+}
+
+static volatile int g_threads_stop = 0;
+
+static void *idle_thread(void *arg) {
+    (void)arg;
+    while (!g_threads_stop) usleep(2000);
+    return NULL;
+}
+
+static void test_process_detail_columns(void) {
+    printf("[test] per-process threads, age and disk I/O columns...\n");
+    enum { EXTRA_THREADS = 3 };
+    pthread_t tids[EXTRA_THREADS];
+    int started = 0;
+    for (int i = 0; i < EXTRA_THREADS; i++) {
+        if (pthread_create(&tids[i], NULL, idle_thread, NULL) == 0) started++;
+    }
+
+    int64_t len = 0;
+    char *text = read_dynamic(xray_sys_procs, 64 * 1024, &len);
+    CHECK(text != NULL, "xray_sys_procs failed (%lld)", (long long)len);
+    if (text) {
+        char pid_str[32];
+        snprintf(pid_str, sizeof(pid_str), "%d", (int)getpid());
+        char row[8192];
+        bool found = find_row(text, pid_str, row, sizeof(row));
+        CHECK(found, "own PID %s missing from xray_sys_procs", pid_str);
+        if (found) {
+            char *cols[24];
+            size_t n = split_tabs(row, cols, 24);
+            CHECK(n == 17, "process row should have 17 columns, got %zu", n);
+            if (n == 17) {
+                long threads = strtol(cols[10], NULL, 10);
+                long age = strtol(cols[11], NULL, 10);
+                printf("       threads=%ld (started %d extra), age=%lds, io_known=%s, read=%s, written=%s\n",
+                       threads, started, age, cols[15], cols[13], cols[14]);
+                CHECK(threads == started + 1, "expected %d threads, probe says %ld", started + 1, threads);
+                CHECK(age >= 0 && age < 3600, "a test that just started cannot be %lds old", age);
+                CHECK(strcmp(cols[15], "1") == 0, "a process can always read its own I/O counters");
+            }
+        }
+        free(text);
+    }
+
+    g_threads_stop = 1;
+    for (int i = 0; i < started; i++) pthread_join(tids[i], NULL);
+}
+
+static void test_vitals_drives_sensors(void) {
+    printf("[test] vitals, drives and sensors are well formed...\n");
+    uint8_t tiny[4];
+    CHECK(xray_sys_vitals(tiny, sizeof(tiny)) == XRAY_SYS_OVERFLOW, "xray_sys_vitals(4B) must signal overflow");
+
+    int64_t len = 0;
+    char *vitals = read_dynamic(xray_sys_vitals, 256, &len);
+    CHECK(vitals != NULL, "xray_sys_vitals failed (%lld)", (long long)len);
+    if (vitals) {
+        CHECK(rows_have_cols(vitals, 2, 2), "every vitals line must be key<TAB>value");
+        char row[512];
+        CHECK(find_row(vitals, "sys_kernel", row, sizeof(row)), "vitals must name the kernel");
+        CHECK(find_row(vitals, "sys_arch", row, sizeof(row)), "vitals must name the architecture");
+        CHECK(find_row(vitals, "mem_apps", row, sizeof(row)), "vitals must break memory down");
+        CHECK(find_row(vitals, "mem_free", row, sizeof(row)), "vitals must report free memory");
+        if (find_row(vitals, "cpu_phys_cores", row, sizeof(row))) {
+            long cores = strtol(row + strlen("cpu_phys_cores") + 1, NULL, 10);
+            long logical = sysconf(_SC_NPROCESSORS_CONF);
+            printf("       physical cores=%ld, logical=%ld\n", cores, logical);
+            CHECK(cores >= 1 && cores <= logical, "physical cores %ld outside 1..%ld", cores, logical);
+        }
+        free(vitals);
+    }
+
+    char *drives = read_dynamic(xray_sys_drives, 256, &len);
+    CHECK(drives != NULL, "xray_sys_drives failed (%lld)", (long long)len);
+    if (drives) {
+        CHECK(rows_have_cols(drives, 12, 12), "every drive row must have 12 columns");
+        free(drives);
+    }
+
+    char *sensors = read_dynamic(xray_sys_sensors, 256, &len);
+    CHECK(sensors != NULL, "xray_sys_sensors failed (%lld)", (long long)len);
+    if (sensors) {
+        CHECK(rows_have_cols(sensors, 3, 4), "every sensor row must have 3 or 4 columns");
+        free(sensors);
+    }
+}
+
+/* Opens a listening TCP socket on `addr`; returns the fd and its port, or -1 where not allowed. */
+static int open_listener(uint32_t addr, int *out_port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(addr);
+    socklen_t slen = sizeof(sa);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 1) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sa, &slen) != 0) {
+        close(fd);
+        return -1;
+    }
+    *out_port = (int)ntohs(sa.sin_port);
+    return fd;
+}
+
+static void test_listening_ports(void) {
+    printf("[test] listening ports are attributed to their owner...\n");
+    int local_port = 0;
+    int any_port = 0;
+    int local_fd = open_listener(INADDR_LOOPBACK, &local_port);
+    int any_fd = open_listener(INADDR_ANY, &any_port);
+    if (local_fd < 0 || any_fd < 0) {
+        printf("       skipped: this environment does not allow listening sockets\n");
+        if (local_fd >= 0) close(local_fd);
+        if (any_fd >= 0) close(any_fd);
+        return;
+    }
+
+    int64_t len = 0;
+    char *text = read_dynamic(xray_sys_ports, 256, &len);
+    CHECK(text != NULL, "xray_sys_ports failed (%lld)", (long long)len);
+    if (text) {
+        CHECK(rows_have_cols(text, 3, 3), "every port row must be port, scope, pid");
+        char want[64];
+        char row[256];
+        char *cols[4];
+
+        snprintf(want, sizeof(want), "%d", local_port);
+        bool found = find_row(text, want, row, sizeof(row));
+        CHECK(found, "loopback listener on port %d not reported", local_port);
+        if (found && split_tabs(row, cols, 4) == 3) {
+            CHECK(strcmp(cols[1], "l") == 0, "127.0.0.1:%d should be scope 'l', got '%s'", local_port, cols[1]);
+            CHECK(atoi(cols[2]) == (int)getpid(), "port %d owner should be %d, got %s", local_port, (int)getpid(), cols[2]);
+        }
+
+        snprintf(want, sizeof(want), "%d", any_port);
+        found = find_row(text, want, row, sizeof(row));
+        CHECK(found, "wildcard listener on port %d not reported", any_port);
+        if (found && split_tabs(row, cols, 4) == 3) {
+            CHECK(strcmp(cols[1], "*") == 0, "0.0.0.0:%d should be scope '*', got '%s'", any_port, cols[1]);
+            CHECK(atoi(cols[2]) == (int)getpid(), "port %d owner should be %d, got %s", any_port, (int)getpid(), cols[2]);
+        }
+        printf("       loopback :%d and wildcard :%d both attributed to PID %d\n", local_port, any_port, (int)getpid());
+        free(text);
+    }
+    close(local_fd);
+    close(any_fd);
+}
+
 int main(void) {
     test_overflow_signaling();
     test_procs_against_ps();
@@ -493,6 +695,9 @@ int main(void) {
     test_memory_calibration();
     test_header_and_cores_ground_truth();
     test_disks_and_nets();
+    test_process_detail_columns();
+    test_vitals_drives_sensors();
+    test_listening_ports();
     test_kill_guards();
 
     if (g_failures > 0) {

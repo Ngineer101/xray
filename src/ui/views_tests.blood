@@ -36,17 +36,17 @@ priv layer FakeProbe: xray.sys.SystemProbe {
             cpu_brand: "Apple M3 Max"
             os_label: "macOS"
             cores: [
-                xray.sys.RawCore { id: 0, active: 50, total: 100 }
-                xray.sys.RawCore { id: 1, active: 25, total: 100 }
-                xray.sys.RawCore { id: 2, active: 80, total: 100 }
-                xray.sys.RawCore { id: 3, active: 10, total: 100 }
+                xray.sys.RawCore { id: 0, active: 50, total: 100, cur_khz: 3_420_000, max_khz: 4_800_000, kind: xray.sys.CORE_KIND_EFF }
+                xray.sys.RawCore { id: 1, active: 25, total: 100, cur_khz: 2_100_000, max_khz: 4_800_000, kind: xray.sys.CORE_KIND_EFF }
+                xray.sys.RawCore { id: 2, active: 80, total: 100, cur_khz: 4_650_000, max_khz: 4_800_000, kind: xray.sys.CORE_KIND_PERF }
+                xray.sys.RawCore { id: 3, active: 10, total: 100, cur_khz: 1_200_000, max_khz: 4_800_000, kind: xray.sys.CORE_KIND_PERF }
             ]
             disks: [
-                xray.sys.RawDisk { mount: "/", device: "/dev/disk3s1", fstype: "apfs", total_bytes: 1_000_000_000_000, used_bytes: 420_000_000_000, avail_bytes: 580_000_000_000, label: "Macintosh HD", is_system: false, is_readonly: false }
+                xray.sys.RawDisk { mount: "/", device: "/dev/disk3s1", fstype: "apfs", total_bytes: 1_000_000_000_000, used_bytes: 420_000_000_000, avail_bytes: 580_000_000_000, label: "Macintosh HD", is_system: false, is_readonly: false, files_total: 1000, files_free: 120 }
                 xray.sys.RawDisk { mount: "/Library/Developer/CoreSimulator/Volumes/iOS_23F77", device: "/dev/disk5s1", fstype: "apfs", total_bytes: 16_800_000_000, used_bytes: 16_400_000_000, avail_bytes: 400_000_000, label: "iOS_23F77", is_system: true, is_readonly: true }
             ]
             nets: [
-                xray.sys.RawNet { iface: "en0", rx_bytes: 20_000_000, tx_bytes: 4_000_000, is_up: true, label: "Wi-Fi", kind: "wifi", ipv4: "192.168.1.42" }
+                xray.sys.RawNet { iface: "en0", rx_bytes: 20_000_000, tx_bytes: 4_000_000, is_up: true, label: "Wi-Fi", kind: "wifi", ipv4: "192.168.1.42", speed_mbps: 866, signal_dbm: -58, ssid: "Home 5G", rx_pkts: 9000, tx_pkts: 4000 }
                 xray.sys.RawNet { iface: "anpi0", rx_bytes: 0, tx_bytes: 0, is_up: true, label: "Thunderbolt Link", kind: "virtual", ipv4: "" }
             ]
             gpus: [
@@ -56,8 +56,59 @@ priv layer FakeProbe: xray.sys.SystemProbe {
                 xray.sys.RawThermal { label: "CPU Package", temp_c_x10: 615 }
                 xray.sys.RawThermal { label: "GPU Die", temp_c_x10: 540 }
             ]
+            drives: [
+                xray.sys.RawDrive { name: "nvme0n1", model: "Samsung SSD 990 PRO 1TB", kind: "NVMe", size_bytes: 1_000_204_886_016, read_bytes: 10_000_000, write_bytes: 5_000_000, read_ops: 900, write_ops: 400, read_ms: 300, write_ms: 500, busy_ms: 700, temp_c_x10: 418 }
+            ]
+            sensors: [
+                xray.sys.RawSensor { kind: "fan", label: "CPU fan", value: 1840 }
+                xray.sys.RawSensor { kind: "power", label: "GPU", value: 9915 }
+            ]
+            ports: [
+                xray.sys.RawPort { port: 3000, scope: "*", pid: 1001 }
+                xray.sys.RawPort { port: 5432, scope: "l", pid: 2005 }
+            ]
+            vitals: xray.sys.RawVitals {
+                has_psi: true
+                psi_cpu_some10: 420
+                psi_mem_some10: 10
+                psi_io_some10: 160
+                has_mem_makeup: true
+                mem_apps: 10 * 1024 * 1024 * 1024
+                mem_shared: 1024 * 1024 * 1024
+                mem_cache: 6 * 1024 * 1024 * 1024
+                mem_kernel: 2 * 1024 * 1024 * 1024
+                mem_compressed: 512 * 1024 * 1024
+                mem_free: 8 * 1024 * 1024 * 1024
+                mem_dirty: 12 * 1024 * 1024
+                compressed_orig: 1536 * 1024 * 1024
+                has_paging: true
+                has_oom: true
+                oom_kills: 3
+                procs_running: 2
+                cpu_governor: "powersave"
+                cpu_driver: "amd-pstate-epp"
+                cpu_epp: "balance_performance"
+                cpu_phys_cores: 4
+                bat_health_x10: 912
+                bat_cycles: 412
+                bat_full_mwh: 58_200
+                bat_design_mwh: 63_800
+                bat_charge_limit: 80
+                net_gateway: "192.168.1.1"
+                net_gateway_iface: "en0"
+                net_dns: "1.1.1.1"
+                sys_vendor: "Framework"
+                sys_model: "Laptop 13"
+                sys_board: "FRANMDCP07"
+                sys_bios: "03.05"
+                sys_bios_date: "2026-03-12"
+                sys_kernel: "6.12.4"
+                sys_arch: "x86_64"
+                sys_os: "Arch Linux"
+                sys_desktop: "Hyprland"
+            }
             procs: [
-                xray.sys.RawProc { pid: 1001, ppid: 1, uid: 501, rss_bytes: 1_200_000_000, cpu_ticks: 400, state: "R", user: "dev", name: "chrome", cmdline: "/Applications/Chrome --main" }
+                xray.sys.RawProc { pid: 1001, ppid: 1, uid: 501, rss_bytes: 1_200_000_000, cpu_ticks: 400, state: "R", user: "dev", name: "chrome", cmdline: "/Applications/Chrome --main", threads: 42, age_secs: 11_520, io_read_bytes: 2_000_000_000, io_write_bytes: 300_000_000, io_known: true, swap_bytes: 64 * 1024 * 1024 }
                 xray.sys.RawProc { pid: 1002, ppid: 1001, uid: 501, rss_bytes: 800_000_000, cpu_ticks: 200, state: "S", user: "dev", name: "chrome", cmdline: "/Applications/Chrome --type=renderer" }
                 xray.sys.RawProc { pid: 2005, ppid: 1, uid: 0, rss_bytes: 40_000_000, cpu_ticks: 10, state: "S", user: "root", name: "daemon", cmdline: "/usr/sbin/daemon" }
             ]
@@ -210,43 +261,174 @@ priv fn hw_scene(vw: f32, vh: f32) -> ui.Scene<Msg> needs { xray.sys.SystemProbe
     w
 }
 
-test "hardware cards align in rows of equal height and stretch to the window" {
+test "hardware cards align in rows of equal height and fill a tall window" {
     provide { FakeProbe } {
-        let w = hw_scene(1000.0, 667.0)
+        let w = hw_scene(1000.0, 2400.0)
         let cpu = hw_rect(w, ["hw_cpu_card"])
+        let mem = hw_rect(w, ["hw_mid_grid", "hw_mem_card"])
         let disks = hw_rect(w, ["hw_mid_grid", "hw_disks_card"])
-        let nets = hw_rect(w, ["hw_mid_grid", "hw_nets_card"])
+        let nets = hw_rect(w, ["hw_net_grid", "hw_nets_card"])
+        let sensors = hw_rect(w, ["hw_net_grid", "hw_sensors_card"])
         let gpu = hw_rect(w, ["hw_bot_grid", "hw_gpu_card"])
-        let sensors = hw_rect(w, ["hw_bot_grid", "hw_sensors_card"])
+        let sys = hw_rect(w, ["hw_bot_grid", "hw_sys_card"])
 
         // Each row: same top, same height, same width; columns share their left edges.
-        assert disks.y == nets.y && disks.h == nets.h && disks.w == nets.w
-        assert gpu.y == sensors.y && gpu.h == sensors.h && gpu.w == sensors.w
-        assert disks.x == gpu.x && nets.x == sensors.x && disks.x == cpu.x
-        assert nets.x + nets.w == cpu.x + cpu.w
+        assert mem.y == disks.y && mem.h == disks.h && mem.w == disks.w
+        assert nets.y == sensors.y && nets.h == sensors.h && nets.w == sensors.w
+        assert gpu.y == sys.y && gpu.h == sys.h && gpu.w == sys.w
+        assert mem.x == nets.x && nets.x == gpu.x && mem.x == cpu.x
+        assert disks.x + disks.w == cpu.x + cpu.w && sys.x == disks.x
+
+        // Rows follow one another without overlapping.
+        assert cpu.y + cpu.h <= mem.y && mem.y + mem.h <= nets.y && nets.y + nets.h <= gpu.y
 
         // Card titles sit on one line across a row.
         let gt = hw_rect(w, ["hw_bot_grid", "hw_gpu_card", "gtitle"])
-        let st = hw_rect(w, ["hw_bot_grid", "hw_sensors_card", "stitle"])
-        assert gt.y == st.y && gt.h == st.h
+        let yt = hw_rect(w, ["hw_bot_grid", "hw_sys_card", "ytitle"])
+        assert gt.y == yt.y && gt.h == yt.h
 
-        // The two rows share the spare height and the page ends near the bottom of the window.
-        let diff = if disks.h > gpu.h { disks.h - gpu.h } else { gpu.h - disks.h }
-        assert diff < 16.0
+        // The last row takes the spare height, so the page ends at the bottom of the window.
         let bottom = gpu.y + gpu.h
-        assert bottom > 667.0 - 14.0 - 12.0 && bottom <= 667.0 - 14.0
+        assert bottom > 2400.0 - 14.0 - 12.0 && bottom <= 2400.0 - 14.0
     }
 }
 
 test "hardware rows keep their content height in a short window instead of squashing" {
     provide { FakeProbe } {
-        let tall = hw_scene(1000.0, 2000.0)
+        let tall = hw_scene(1000.0, 2400.0)
         let short = hw_scene(1000.0, 380.0)
-        let short_sensors = hw_rect(short, ["hw_bot_grid", "hw_sensors_card"])
-        let short_disks = hw_rect(short, ["hw_mid_grid", "hw_disks_card"])
-        assert short_sensors.h > 150.0 && short_disks.h > 100.0
+        let short_sys = hw_rect(short, ["hw_bot_grid", "hw_sys_card"])
+        let short_mem = hw_rect(short, ["hw_mid_grid", "hw_mem_card"])
+        assert short_sys.h > 150.0 && short_mem.h > 150.0
         // Content is taller than the window, so the page scrolls rather than clipping cards.
-        assert short_sensors.y + short_sensors.h > 380.0
-        assert hw_rect(tall, ["hw_bot_grid", "hw_sensors_card"]).h > short_sensors.h
+        assert short_sys.y + short_sys.h > 380.0
+        assert hw_rect(tall, ["hw_bot_grid", "hw_sys_card"]).h > short_sys.h
+    }
+}
+
+test "findings can be dismissed, reopened, and lead to the app they name" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // chrome listens on every address: that is the finding the fake machine produces.
+        let before = visible_insights(s)
+        assert !before.is_empty()
+        let key = before[0].key.clone()
+        handle_msg(mut s, .DismissInsight { key }, mut cmds)
+        assert visible_insights(s).len() == before.len() - 1
+        // A dismissal survives the next sample while the finding still holds.
+        handle_msg(mut s, .Tick, mut cmds)
+        assert visible_insights(s).len() == before.len() - 1
+        handle_msg(mut s, .ToggleAllInsights, mut cmds)
+        assert visible_insights(s).len() == before.len()
+
+        handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+        handle_msg(mut s, .FocusProcess { name: "chrome" }, mut cmds)
+        assert s.tab is .Overview && s.query == "chrome"
+        assert s.selected_key is .Some(k) && k == "g:chrome"
+    }
+}
+
+test "the listening filter keeps only apps with an open port and names the port" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.snap.listening_count == 2
+        handle_msg(mut s, .ToggleListening, mut cmds)
+        assert s.rows.len() == 2
+        for i in 0..s.rows.len() { assert !s.rows[i].ports.is_empty() }
+        handle_msg(mut s, .ToggleListening, mut cmds)
+        handle_msg(mut s, .SetQuery { text: ":5432" }, mut cmds)
+        assert s.rows.len() == 1 && s.rows[0].name == "daemon" && !s.rows[0].ports_exposed
+
+        handle_msg(mut s, .ClearQuery, mut cmds)
+        handle_msg(mut s, .SetSort { key: .Disk }, mut cmds)
+        assert s.sort_key is .Disk && s.sort_desc
+    }
+}
+
+test "selection detail spells out what the table has no column for" {
+    let row = xray.model.DisplayRow {
+        threads: 42
+        age_secs: 11_520
+        swap_bytes: 64 * 1024 * 1024
+        io_known: true
+        io_read_total: 2 * 1024 * 1024 * 1024
+        io_write_total: 512 * 1024 * 1024
+        nice: 5
+        ports: [3000, 5432]
+        ports_exposed: true
+        grow_bytes: 256 * 1024 * 1024
+        grow_secs: 600
+    }
+    assert selection_detail(row) == "42 threads · running 3h 12m · 64.0 MB swapped out · disk 2.0 GB read, 512.0 MB written · low priority (nice 5) · listening on :3000 :5432, open to the network · grew 256.0 MB in 10m"
+    assert selection_detail(xray.model.DisplayRow {}) == ""
+}
+
+test "hardware labels read as plain statements" {
+    assert health_chip_label(0) == "All clear"
+    assert health_chip_label(1) == "1 finding"
+    assert health_chip_label(4) == "4 findings"
+    assert cpu_topology_label(xray.model.Snapshot { cpu_count: 14, cpu_perf_cores: 6, cpu_eff_cores: 8 }) == "6 performance + 8 efficiency cores"
+    assert cpu_topology_label(xray.model.Snapshot { cpu_count: 16, cpu_phys_cores: 8 }) == "8 cores · 16 threads"
+    assert cpu_topology_label(xray.model.Snapshot { cpu_count: 4 }) == "4 logical threads"
+    assert compression_ratio_label(3 * 1024, 1024) == "3.0×"
+    assert compression_ratio_label(0, 1024) == "" && compression_ratio_label(10, 0) == ""
+    let bat = xray.model.BatteryView { present: true, health_x10: 912, cycles: 412, full_mwh: 58_200, design_mwh: 63_800, charge_limit: 80 }
+    assert battery_health_label(bat) == "Health 91% · 412 cycles · holds 58.2 of 63.8 Wh · stops charging at 80%"
+    assert battery_health_label(xray.model.BatteryView { present: true }) == ""
+    let wifi = xray.model.NetView { iface: "wlan0", ssid: "Home 5G", signal_dbm: -58, speed_mbps: 866 }
+    assert net_link_label(wifi) == "“Home 5G” · signal -58 dBm (good) · link 866 Mb/s"
+    assert net_link_label(xray.model.NetView { iface: "eth0", speed_mbps: 2500 }) == "link 2.5 Gb/s"
+}
+
+test "both tabs lay out without overflow or overlap at the default and minimum window sizes" {
+    provide { FakeProbe } {
+        let sizes: [f32; 4] = [1140.0, 760.0, 880.0, 580.0]
+        for k in 0..2u64 {
+            for tab in 0..2u64 {
+                let s = init_state()
+                let cmds = ui.Cmds.new<Msg>()
+                if tab == 1 { handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds) }
+                // A selection opens the two-line dock, the tallest state of the process panel.
+                handle_msg(mut s, .SelectRow { row_key: "g:chrome" }, mut cmds)
+                let w = ui.Scene.open<Msg>(8192, sizes[k * 2], sizes[k * 2 + 1])
+                let shell = ui.FakeShell {}
+                let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+                let found = ui.lint_layout(w, ui.LayoutLintConfig {})
+                let report = ""
+                for i in 0..found.len() {
+                    report.push("${found[i].rule.slug()}: ${found[i].detail}\n")
+                }
+                assert report == ""
+            }
+        }
+    }
+}
+
+test "this machine's real readings flow through the engine and draw both tabs" {
+    provide { xray.sys.XraySys, xray.sys.SystemProbe.Live } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // A second sample turns the counters into rates.
+        handle_msg(mut s, .Tick, mut cmds)
+        assert s.snap.cpu_count >= 1 && s.snap.mem_total_bytes > 0
+        assert s.snap.thread_total >= 1
+        // The make-up of memory can never claim more than the machine has.
+        let m = s.snap.mem
+        if m.available {
+            assert m.apps + m.shared + m.kernel + m.wired + m.compressed + m.other + m.cache <= s.snap.mem_total_bytes
+        }
+
+        let v = ui.View.new<Msg>(16384, 1140.0, 760.0)
+        v.begin()
+        draw_app(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > 40
+        handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+        v.begin()
+        draw_app(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > 60
     }
 }

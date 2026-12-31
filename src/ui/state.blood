@@ -38,6 +38,13 @@ pub enum Msg {
     DismissToast
     ToggleSystemDisks
     ToggleIdleNets
+    ToggleListening
+    /// Hide one finding until it changes.
+    DismissInsight { key: str }
+    /// Show every finding, including dismissed ones, or fold the list back to the top few.
+    ToggleAllInsights
+    /// Jump to an app in the process list.
+    FocusProcess { name: str }
 }
 
 pub struct AppState {
@@ -56,6 +63,9 @@ pub struct AppState {
     pub toast: Option<Toast> = .None
     pub show_system_disks: bool = false
     pub show_idle_nets: bool = false
+    pub ports_only: bool = false
+    pub dismissed: Set<str> = Set.new()
+    pub show_all_insights: bool = false
 }
 
 pub fn rebuild_rows(mut s: AppState) {
@@ -66,6 +76,7 @@ pub fn rebuild_rows(mut s: AppState) {
             query: s.query.clone()
             grouped: s.grouped
             high_ram_only: s.high_ram_only
+            ports_only: s.ports_only
             sort_key: s.sort_key
             sort_desc: s.sort_desc
             unattributed_bytes: s.snap.mem_unattributed_bytes
@@ -88,6 +99,7 @@ pub fn rebuild_rows(mut s: AppState) {
 pub fn sample_now(mut s: AppState) needs { xray.sys.SystemProbe } {
     let raw = xray.sys.SystemProbe.sample()
     s.snap = s.engine.ingest(raw)
+    prune_dismissed(mut s)
     rebuild_rows(mut s)
 }
 
@@ -95,6 +107,31 @@ pub fn init_state() -> AppState needs { xray.sys.SystemProbe } {
     let s = AppState { engine: xray.model.TelemetryEngine.new() }
     sample_now(mut s)
     s
+}
+
+/// Findings to show: everything when the list is opened up, otherwise what has not been dismissed.
+pub fn visible_insights(s: AppState) -> Vec<xray.model.Insight> {
+    let out: Vec<xray.model.Insight> = []
+    for i in 0..s.snap.insights.len() {
+        let it = s.snap.insights[i]
+        if s.show_all_insights || !s.dismissed.contains(it.key) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+/// Forget dismissals of findings that no longer hold, so one that comes back is shown again.
+priv fn prune_dismissed(mut s: AppState) {
+    if s.dismissed.is_empty() { return }
+    let keep: Set<str> = Set.new()
+    for i in 0..s.snap.insights.len() {
+        let key = s.snap.insights[i].key
+        if s.dismissed.contains(key) {
+            let _ = keep.insert(key.clone())
+        }
+    }
+    s.dismissed = move keep
 }
 
 pub fn find_selected_row(s: AppState) -> Option<xray.model.DisplayRow> {
@@ -188,7 +225,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                 s.sort_key = key
                 s.sort_desc = match key {
                     .Name | .Pid => false
-                    .Memory | .Cpu => true
+                    .Memory | .Cpu | .Disk => true
                 }
             }
             rebuild_rows(mut s)
@@ -243,6 +280,32 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .ToggleIdleNets => {
             s.show_idle_nets = !s.show_idle_nets
+        }
+        .ToggleListening => {
+            s.ports_only = !s.ports_only
+            rebuild_rows(mut s)
+        }
+        .DismissInsight { key } => {
+            let _ = s.dismissed.insert(move key)
+        }
+        .ToggleAllInsights => {
+            s.show_all_insights = !s.show_all_insights
+            s.tab = .Overview
+        }
+        .FocusProcess { name } => {
+            s.tab = .Overview
+            s.high_ram_only = false
+            s.ports_only = false
+            s.grouped = true
+            s.selected_key = .None
+            s.query = name.clone()
+            rebuild_rows(mut s)
+            for i in 0..s.rows.len() {
+                if s.rows[i].name == name && !s.rows[i].is_child {
+                    s.selected_key = .Some(s.rows[i].row_key.clone())
+                    break
+                }
+            }
         }
     }
 }

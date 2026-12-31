@@ -121,3 +121,90 @@ pub fn truncate_text(s: str, max_bytes: u64) -> str {
     let prefix: view str = s[0..cut]
     "${prefix}…"
 }
+
+/// CPU share on the process scale, where one core is 100% and a busy app can exceed it.
+pub fn format_pct_int_wide(pct: f32) -> str {
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 99_999.0 { 99_999.0 } else { pct }
+    "${(clamped + 0.5).to_u64()}%"
+}
+
+/// A length of time in its two largest units: "45s", "12m", "3h 12m", "2d 4h".
+pub fn format_span(secs: u64) -> str {
+    let days = secs / 86400
+    let hours = (secs % 86400) / 3600
+    let mins = (secs % 3600) / 60
+    if days > 0 {
+        "${days}d ${hours}h"
+    } else if hours > 0 {
+        "${hours}h ${mins}m"
+    } else if mins > 0 {
+        "${mins}m"
+    } else {
+        "${secs}s"
+    }
+}
+
+pub fn format_freq(mhz: u32) -> str {
+    if mhz >= 1000 {
+        let x100 = (mhz + 5) / 10
+        let frac = x100 % 100
+        if frac < 10 { "${x100 / 100}.0${frac} GHz" } else { "${x100 / 100}.${frac} GHz" }
+    } else {
+        "${mhz} MHz"
+    }
+}
+
+pub fn format_watts(mw: u64) -> str {
+    let x10 = (mw + 50) / 100
+    "${x10 / 10}.${x10 % 10} W"
+}
+
+pub fn format_link_speed(mbps: u64) -> str {
+    if mbps >= 1000 {
+        let x10 = mbps / 100
+        if x10 % 10 == 0 { "${x10 / 10} Gb/s" } else { "${x10 / 10}.${x10 % 10} Gb/s" }
+    } else {
+        "${mbps} Mb/s"
+    }
+}
+
+/// Plain-word reading of a Wi-Fi signal level.
+pub fn format_signal_quality(dbm: i32) -> str {
+    if dbm >= -55 {
+        "excellent"
+    } else if dbm >= -67 {
+        "good"
+    } else if dbm >= -77 {
+        "fair"
+    } else {
+        "weak"
+    }
+}
+
+/// Thousands-separated count: 12345 -> "12,345".
+pub fn format_count(n: u64) -> str {
+    if n < 1000 { return "${n}" }
+    let head = format_count(n / 1000)
+    let tail = n % 1000
+    if tail < 10 {
+        "${head},00${tail}"
+    } else if tail < 100 {
+        "${head},0${tail}"
+    } else {
+        "${head},${tail}"
+    }
+}
+
+/// Listening ports as ":3000 :5432", cut to the first `max` with a count of the rest.
+pub fn format_ports(ports: Vec<u32>, max: u64) -> str {
+    let out = ""
+    for i in 0..ports.len() {
+        if i >= max {
+            out.push(" +${ports.len() - max}")
+            break
+        }
+        if i > 0 { out.push(" ") }
+        out.push(":${ports[i]}")
+    }
+    out
+}
