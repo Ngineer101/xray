@@ -14,13 +14,12 @@ priv const HW_ROW_GAP: f32 = 12.0
 /// here shifts a few points between two rows and cannot clip or overflow anything.
 priv const HW_HEADER_EST_H: f32 = 50.0
 priv const HW_TOAST_EST_H: f32 = 52.0
-/// Findings shown on the overview before the list has to be opened up.
-priv const MAX_INSIGHTS_FOLDED: u64 = 3
-priv const COL_PID_W: f32 = 88.0
-priv const COL_USER_W: f32 = 84.0
+priv const COL_PID_W: f32 = 72.0
 priv const COL_CPU_W: f32 = 80.0
 priv const COL_DISK_W: f32 = 92.0
-priv const COL_RAM_W: f32 = 148.0
+priv const COL_RAM_W: f32 = 110.0
+/// Disk throughput above which a process row is highlighted.
+priv const DISK_BUSY_BPS: u64 = 10 * 1024 * 1024
 
 /// Width left inside one of `cols` equal cards laid across the window with `gap` between them.
 priv fn card_inner_w(viewport_w: f32, cols: u64, gap: f32) -> f32 {
@@ -56,11 +55,16 @@ pub fn core_grid_max_cols(inner_w: f32) -> u64 {
     if fit < 2.0 { 2 } else if fit > 8.0 { 8 } else { fit.to_u64() }
 }
 
-/// The header's all-cores average restated on the process table's scale, where one core is 100%.
-pub fn cpu_per_core_label(total_pct: f32, cpu_count: u32) -> str {
-    let n = if cpu_count == 0 { 1u32 } else { cpu_count }
-    let used = (total_pct * n.to_f32()).round().to_u64()
-    "${used}% of ${n * 100}%"
+/// A quiet text button: no box, brightens on hover.
+priv fn link_style(mut v: ui.View<Msg>, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(ink)
+        hover_color: .Some(ink_primary())
+        font: font_ui(11.5, ui.FACE_REGULAR)
+        radius: 5.0
+        pad: ui.Insets.xy(4.0, 2.0)
+    })
 }
 
 priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
@@ -87,19 +91,6 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     let l1 = xray.model.format_load(s.snap.load_1m_x100)
     let host_meta = "${s.snap.hostname} · ${s.snap.os_label} · up ${up} · load ${l1}"
 
-    let found = s.snap.insights.len()
-    let chip_col = if xray.model.worst_severity(s.snap.insights) is .Some(sev) { severity_color(sev) } else { accent_ok() }
-    let chip_st = v.style(ui.Style {
-        bg: .Some(chip_col.with_alpha(0.10))
-        hover_bg: .Some(chip_col.with_alpha(0.18))
-        border: .Some(chip_col.with_alpha(0.34))
-        border_w: 1.0
-        radius: 99.0
-        pad: ui.Insets.xy(10.0, 4.0)
-    })
-    let chip_dot_st = v.style(ui.Style { bg: .Some(chip_col), radius: 3.5 })
-    let chip_txt_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(11.5, ui.FACE_MEDIUM) })
-
     v.row("header", ui.Box { style: bar_st, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
         v.row("brand_group", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             icon_pulse(mut v, "brand_ico", 16.0, accent_ice())
@@ -107,297 +98,139 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
             v.text("host_meta", host_meta, meta_st)
         }
         v.row("nav_tabs", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            v.row("health_chip", ui.Box { style: chip_st, w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                v.on_click(.ToggleAllInsights)
-                v.rect("dot", ui.Box { style: chip_dot_st, w: .Fixed(7.0), h: .Fixed(7.0) })
-                v.text("txt", health_chip_label(found), chip_txt_st)
-            }
-            v.spacer("chip_gap", .Fixed(4.0), .Fixed(1.0))
             v.button_styled("tab_overview", "Overview", tab_overview_st, .SetTab { tab: .Overview })
             v.button_styled("tab_hardware", "Hardware", tab_hw_st, .SetTab { tab: .Hardware })
         }
     }
 }
 
-/// The header's one-line verdict on the machine.
-pub fn health_chip_label(found: u64) -> str {
-    if found == 0 {
-        "All clear"
-    } else if found == 1 {
-        "1 finding"
-    } else {
-        "${found} findings"
-    }
+/// The opening sentence of a finding's explanation, for the one-line summary.
+pub fn first_sentence(text: str) -> str {
+    let parts = text.split(". ")
+    if parts.len() <= 1 { return text.clone() }
+    "${parts[0]}."
 }
 
-/// What xray noticed, most severe first: each row says what is wrong, why, and where to look.
+/// What xray noticed. Folded, it is one line for the most serious finding; opened, each finding
+/// gets its full explanation. Nothing is drawn when there is nothing to say.
 priv fn draw_insights(s: AppState, mut v: ui.View<Msg>) {
     let items = visible_insights(s)
     if items.is_empty() { return }
-    let limit = if s.show_all_insights || items.len() <= MAX_INSIGHTS_FOLDED { items.len() } else { MAX_INSIGHTS_FOLDED }
-    let panel_st = v.style(ui.Style {
+    let shown = if s.show_all_insights { items.len() } else { 1u64 }
+    let bar_st = v.style(ui.Style {
         bg: .Some(bg_card())
-        border: .Some(border_subtle())
+        border: .Some(severity_color(items[0].severity).with_alpha(0.30))
         border_w: 1.0
-        radius: 12.0
-        corners: .Squircle
+        radius: 10.0
         pad: ui.Insets.xy(14.0, 8.0)
     })
     let title_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.0, ui.FACE_SEMIBOLD) })
     let detail_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
-    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
-    let act_st = v.style(ui.Style {
-        bg: .Some(bg_elevated())
+    let link_st = link_style(mut v, ink_secondary())
+    // Wide enough to be an easy target despite being a single glyph.
+    let quiet_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
         hover_bg: .Some(bg_hover())
-        pressed_bg: .Some(bg_pressed())
-        border: .Some(border_subtle())
-        border_w: 1.0
-        color: .Some(ink_secondary())
+        color: .Some(ink_muted())
         hover_color: .Some(ink_primary())
-        font: font_ui(11.0, ui.FACE_MEDIUM)
-        radius: 6.0
-        pad: ui.Insets.xy(9.0, 3.0)
+        font: font_ui(12.0, ui.FACE_REGULAR)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 2.0)
     })
-    let dot_crit_st = v.style(ui.Style { bg: .Some(severity_color(.Critical)), radius: 3.5 })
-    let dot_warn_st = v.style(ui.Style { bg: .Some(severity_color(.Warn)), radius: 3.5 })
-    let dot_info_st = v.style(ui.Style { bg: .Some(severity_color(.Info)), radius: 3.5 })
 
-    v.col("insights", ui.Box { style: panel_st, gap: 5.0 }) { mut v =>
-        for i in 0..limit {
+    v.col("insights", ui.Box { style: bar_st, gap: 7.0 }) { mut v =>
+        for i in 0..shown {
             let it = items[i]
-            let dot_st = match it.severity {
-                .Critical => dot_crit_st
-                .Warn => dot_warn_st
-                .Info => dot_info_st
-            }
+            let dot_st = v.style(ui.Style { bg: .Some(severity_color(it.severity)), radius: 3.5 })
+            let detail = if s.show_all_insights { it.detail.clone() } else { first_sentence(it.detail) }
             v.row_ix(i, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                 v.rect("dot", ui.Box { style: dot_st, w: .Fixed(7.0), h: .Fixed(7.0) })
                 v.text("title", it.title, title_st)
-                v.text_box("detail", it.detail, .Fill, .Hug, detail_st)
+                v.text_box("detail", detail, .Fill, .Hug, detail_st)
                 if !it.focus_proc.is_empty() {
-                    v.button_styled("act", "Show in list", act_st, .FocusProcess { name: it.focus_proc.clone() })
+                    v.button_styled("act", "Show ${xray.model.truncate_text(it.focus_proc, 18)}", link_st, .FocusProcess { name: it.focus_proc.clone() })
                 } else if it.open_hardware {
-                    v.button_styled("act", "Details", act_st, .SetTab { tab: .Hardware })
+                    v.button_styled("act", "Details", link_st, .SetTab { tab: .Hardware })
                 }
-                v.button_styled("dismiss", "×", act_st, .DismissInsight { key: it.key.clone() })
-            }
-        }
-        if s.show_all_insights {
-            v.row("more", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                v.text("more_txt", "Showing every finding, including dismissed ones", dim_st)
-                v.button_styled("more_btn", "Show less", act_st, .ToggleAllInsights)
-            }
-        } else if items.len() > limit {
-            v.row("more", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                v.text("more_txt", "${items.len() - limit} more", dim_st)
-                v.button_styled("more_btn", "Show all", act_st, .ToggleAllInsights)
+                if i == 0 && s.show_all_insights {
+                    v.button_styled("more", "Show less", link_st, .ToggleAllInsights)
+                } else if i == 0 && items.len() > 1 {
+                    v.button_styled("more", "${items.len() - 1} more", link_st, .ToggleAllInsights)
+                }
+                v.button_styled("dismiss", "×", quiet_st, .DismissInsight { key: it.key.clone() })
             }
         }
     }
 }
 
+/// Label row shared by the four overview cards.
+priv fn draw_metric_head(mut v: ui.View<Msg>, label: str, meta: str) {
+    let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(10.5) })
+    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    v.row("head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.text("meta", meta, dim_st)
+    }
+}
+
+/// Each card is one number, its recent history, and one line of context.
 priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
     let card_st = card_style(mut v)
-    let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(10.5) })
-    let sub_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
     let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    let warn_st = v.style(ui.Style { color: .Some(accent_warn()), font: font_num(11.0, ui.FACE_REGULAR) })
     let big_val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(22.0, ui.FACE_SEMIBOLD) })
 
     let spark_w = card_inner_w(v.width(), 4, 10.0)
     let cols: [ui.GridTrack; 4] = [.Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0)]
     v.grid("metrics_grid", ui.Box { gap: 10.0 }, cols) { mut v =>
-        // 1. CPU card
         v.col("cpu_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            v.row("cpu_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.row("cpu_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    icon_cpu(mut v, "cpu_ico", 13.0, ink_icon())
-                    v.text("cpu_lbl", "CPU", lbl_st)
-                }
-                let cpu_meta = if s.snap.cpu_freq_mhz > 0 {
-                    "${s.snap.cpu_count} threads · ${xray.model.format_freq(s.snap.cpu_freq_mhz)}"
-                } else {
-                    "avg of ${s.snap.cpu_count} cores"
-                }
-                v.text("cpu_cores", cpu_meta, dim_st)
-            }
-            v.row("cpu_val_row", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-                v.text("cpu_val", xray.model.format_pct(s.snap.cpu_total_pct), big_val_st)
-                let u_pct = xray.model.format_pct_int(s.snap.cpu_user_pct)
-                let sys_pct = xray.model.format_pct_int(s.snap.cpu_sys_pct)
-                v.text("cpu_split", "usr ${u_pct} · sys ${sys_pct}", sub_st)
-            }
+            draw_metric_head(mut v, "CPU", "${s.snap.cpu_count} threads")
+            v.text("cpu_val", xray.model.format_pct(s.snap.cpu_total_pct), big_val_st)
             draw_sparkline(mut v, "cpu_spark", spark_w, 38.0, s.engine.cpu_history.values, 100.0, spark_primary())
-            draw_meter_fill(mut v, "cpu_bar", 4.0, s.snap.cpu_total_pct, bar_usage_color(s.snap.cpu_total_pct))
-            // Process rows count one core as 100%, so restate the average on that scale.
-            let per_core = cpu_per_core_label(s.snap.cpu_total_pct, s.snap.cpu_count)
-            v.text("cpu_foot", "Load ${xray.model.format_load(s.snap.load_1m_x100)} · ${per_core} per-core", dim_st)
+            v.text("cpu_foot", "Load ${xray.model.format_load(s.snap.load_1m_x100)}", dim_st)
         }
 
-        // 2. Memory card
         v.col("mem_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            v.row("mem_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.row("mem_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    icon_memory(mut v, "mem_ico", 13.0, ink_icon())
-                    v.text("mem_lbl", "MEMORY", lbl_st)
-                }
-                v.text("mem_pct", xray.model.format_pct(s.snap.mem_pct), sub_st)
-            }
-            v.row("mem_val_row", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-                v.text("mem_val", xray.model.format_bytes(s.snap.mem_used_bytes), big_val_st)
-                v.text("mem_tot", "/ ${xray.model.format_bytes(s.snap.mem_total_bytes)}", dim_st)
-            }
+            draw_metric_head(mut v, "MEMORY", "of ${xray.model.format_bytes(s.snap.mem_total_bytes)}")
+            v.text("mem_val", xray.model.format_bytes(s.snap.mem_used_bytes), big_val_st)
             draw_sparkline(mut v, "mem_spark", spark_w, 38.0, s.engine.mem_history.values, 100.0, spark_primary())
-            draw_stacked_meter_fill(mut v, "mem_bar", 4.0, s.snap.mem_pct, bar_usage_color(s.snap.mem_pct), s.snap.mem_cached_pct, bar_secondary())
-            let swap_str = if s.snap.swap_total_bytes > 0 {
-                "Swap ${xray.model.format_bytes_compact(s.snap.swap_used_bytes)}/${xray.model.format_bytes_compact(s.snap.swap_total_bytes)}"
-            } else {
+            let swap_str = if s.snap.swap_total_bytes == 0 {
                 "Swap off"
+            } else if s.snap.swap_used_bytes == 0 {
+                "Swap unused"
+            } else {
+                "Swap ${xray.model.format_bytes(s.snap.swap_used_bytes)}"
             }
-            v.text("mem_foot", "Cached ${xray.model.format_bytes_compact(s.snap.mem_cached_bytes)} · ${swap_str}", dim_st)
+            v.text("mem_foot", swap_str, dim_st)
         }
 
-        // 3. Disk card
         v.col("disk_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            let root_pct: f32 = if !s.snap.disks.is_empty() { s.snap.disks[0].used_pct } else { 0.0 }
-            let root_lbl = if !s.snap.disks.is_empty() {
-                "${s.snap.disks[0].mount} ${xray.model.format_pct_int(root_pct)}"
+            let has_root = !s.snap.disks.is_empty()
+            let root_lbl = if has_root {
+                "${xray.model.truncate_text(s.snap.disks[0].mount, 16)} ${xray.model.format_pct_int(s.snap.disks[0].used_pct)}"
             } else {
-                "I/O"
+                ""
             }
-            v.row("disk_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.row("disk_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    icon_disk(mut v, "disk_ico", 13.0, ink_icon())
-                    v.text("disk_lbl", "DISK", lbl_st)
-                }
-                v.text("disk_root", root_lbl, dim_st)
-            }
-            let total_io = s.snap.disk_read_bps + s.snap.disk_write_bps
-            v.row("disk_val_row", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-                v.text("disk_val", xray.model.format_rate(total_io), big_val_st)
-                v.text("disk_rw", "R ${xray.model.format_bytes_compact(s.snap.disk_read_bps)} · W ${xray.model.format_bytes_compact(s.snap.disk_write_bps)}", dim_st)
-            }
+            draw_metric_head(mut v, "DISK", root_lbl)
+            v.text("disk_val", xray.model.format_rate(s.snap.disk_read_bps + s.snap.disk_write_bps), big_val_st)
             let dmax = s.engine.disk_read_history.max_val(s.engine.disk_write_history.max_val(1024.0 * 1024.0))
             draw_dual_sparkline(mut v, "disk_spark", spark_w, 38.0, s.engine.disk_read_history.values, s.engine.disk_write_history.values, dmax, spark_primary(), spark_secondary())
-            draw_meter_fill(mut v, "disk_bar", 4.0, root_pct, bar_usage_color(root_pct))
-            let free_txt = if !s.snap.disks.is_empty() && s.snap.disks[0].eta_full_secs > 0 {
-                "Full in about ${xray.model.format_span(s.snap.disks[0].eta_full_secs)} at this rate"
-            } else if !s.snap.disks.is_empty() {
-                "${xray.model.format_bytes(s.snap.disks[0].avail_bytes)} free of ${xray.model.format_bytes(s.snap.disks[0].total_bytes)}"
+            if has_root && s.snap.disks[0].eta_full_secs > 0 {
+                v.text("disk_foot", "Full in about ${xray.model.format_span(s.snap.disks[0].eta_full_secs)}", warn_st)
+            } else if has_root {
+                v.text("disk_foot", "${xray.model.format_bytes(s.snap.disks[0].avail_bytes)} free", dim_st)
             } else {
-                "No mounted volumes"
+                v.text("disk_foot", "No mounted volumes", dim_st)
             }
-            v.text("disk_foot", free_txt, dim_st)
         }
 
-        // 4. Network card
         v.col("net_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            let net_iface_lbl = xray.model.primary_net_label(s.snap.nets)
-            v.row("net_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.row("net_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    icon_network(mut v, "net_ico", 13.0, ink_icon())
-                    v.text("net_lbl", "NETWORK", lbl_st)
-                }
-                v.text("net_iface", net_iface_lbl, dim_st)
-            }
-            v.row("net_val_row", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-                v.text("net_val", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)}", big_val_st)
-                v.text("net_tx", "↑ ${xray.model.format_bytes_compact(s.snap.net_tx_bps)}/s", sub_st)
-            }
+            draw_metric_head(mut v, "NETWORK", xray.model.primary_net_label(s.snap.nets))
+            v.text("net_val", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)}", big_val_st)
             let nmax = s.engine.net_rx_history.max_val(s.engine.net_tx_history.max_val(64.0 * 1024.0))
             draw_dual_sparkline(mut v, "net_spark", spark_w, 38.0, s.engine.net_rx_history.values, s.engine.net_tx_history.values, nmax, spark_primary(), spark_secondary())
-            v.spacer("net_sp", .Fill, .Fixed(4.0))
-            v.text("net_foot", "Total ↓ ${xray.model.format_bytes_compact(s.snap.net_rx_total)} · ↑ ${xray.model.format_bytes_compact(s.snap.net_tx_total)}", dim_st)
+            v.text("net_foot", "↑ ${xray.model.format_rate(s.snap.net_tx_bps)}", dim_st)
         }
-    }
-}
-
-priv fn draw_hardware_strip(s: AppState, mut v: ui.View<Msg>) {
-    let has_gpu = !s.snap.gpus.is_empty()
-    let has_bat = s.snap.battery.present
-    let has_therm = !s.snap.thermals.is_empty()
-    let has_power = !s.snap.powers.is_empty()
-    if !has_gpu && !has_bat && !has_therm && !has_power { return }
-
-    let strip_st = v.style(ui.Style {
-        bg: .Some(bg_card())
-        border: .Some(border_subtle())
-        border_w: 1.0
-        radius: 10.0
-        pad: ui.Insets.xy(14.0, 8.0)
-    })
-    let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(10.0) })
-    let val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_MEDIUM) })
-    let dim_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
-    let link_st = v.style(ui.Style {
-        bg: .Some(bg_elevated())
-        hover_bg: .Some(bg_hover())
-        border: .Some(border_subtle())
-        border_w: 1.0
-        color: .Some(ink_secondary())
-        hover_color: .Some(ink_primary())
-        font: font_ui(11.0, ui.FACE_MEDIUM)
-        radius: 6.0
-        pad: ui.Insets.xy(9.0, 4.0)
-    })
-
-    v.row("hw_strip", ui.Box { style: strip_st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
-        v.row("hw_items", ui.Box { w: .Hug, align: .Center, gap: 22.0 }) { mut v =>
-            if has_gpu {
-                let g = s.snap.gpus[0]
-                v.row("strip_gpu", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                    icon_gpu(mut v, "gico", 13.0, ink_icon())
-                    v.text("glbl", "GPU", lbl_st)
-                    v.text("gval", xray.model.format_pct_int(g.util_pct), val_st)
-                    if g.vram_total_bytes > 0 {
-                        v.text("gvram", "${xray.model.format_bytes_compact(g.vram_used_bytes)}/${xray.model.format_bytes_compact(g.vram_total_bytes)}", dim_st)
-                    }
-                    if g.temp_c_x10 > 0 {
-                        v.text("gtemp", xray.model.format_temp(g.temp_c_x10), dim_st)
-                    }
-                }
-            }
-            if has_bat {
-                let b = s.snap.battery
-                let b_pct = b.pct_x10.to_f32() / 10.0
-                let b_ico_col = if b_pct < 20.0 { accent_danger() } else { ink_icon() }
-                v.row("strip_bat", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                    icon_battery(mut v, "bico", 14.0, b_ico_col)
-                    v.text("blbl", "BATTERY", lbl_st)
-                    v.text("bval", xray.model.format_pct_int(b_pct), val_st)
-                    v.text("bst", xray.model.format_battery_state(b.state), dim_st)
-                }
-            }
-            if has_power {
-                let pw = s.snap.powers[0]
-                v.row("strip_pow", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                    v.text("plbl", "POWER", lbl_st)
-                    v.text("pval", xray.model.format_watts(pw.mw), val_st)
-                    v.text("psrc", xray.model.truncate_text(pw.label, 18), dim_st)
-                }
-            }
-            if has_therm {
-                let t = s.snap.thermals[0]
-                let tcol = thermal_color(t.temp_c_x10)
-                let tval_st = v.style(ui.Style { color: .Some(tcol), font: font_num(12.0, ui.FACE_MEDIUM) })
-                v.row("strip_therm", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                    icon_thermal(mut v, "tico", 13.0, if t.temp_c_x10 >= 850 { accent_danger() } else { ink_icon() })
-                    v.text("tlbl", "THERMAL", lbl_st)
-                    v.text("tval", xray.model.format_temp(t.temp_c_x10), tval_st)
-                    v.text("tsrc", xray.model.truncate_text(t.label, 24), dim_st)
-                }
-            }
-        }
-        v.button_styled("hw_more", "All sensors →", link_st, .SetTab { tab: .Hardware })
-    }
-}
-
-pub fn sort_key_name(key: xray.model.SortKey) -> str {
-    match key {
-        .Memory => "RAM"
-        .Cpu => "CPU"
-        .Disk => "Disk"
-        .Name => "Name"
-        .Pid => "PID"
     }
 }
 
@@ -415,14 +248,6 @@ pub fn unreadable_notice(count: u64) -> str {
     "${count} ${noun} unreadable · run with sudo for full memory"
 }
 
-pub fn sort_footer_label(key: xray.model.SortKey, desc: bool) -> str {
-    let dir = if desc { "↓" } else { "↑" }
-    "Sorted by ${sort_key_name(key)} ${dir}"
-}
-
-/// Disk throughput above which a process row is highlighted.
-priv const DISK_BUSY_BPS: u64 = 10 * 1024 * 1024
-
 /// A column title that sorts the process list by `col` when clicked.
 priv fn draw_sort_header(s: AppState, mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, right: bool, col: xray.model.SortKey) {
     let ink = if s.sort_key == col { ink_primary() } else { ink_muted() }
@@ -439,25 +264,20 @@ priv fn draw_sort_header(s: AppState, mut v: ui.View<Msg>, key: str, label: str,
     }
 }
 
-/// The second line of the selection dock: what the table has no column for.
+/// What the selection line says about a row beyond its name: the facts the table has no column for.
 pub fn selection_detail(row: xray.model.DisplayRow) -> str {
     let parts: Vec<str> = []
-    if row.threads > 0 {
-        parts.push(if row.threads == 1 { "1 thread" } else { "${xray.model.format_count(row.threads)} threads" })
+    if row.proc_count > 1 {
+        parts.push("${row.proc_count} processes")
+    } else if !row.pid_label.is_empty() {
+        parts.push("PID ${row.pid_label}")
     }
+    if !row.user.is_empty() { parts.push(row.user.clone()) }
     if row.age_secs > 0 {
         parts.push("running ${xray.model.format_span(row.age_secs)}")
     }
     if row.swap_bytes > 0 {
         parts.push("${xray.model.format_bytes(row.swap_bytes)} swapped out")
-    }
-    if row.io_known && (row.io_read_total > 0 || row.io_write_total > 0) {
-        parts.push("disk ${xray.model.format_bytes(row.io_read_total)} read, ${xray.model.format_bytes(row.io_write_total)} written")
-    }
-    if row.nice > 0 {
-        parts.push("low priority (nice ${row.nice})")
-    } else if row.nice < 0 {
-        parts.push("high priority (nice ${row.nice})")
     }
     if !row.ports.is_empty() {
         let reach = if row.ports_exposed { "open to the network" } else { "this machine only" }
@@ -500,21 +320,14 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
     })
     let grouped_st = pill_style(mut v, s.grouped)
     let hi_ram_st = pill_style(mut v, s.high_ram_only)
-    let ports_st = pill_style(mut v, s.ports_only)
     let clear_st = pill_style(mut v, false)
 
     v.col("proc_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 9.0 }) { mut v =>
-        // Toolbar
-        let shown_limit = if s.rows.len() > MAX_VISIBLE_ROWS { MAX_VISIBLE_ROWS } else { s.rows.len() }
-        let proc_count_lbl = if s.rows.len() > MAX_VISIBLE_ROWS {
-            "top ${shown_limit} of ${s.rows.len()} · ${s.snap.proc_total_count} total"
-        } else {
-            "${s.rows.len()} shown · ${s.snap.proc_total_count} total"
-        }
+        let limit = if s.rows.len() > MAX_VISIBLE_ROWS { MAX_VISIBLE_ROWS } else { s.rows.len() }
         v.row("proc_toolbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
             v.row("proc_title_grp", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                v.text("proc_title", "Tasks & Processes", title_st)
-                v.text("proc_count", proc_count_lbl, dim_st)
+                v.text("proc_title", "Processes", title_st)
+                v.text("proc_count", "${s.snap.proc_total_count}", dim_st)
             }
             v.row("proc_controls", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.row("search_wrap", ui.Box { style: search_wrap_st, w: .Fixed(214.0), h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
@@ -524,71 +337,57 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                         h: .Fixed(28.0)
                         style: field_st
                     }
-                    v.field("search_box", "Filter by name, PID, user, :port", s.query, fspec, { move txt => .SetQuery { text: move txt } })
+                    v.field("search_box", "Filter by name, PID, or :port", s.query, fspec, { move txt => .SetQuery { text: move txt } })
                 }
                 if !s.query.is_empty() {
                     v.button_styled("clear_q", "×", clear_st, .ClearQuery)
                 }
                 v.button_styled("toggle_grp", if s.grouped { "Grouped" } else { "Flat" }, grouped_st, .ToggleGrouped)
-                let hi_lbl = if s.snap.high_ram_count > 0 { "High RAM (${s.snap.high_ram_count})" } else { "High RAM" }
-                v.button_styled("toggle_hi", hi_lbl, hi_ram_st, .ToggleHighRam)
-                if s.snap.listening_count > 0 || s.ports_only {
-                    v.button_styled("toggle_ports", "Listening (${s.snap.listening_count})", ports_st, .ToggleListening)
-                }
+                v.button_styled("toggle_hi", "High RAM", hi_ram_st, .ToggleHighRam)
             }
         }
 
-        // Table column header
-        let th_st = v.style(ui.Style {
-            color: .Some(ink_muted())
-            font: font_micro_upper(10.0)
-        })
         let divider_st = v.style(ui.Style { bg: .Some(border_subtle()) })
-
+        // Column titles sort the list; a second click flips the direction.
         v.row("table_head", ui.Box { pad: ui.Insets.xy(10.0, 2.0), align: .Center, gap: 8.0 }) { mut v =>
-            // Column titles sort the list; a second click flips the direction.
-            draw_sort_header(s, mut v, "th_name", "PROCESS / APPLICATION", .Fill, false, .Name)
-            draw_sort_header(s, mut v, "th_pid", "PID / TASKS", .Fixed(COL_PID_W), true, .Pid)
-            v.text_box("th_user", "USER", .Fixed(COL_USER_W), .Hug, th_st)
-            draw_sort_header(s, mut v, "th_cpu", "CPU / CORE", .Fixed(COL_CPU_W), true, .Cpu)
-            draw_sort_header(s, mut v, "th_disk", "DISK I/O", .Fixed(COL_DISK_W), true, .Disk)
+            draw_sort_header(s, mut v, "th_name", "NAME", .Fill, false, .Name)
+            draw_sort_header(s, mut v, "th_pid", "PID", .Fixed(COL_PID_W), true, .Pid)
+            draw_sort_header(s, mut v, "th_cpu", "CPU", .Fixed(COL_CPU_W), true, .Cpu)
+            draw_sort_header(s, mut v, "th_disk", "DISK", .Fixed(COL_DISK_W), true, .Disk)
             draw_sort_header(s, mut v, "th_ram", "MEMORY", .Fixed(COL_RAM_W), true, .Memory)
         }
         v.rect("th_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
 
-        // Hoist row styles outside loop
+        // Row styles are interned once, outside the loop.
         let row_plain_st = v.style(ui.Style {
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(bg_hover())
             pressed_bg: .Some(bg_pressed())
             radius: 7.0
-            pad: ui.Insets.xy(10.0, 6.0)
+            pad: ui.Insets.xy(10.0, 8.0)
         })
         let row_sel_st = v.style(ui.Style {
             bg: .Some(bg_selected())
             hover_bg: .Some(bg_selected())
-            border: .Some(border_selected())
-            border_w: 1.0
             radius: 7.0
-            pad: ui.Insets.xy(10.0, 6.0)
+            pad: ui.Insets.xy(10.0, 8.0)
         })
         let row_child_st = v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0x171A21u32, 0.75))
+            bg: .Some(ui.Color.clear())
             hover_bg: .Some(bg_hover())
-            radius: 6.0
-            pad: ui.Insets { left: 28.0, top: 5.0, right: 10.0, bottom: 5.0 }
+            radius: 7.0
+            pad: ui.Insets { left: 28.0, top: 6.0, right: 10.0, bottom: 6.0 }
         })
         let name_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.5, ui.FACE_MEDIUM) })
-        let sub_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_ui(10.5, ui.FACE_REGULAR) })
+        let child_name_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_ui(12.0, ui.FACE_REGULAR) })
+        let note_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+        let note_warn_st = v.style(ui.Style { color: .Some(accent_warn()), font: font_num(11.0, ui.FACE_REGULAR) })
+        let note_ice_st = v.style(ui.Style { color: .Some(accent_ice()), font: font_num(11.0, ui.FACE_REGULAR) })
         let num_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num_right(12.0, ui.FACE_REGULAR) })
-        let user_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_ui(11.5, ui.FACE_REGULAR) })
+        let pid_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num_right(11.5, ui.FACE_REGULAR) })
+        let hot_st = v.style(ui.Style { color: .Some(accent_ice()), font: font_num_right(12.0, ui.FACE_SEMIBOLD) })
+        let ram_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num_right(12.0, ui.FACE_MEDIUM) })
         let ram_hi_st = v.style(ui.Style { color: .Some(accent_danger_text()), font: font_num_right(12.0, ui.FACE_MEDIUM) })
-        let ram_norm_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num_right(12.0, ui.FACE_MEDIUM) })
-        let cpu_hi_st = v.style(ui.Style { color: .Some(accent_ice()), font: font_num_right(12.0, ui.FACE_SEMIBOLD) })
-        let ram_na_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num_right(11.5, ui.FACE_REGULAR) })
-        let port_tag_st = tag_style(mut v, ink_secondary())
-        let port_open_tag_st = tag_style(mut v, accent_warn())
-        let grow_tag_st = tag_style(mut v, accent_ice())
         let chev_hit_st = v.style(ui.Style {
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(bg_pressed())
@@ -596,10 +395,8 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
             pad: ui.Insets.all(3.0)
         })
 
-        // Scrollable rows
         v.scroll("proc_scroll", ui.Box.fill()) { mut v =>
-            v.col("proc_list", ui.Box { gap: 2.0 }) { mut v =>
-                let limit = if s.rows.len() > MAX_VISIBLE_ROWS { MAX_VISIBLE_ROWS } else { s.rows.len() }
+            v.col("proc_list", ui.Box { gap: 1.0 }) { mut v =>
                 if limit == 0 {
                     v.col("empty_state", ui.Box { pad: ui.Insets.xy(16.0, 32.0), align: .Center }) { mut v =>
                         v.text("empty_txt", "No matching processes", dim_st)
@@ -611,7 +408,7 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                     let r_st = if is_sel { row_sel_st } else if row.is_child { row_child_st } else { row_plain_st }
                     v.row_ix(i, ui.Box { style: r_st, align: .Center, gap: 8.0 }) { mut v =>
                         v.on_click(.SelectRow { row_key: row.row_key.clone() })
-                        v.row("name_col", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                        v.row("name_col", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                             if row.is_group {
                                 v.row("exp_hit", ui.Box { style: chev_hit_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                                     v.on_click(.ToggleExpand { group_name: row.group_name.clone() })
@@ -620,70 +417,41 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                             } else if !row.is_child {
                                 v.spacer("exp_sp", .Fixed(18.0), .Fixed(1.0))
                             }
-                            if row.is_high_ram {
-                                icon_alert(mut v, "hi_ico", 13.0, accent_danger())
-                            } else {
-                                v.spacer("hi_sp", .Fixed(13.0), .Fixed(1.0))
+                            v.text("nm", xray.model.truncate_text(row.name, 40), if row.is_child { child_name_st } else { name_st })
+                            if !row.ports.is_empty() {
+                                // Amber when another machine can connect, not just this one.
+                                v.text("ports", xray.model.format_ports(row.ports, 3), if row.ports_exposed { note_warn_st } else { note_st })
                             }
-                            v.col("name_stack", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
-                                let tagged = !row.ports.is_empty() || row.grow_bytes > 0
-                                v.row("nm_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                                    v.text("nm", xray.model.truncate_text(row.name, if tagged { 30 } else { 42 }), name_st)
-                                    if !row.ports.is_empty() {
-                                        // Amber when another machine can connect, not just this one.
-                                        let p_st = if row.ports_exposed { port_open_tag_st } else { port_tag_st }
-                                        v.text("ports", xray.model.format_ports(row.ports, 3), p_st)
-                                    }
-                                    if row.grow_bytes > 0 {
-                                        v.text("grow", "↗ +${xray.model.format_bytes_compact(row.grow_bytes)}", grow_tag_st)
-                                    }
-                                }
-                                if !row.subtitle.is_empty() && row.subtitle != row.name {
-                                    v.text("cmd", xray.model.truncate_text(row.subtitle, 56), sub_st)
-                                }
+                            if row.grow_bytes > 0 {
+                                v.text("grow", "growing", note_ice_st)
                             }
                         }
-                        v.text_box("pid", row.pid_label, .Fixed(COL_PID_W), .Hug, num_st)
-                        v.text_box("usr", xray.model.truncate_text(row.user, 12), .Fixed(COL_USER_W), .Hug, user_st)
-                        let c_st = if row.cpu_pct >= 20.0 { cpu_hi_st } else { num_st }
-                        let cpu_lbl = if row.is_synthetic { "—" } else { xray.model.format_pct(row.cpu_pct) }
-                        v.text_box("cpu", cpu_lbl, .Fixed(COL_CPU_W), .Hug, c_st)
+                        v.text_box("pid", row.pid_label, .Fixed(COL_PID_W), .Hug, pid_st)
+                        // Idle and unreported figures stay blank so the busy ones stand out.
+                        let cpu_lbl = if row.is_synthetic || row.cpu_pct < 0.05 { "" } else { xray.model.format_pct(row.cpu_pct) }
+                        v.text_box("cpu", cpu_lbl, .Fixed(COL_CPU_W), .Hug, if row.cpu_pct >= 20.0 { hot_st } else { num_st })
                         let io_bps = row.io_read_bps + row.io_write_bps
-                        // A dash where the OS would not say, so it cannot pass for an idle process.
-                        let io_lbl = if !row.io_known { "—" } else { xray.model.format_rate(io_bps) }
-                        let io_st = if !row.io_known || io_bps == 0 { ram_na_st } else if io_bps >= DISK_BUSY_BPS { cpu_hi_st } else { num_st }
-                        v.text_box("io", io_lbl, .Fixed(COL_DISK_W), .Hug, io_st)
-                        v.col("ram_col", ui.Box { w: .Fixed(COL_RAM_W), align: .End, gap: 3.0 }) { mut v =>
-                            if row.mem_known {
-                                let m_st = if row.is_high_ram { ram_hi_st } else { ram_norm_st }
-                                let ram_lbl = "${xray.model.format_bytes(row.rss_bytes)}  ${xray.model.format_pct(row.mem_pct)}"
-                                v.text("ram_txt", ram_lbl, m_st)
-                                let bar_col = if row.is_high_ram { accent_danger_bar() } else { bar_row_neutral() }
-                                draw_meter_bar(mut v, "ram_bar", 96.0, 3.0, row.mem_pct * 2.5, bar_col)
-                            } else {
-                                // The OS refused the reading; a dash keeps it from passing as zero.
-                                v.text("ram_na", "—  needs root", ram_na_st)
-                                v.spacer("ram_na_sp", .Fixed(96.0), .Fixed(3.0))
-                            }
-                        }
+                        let io_lbl = if !row.io_known || io_bps == 0 { "" } else { xray.model.format_rate(io_bps) }
+                        v.text_box("io", io_lbl, .Fixed(COL_DISK_W), .Hug, if io_bps >= DISK_BUSY_BPS { hot_st } else { num_st })
+                        let ram_lbl = if row.mem_known { xray.model.format_bytes(row.rss_bytes) } else { "—" }
+                        v.text_box("ram", ram_lbl, .Fixed(COL_RAM_W), .Hug, if row.is_high_ram { ram_hi_st } else { ram_st })
                     }
                 }
                 if s.rows.len() > limit {
                     v.col("trunc_state", ui.Box { pad: ui.Insets.xy(12.0, 10.0), align: .Center }) { mut v =>
-                        v.text("trunc_txt", "Showing top ${limit} of ${s.rows.len()} matching rows · use Filter to narrow", dim_st)
+                        v.text("trunc_txt", "Showing the top ${limit} of ${s.rows.len()} · filter to narrow", dim_st)
                     }
                 }
             }
         }
 
-        // Bottom Action Dock
+        // Selection line
         v.rect("dock_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
         let dock_sel = find_selected_row(s)
         if dock_sel is .Some(sel_row) && sel_row.is_synthetic {
-            v.row("action_info", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("action_info", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
                 let info = "${xray.model.format_bytes(sel_row.rss_bytes)} used by the system outside the processes listed · nothing to kill"
                 v.text("info_l", info, dim_st)
-                v.button_styled("btn_clr", "Clear", clear_st, .ClearSelection)
             }
         } else if dock_sel is .Some(sel_row) {
             let kill_st = danger_button_style(mut v)
@@ -691,38 +459,23 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                 color: .Some(ui.Color.from_rgb(0xF2A2ADu32, 1.0))
                 font: font_ui(12.0, ui.FACE_SEMIBOLD)
             })
-            let sel_info = if sel_row.proc_count > 1 {
-                "${sel_row.name} · ${sel_row.proc_count} processes · ${xray.model.format_bytes(sel_row.rss_bytes)} RAM"
-            } else {
-                "${sel_row.name} (PID ${sel_row.pid_label}) · ${xray.model.format_bytes(sel_row.rss_bytes)} RAM · user ${sel_row.user}"
-            }
             v.row("action_dock", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                v.col("sel_text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                    v.text("sel_summary", sel_info, name_st)
-                    let more = selection_detail(sel_row)
-                    if !more.is_empty() {
-                        v.text("sel_detail", more, dim_st)
-                    }
+                v.row("sel_text", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("sel_summary", xray.model.truncate_text(sel_row.name, 32), name_st)
+                    v.text_box("sel_detail", selection_detail(sel_row), .Fill, .Hug, dim_st)
                 }
-                v.row("dock_btns", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                    v.row("btn_kill", ui.Box { style: kill_st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        v.on_click(.RequestKill)
-                        icon_kill(mut v, "kill_ico", 13.0, ui.Color.from_rgb(0xF2A2ADu32, 1.0))
-                        v.text("kill_lbl", "Kill", kill_txt_st)
-                    }
-                    v.button_styled("btn_clr", "Clear", clear_st, .ClearSelection)
+                v.row("btn_kill", ui.Box { style: kill_st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.on_click(.RequestKill)
+                    icon_kill(mut v, "kill_ico", 13.0, ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+                    v.text("kill_lbl", "Kill", kill_txt_st)
                 }
             }
         } else {
-            v.row("action_hint", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                v.text("hint_l", "Select a process or app group to kill · Esc clears selection", dim_st)
-                let sort_lbl = sort_footer_label(s.sort_key, s.sort_desc)
-                let hint_r = if s.snap.mem_unreadable_count > 0 {
-                    "${unreadable_notice(s.snap.mem_unreadable_count)} · ${sort_lbl}"
-                } else {
-                    sort_lbl
+            v.row("action_hint", ui.Box { h: .Fixed(30.0), align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.text("hint_l", "Select a process to stop it", dim_st)
+                if s.snap.mem_unreadable_count > 0 {
+                    v.text("hint_r", unreadable_notice(s.snap.mem_unreadable_count), dim_st)
                 }
-                v.text("hint_r", hint_r, dim_st)
             }
         }
     }
@@ -839,7 +592,6 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                 .Overview => {
                     draw_insights(s, mut v)
                     draw_metric_cards(s, mut v)
-                    draw_hardware_strip(s, mut v)
                     draw_process_manager(s, mut v)
                 }
                 .Hardware => {

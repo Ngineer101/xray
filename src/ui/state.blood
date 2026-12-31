@@ -38,7 +38,8 @@ pub enum Msg {
     DismissToast
     ToggleSystemDisks
     ToggleIdleNets
-    ToggleListening
+    /// Switch the Hardware tab between its summary and every reading.
+    ToggleAllReadings
     /// Hide one finding until it changes.
     DismissInsight { key: str }
     /// Show every finding, including dismissed ones, or fold the list back to the top few.
@@ -63,7 +64,7 @@ pub struct AppState {
     pub toast: Option<Toast> = .None
     pub show_system_disks: bool = false
     pub show_idle_nets: bool = false
-    pub ports_only: bool = false
+    pub show_all_readings: bool = false
     pub dismissed: Set<str> = Set.new()
     pub show_all_insights: bool = false
 }
@@ -76,7 +77,6 @@ pub fn rebuild_rows(mut s: AppState) {
             query: s.query.clone()
             grouped: s.grouped
             high_ram_only: s.high_ram_only
-            ports_only: s.ports_only
             sort_key: s.sort_key
             sort_desc: s.sort_desc
             unattributed_bytes: s.snap.mem_unattributed_bytes
@@ -281,9 +281,8 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         .ToggleIdleNets => {
             s.show_idle_nets = !s.show_idle_nets
         }
-        .ToggleListening => {
-            s.ports_only = !s.ports_only
-            rebuild_rows(mut s)
+        .ToggleAllReadings => {
+            s.show_all_readings = !s.show_all_readings
         }
         .DismissInsight { key } => {
             let _ = s.dismissed.insert(move key)
@@ -295,7 +294,6 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         .FocusProcess { name } => {
             s.tab = .Overview
             s.high_ram_only = false
-            s.ports_only = false
             s.grouped = true
             s.selected_key = .None
             s.query = name.clone()

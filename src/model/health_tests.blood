@@ -131,7 +131,6 @@ test "a quiet machine produces no findings" {
     s.vitals = xray.sys.RawVitals { has_psi: true, psi_cpu_some10: 150, psi_mem_some10: 0, has_oom: true, oom_kills: 0 }
     let snap = eng.ingest(s)
     assert snap.insights.is_empty()
-    assert worst_severity(snap.insights) is .None
 }
 
 test "findings name the cause and sort the most severe first" {
@@ -159,7 +158,7 @@ test "findings name the cause and sort the most severe first" {
     let found = snap.insights
 
     assert found.len() >= 5
-    assert worst_severity(found) is .Some(sev) && sev.rank() == Severity.Critical.rank()
+    assert found[0].severity.rank() == Severity.Critical.rank()
     for i in 1..found.len() { assert found[i - 1].severity.rank() >= found[i].severity.rank() }
 
     // Memory exhaustion points at the app holding the most.

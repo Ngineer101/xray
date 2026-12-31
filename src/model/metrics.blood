@@ -1128,6 +1128,14 @@ priv fn cmp_f32(a: f32, b: f32) -> Ordering {
 
 priv fn matches_query(p: ProcItem, query_lower: str) -> bool {
     if query_lower.is_empty() { return true }
+    // ":" lists everything that is listening; ":3000" finds whoever holds that port.
+    if query_lower.starts_with(":") {
+        for i in 0..p.ports.len() {
+            let port_s = ":${p.ports[i]}"
+            if port_s.starts_with(query_lower) { return true }
+        }
+        return false
+    }
     let name_l = std.text.ascii_lower_str(p.name)
     if name_l.contains(query_lower) { return true }
     let user_l = std.text.ascii_lower_str(p.user)
@@ -1136,11 +1144,6 @@ priv fn matches_query(p: ProcItem, query_lower: str) -> bool {
     if cmd_l.contains(query_lower) { return true }
     let pid_s = "${p.pid}"
     if pid_s.contains(query_lower) { return true }
-    // ":3000" finds whoever is listening on that port.
-    for i in 0..p.ports.len() {
-        let port_s = ":${p.ports[i]}"
-        if port_s.contains(query_lower) { return true }
-    }
     false
 }
 
@@ -1268,8 +1271,6 @@ pub struct RowFilter {
     pub query: str = ""
     pub grouped: bool = true
     pub high_ram_only: bool = false
-    /// Keep only processes listening on a TCP port.
-    pub ports_only: bool = false
     pub sort_key: SortKey = .Memory
     pub sort_desc: bool = true
     /// When above `UNATTRIBUTED_MIN_BYTES`, adds a summary row so the list reconciles with used memory.
@@ -1284,7 +1285,7 @@ priv const UNATTRIBUTED_MIN_BYTES: u64 = 16 * 1024 * 1024
 /// negligible or a filter is narrowing the list to real processes.
 priv fn unattributed_row(filter: RowFilter, q_lower: str, mem_total_bytes: u64) -> Option<DisplayRow> {
     if filter.unattributed_bytes < UNATTRIBUTED_MIN_BYTES { return .None }
-    if !q_lower.is_empty() || filter.high_ram_only || filter.ports_only { return .None }
+    if !q_lower.is_empty() || filter.high_ram_only { return .None }
     let sub = if filter.unreadable_count > 0 {
         "Kernel, wired memory and ${filter.unreadable_count} processes that need root to read"
     } else {
@@ -1312,7 +1313,6 @@ pub fn build_display_rows(
     let q_lower = std.text.ascii_lower_str(filter.query.trim())
     let grouped = filter.grouped
     let high_ram_only = filter.high_ram_only
-    let ports_only = filter.ports_only
     let sort_key = filter.sort_key
     let sort_desc = filter.sort_desc
 
@@ -1322,7 +1322,6 @@ pub fn build_display_rows(
             let p = procs[i]
             if !matches_query(p, q_lower) { continue }
             if high_ram_only && !is_high_ram(p.rss_bytes, p.mem_pct) { continue }
-            if ports_only && p.ports.is_empty() { continue }
             rows.push(proc_row(p, p.name, false))
         }
         if unattributed_row(filter, q_lower, mem_total_bytes) is .Some(urow) { rows.push(urow) }
@@ -1372,7 +1371,6 @@ pub fn build_display_rows(
         let g_mem_pct = ratio_pct(g.total_rss, mem_total_bytes)
         let hi = is_high_ram(g.total_rss, g_mem_pct)
         if high_ram_only && !hi { continue }
-        if ports_only && g.ports.is_empty() { continue }
         let count = g.pids.len()
         let is_multi = count > 1
         let is_exp = is_multi && expanded_groups.contains(g.name)

@@ -451,17 +451,3 @@ pub fn derive_insights(snap: Snapshot) -> Vec<Insight> {
     }
     out
 }
-
-/// The worst severity present, or `.None` for a clean bill of health.
-pub fn worst_severity(insights: Vec<Insight>) -> Option<Severity> {
-    let worst: Option<Severity> = .None
-    for i in 0..insights.len() {
-        let s = insights[i].severity
-        if worst is .Some(w) {
-            if s.rank() > w.rank() { worst = .Some(s) }
-        } else {
-            worst = .Some(s)
-        }
-    }
-    worst
-}

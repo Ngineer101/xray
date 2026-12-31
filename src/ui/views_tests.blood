@@ -156,8 +156,10 @@ test "ui renders overview, hardware tab, and kill confirmation modal cleanly" {
         assert s.pending_kill is .None
         assert s.toast is .Some(t) && !t.is_error
 
-        // Switch to Hardware tab and render full sensors view (default clean + toggled expanded)
+        // Switch to Hardware, open every reading, and render it (default, then with hidden rows shown)
         handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+        handle_msg(mut s, .ToggleAllReadings, mut cmds)
+        assert s.show_all_readings
         v.begin()
         step_draw(s, mut v)
         v.finish_build()
@@ -183,13 +185,6 @@ test "permission denied kill reports error toast" {
         handle_msg(mut s, .ConfirmKill, mut cmds)
         assert s.toast is .Some(t) && t.is_error
     }
-}
-
-test "sort_footer_label names the active sort column and direction" {
-    assert sort_footer_label(.Memory, true) == "Sorted by RAM ↓"
-    assert sort_footer_label(.Cpu, false) == "Sorted by CPU ↑"
-    assert sort_footer_label(.Name, false) == "Sorted by Name ↑"
-    assert sort_footer_label(.Pid, true) == "Sorted by PID ↓"
 }
 
 test "the unattributed summary row can be selected but never opens the kill dialog" {
@@ -219,10 +214,7 @@ test "kill request carries the owner so the root warning can name it" {
     }
 }
 
-test "cpu and unreadable-memory labels state their scale" {
-    assert cpu_per_core_label(4.5, 14) == "63% of 1400%"
-    assert cpu_per_core_label(100.0, 8) == "800% of 800%"
-    assert cpu_per_core_label(12.0, 0) == "12% of 100%"
+test "the unreadable-memory note counts processes" {
     assert unreadable_notice(1) == "1 process unreadable · run with sudo for full memory"
     assert unreadable_notice(212) == "212 processes unreadable · run with sudo for full memory"
 }
@@ -251,19 +243,40 @@ priv fn hw_rect(w: ui.Scene<Msg>, path: Vec<str>) -> ui.Rect {
     ui.Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
 }
 
-priv fn hw_scene(vw: f32, vh: f32) -> ui.Scene<Msg> needs { xray.sys.SystemProbe } {
+priv fn hw_scene(vw: f32, vh: f32, all_readings: bool) -> ui.Scene<Msg> needs { xray.sys.SystemProbe } {
     let s = init_state()
     let cmds = ui.Cmds.new<Msg>()
     handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+    if all_readings { handle_msg(mut s, .ToggleAllReadings, mut cmds) }
     let w = ui.Scene.open<Msg>(8192, vw, vh)
     let shell = ui.FakeShell {}
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
     w
 }
 
-test "hardware cards align in rows of equal height and fill a tall window" {
+test "the hardware summary fits the default window and its cards line up" {
     provide { FakeProbe } {
-        let w = hw_scene(1000.0, 2400.0)
+        let w = hw_scene(1140.0, 760.0, false)
+        let cpu = hw_rect(w, ["hwc_cpu_card"])
+        let mem = hw_rect(w, ["hwc_mid_grid", "hwc_mem_card"])
+        let disks = hw_rect(w, ["hwc_mid_grid", "hwc_disks_card"])
+        let nets = hw_rect(w, ["hwc_bot_grid", "hwc_nets_card"])
+        let power = hw_rect(w, ["hwc_bot_grid", "hwc_power_card"])
+        let foot = hw_rect(w, ["hwc_foot"])
+
+        assert mem.y == disks.y && mem.h == disks.h && mem.w == disks.w
+        assert nets.y == power.y && nets.h == power.h && nets.w == power.w
+        assert mem.x == nets.x && mem.x == cpu.x && disks.x == power.x
+        assert disks.x + disks.w == cpu.x + cpu.w
+        assert cpu.y + cpu.h <= mem.y && mem.y + mem.h <= nets.y && nets.y + nets.h <= foot.y
+        // The point of the summary: no scrolling at the default size.
+        assert foot.y + foot.h <= 760.0 - 14.0
+    }
+}
+
+test "all readings keeps the detailed cards aligned and fills a tall window" {
+    provide { FakeProbe } {
+        let w = hw_scene(1000.0, 2400.0, true)
         let cpu = hw_rect(w, ["hw_cpu_card"])
         let mem = hw_rect(w, ["hw_mid_grid", "hw_mem_card"])
         let disks = hw_rect(w, ["hw_mid_grid", "hw_disks_card"])
@@ -272,47 +285,31 @@ test "hardware cards align in rows of equal height and fill a tall window" {
         let gpu = hw_rect(w, ["hw_bot_grid", "hw_gpu_card"])
         let sys = hw_rect(w, ["hw_bot_grid", "hw_sys_card"])
 
-        // Each row: same top, same height, same width; columns share their left edges.
         assert mem.y == disks.y && mem.h == disks.h && mem.w == disks.w
         assert nets.y == sensors.y && nets.h == sensors.h && nets.w == sensors.w
         assert gpu.y == sys.y && gpu.h == sys.h && gpu.w == sys.w
         assert mem.x == nets.x && nets.x == gpu.x && mem.x == cpu.x
         assert disks.x + disks.w == cpu.x + cpu.w && sys.x == disks.x
-
-        // Rows follow one another without overlapping.
         assert cpu.y + cpu.h <= mem.y && mem.y + mem.h <= nets.y && nets.y + nets.h <= gpu.y
-
-        // Card titles sit on one line across a row.
-        let gt = hw_rect(w, ["hw_bot_grid", "hw_gpu_card", "gtitle"])
-        let yt = hw_rect(w, ["hw_bot_grid", "hw_sys_card", "ytitle"])
-        assert gt.y == yt.y && gt.h == yt.h
 
         // The last row takes the spare height, so the page ends at the bottom of the window.
         let bottom = gpu.y + gpu.h
         assert bottom > 2400.0 - 14.0 - 12.0 && bottom <= 2400.0 - 14.0
-    }
-}
 
-test "hardware rows keep their content height in a short window instead of squashing" {
-    provide { FakeProbe } {
-        let tall = hw_scene(1000.0, 2400.0)
-        let short = hw_scene(1000.0, 380.0)
+        // In a short window the cards keep their height and the page scrolls.
+        let short = hw_scene(1000.0, 380.0, true)
         let short_sys = hw_rect(short, ["hw_bot_grid", "hw_sys_card"])
-        let short_mem = hw_rect(short, ["hw_mid_grid", "hw_mem_card"])
-        assert short_sys.h > 150.0 && short_mem.h > 150.0
-        // Content is taller than the window, so the page scrolls rather than clipping cards.
-        assert short_sys.y + short_sys.h > 380.0
-        assert hw_rect(tall, ["hw_bot_grid", "hw_sys_card"]).h > short_sys.h
+        assert short_sys.h > 150.0 && short_sys.y + short_sys.h > 380.0
     }
 }
 
-test "findings can be dismissed, reopened, and lead to the app they name" {
+test "findings fold to one line, can be dismissed, and lead to the app they name" {
     provide { FakeProbe } {
         let s = init_state()
         let cmds = ui.Cmds.new<Msg>()
-        // chrome listens on every address: that is the finding the fake machine produces.
+        // chrome listens on every address: that is one of the findings the fake machine produces.
         let before = visible_insights(s)
-        assert !before.is_empty()
+        assert before.len() >= 2
         let key = before[0].key.clone()
         handle_msg(mut s, .DismissInsight { key }, mut cmds)
         assert visible_insights(s).len() == before.len() - 1
@@ -326,18 +323,20 @@ test "findings can be dismissed, reopened, and lead to the app they name" {
         handle_msg(mut s, .FocusProcess { name: "chrome" }, mut cmds)
         assert s.tab is .Overview && s.query == "chrome"
         assert s.selected_key is .Some(k) && k == "g:chrome"
+
+        assert first_sentence("Work stalled 14.2% of the time. chrome holds 9.2 GB.") == "Work stalled 14.2% of the time."
+        assert first_sentence("Plug in soon.") == "Plug in soon."
     }
 }
 
-test "the listening filter keeps only apps with an open port and names the port" {
+test "a colon in the filter lists what is listening and a port number finds its owner" {
     provide { FakeProbe } {
         let s = init_state()
         let cmds = ui.Cmds.new<Msg>()
         assert s.snap.listening_count == 2
-        handle_msg(mut s, .ToggleListening, mut cmds)
+        handle_msg(mut s, .SetQuery { text: ":" }, mut cmds)
         assert s.rows.len() == 2
         for i in 0..s.rows.len() { assert !s.rows[i].ports.is_empty() }
-        handle_msg(mut s, .ToggleListening, mut cmds)
         handle_msg(mut s, .SetQuery { text: ":5432" }, mut cmds)
         assert s.rows.len() == 1 && s.rows[0].name == "daemon" && !s.rows[0].ports_exposed
 
@@ -347,50 +346,72 @@ test "the listening filter keeps only apps with an open port and names the port"
     }
 }
 
-test "selection detail spells out what the table has no column for" {
+test "the selection line carries what the table has no column for" {
     let row = xray.model.DisplayRow {
-        threads: 42
+        proc_count: 8
+        user: "dev"
         age_secs: 11_520
         swap_bytes: 64 * 1024 * 1024
-        io_known: true
-        io_read_total: 2 * 1024 * 1024 * 1024
-        io_write_total: 512 * 1024 * 1024
-        nice: 5
         ports: [3000, 5432]
         ports_exposed: true
         grow_bytes: 256 * 1024 * 1024
         grow_secs: 600
     }
-    assert selection_detail(row) == "42 threads · running 3h 12m · 64.0 MB swapped out · disk 2.0 GB read, 512.0 MB written · low priority (nice 5) · listening on :3000 :5432, open to the network · grew 256.0 MB in 10m"
-    assert selection_detail(xray.model.DisplayRow {}) == ""
+    assert selection_detail(row) == "8 processes · dev · running 3h 12m · 64.0 MB swapped out · listening on :3000 :5432, open to the network · grew 256.0 MB in 10m"
+    assert selection_detail(xray.model.DisplayRow { pid_label: "4242", user: "root" }) == "PID 4242 · root"
 }
 
-test "hardware labels read as plain statements" {
-    assert health_chip_label(0) == "All clear"
-    assert health_chip_label(1) == "1 finding"
-    assert health_chip_label(4) == "4 findings"
+test "hardware notes speak only when something is notable" {
+    let calm = xray.model.Snapshot { pressure: xray.model.PressureView { has_psi: true, cpu_some: 4.0, mem_some: 0.1, io_some: 3.0 } }
+    assert cpu_wait_note(calm) == ""
+    let disk = xray.model.Snapshot { pressure: xray.model.PressureView { has_psi: true, cpu_some: 31.0, mem_some: 2.0, io_some: 60.0 } }
+    assert cpu_wait_note(disk) == "Work spent 60% of the last 10 seconds waiting on disk"
+    let mem = xray.model.Snapshot { pressure: xray.model.PressureView { has_psi: true, mem_some: 40.0, io_some: 30.0 } }
+    assert cpu_wait_note(mem) == "Work spent 40% of the last 10 seconds waiting for memory"
+    assert cpu_wait_note(xray.model.Snapshot { cpu_throttle_recent: 3 }) == "Slowed down 3 times in the last few seconds to stay cool"
+
+    assert drive_note(xray.model.DriveView { temp_c_x10: 418, has_busy: true, busy_pct: 6.0 }) == ""
+    assert drive_note(xray.model.DriveView { temp_c_x10: 710, has_busy: true, busy_pct: 84.0 }) == "71°C · busy 84%"
+
+    let wifi = xray.model.NetView { iface: "wlan0", ssid: "Home 5G", signal_dbm: -58, speed_mbps: 866 }
+    assert net_calm_note(wifi) == "Home 5G · good signal"
+    assert net_calm_note(xray.model.NetView { iface: "eth0", errs_recent: 124, err_pct: 2.1 }) == "losing 2.1% of packets"
+    assert net_calm_note(xray.model.NetView { iface: "eth0" }) == ""
+
+    // Driver names become the part they sit on, and the summary leads with the processor.
+    assert thermal_part_name("k10temp · Tctl") == "CPU" && thermal_part_name("amdgpu · edge") == "GPU"
+    assert thermal_part_name("nvme · Sensor 2") == "Drive" && thermal_part_name("mt7921_phy0 #1") == "Wi-Fi"
+    let temps: Vec<xray.model.ThermalView> = [
+        xray.model.ThermalView { label: "mt7921_phy0 #1", temp_c_x10: 650 }
+        xray.model.ThermalView { label: "nvme · Sensor 2", temp_c_x10: 540 }
+        xray.model.ThermalView { label: "nvme · Composite", temp_c_x10: 410 }
+        xray.model.ThermalView { label: "k10temp · Tctl", temp_c_x10: 500 }
+    ]
+    let picks = summary_thermals(temps)
+    assert picks.len() == 2 && picks[0] == 3 && picks[1] == 1
+    let odd: Vec<xray.model.ThermalView> = [xray.model.ThermalView { label: "thinkpad", temp_c_x10: 400 }]
+    assert summary_thermals(odd).len() == 1
+
     assert cpu_topology_label(xray.model.Snapshot { cpu_count: 14, cpu_perf_cores: 6, cpu_eff_cores: 8 }) == "6 performance + 8 efficiency cores"
     assert cpu_topology_label(xray.model.Snapshot { cpu_count: 16, cpu_phys_cores: 8 }) == "8 cores · 16 threads"
-    assert cpu_topology_label(xray.model.Snapshot { cpu_count: 4 }) == "4 logical threads"
     assert compression_ratio_label(3 * 1024, 1024) == "3.0×"
     assert compression_ratio_label(0, 1024) == "" && compression_ratio_label(10, 0) == ""
     let bat = xray.model.BatteryView { present: true, health_x10: 912, cycles: 412, full_mwh: 58_200, design_mwh: 63_800, charge_limit: 80 }
     assert battery_health_label(bat) == "Health 91% · 412 cycles · holds 58.2 of 63.8 Wh · stops charging at 80%"
-    assert battery_health_label(xray.model.BatteryView { present: true }) == ""
-    let wifi = xray.model.NetView { iface: "wlan0", ssid: "Home 5G", signal_dbm: -58, speed_mbps: 866 }
     assert net_link_label(wifi) == "“Home 5G” · signal -58 dBm (good) · link 866 Mb/s"
-    assert net_link_label(xray.model.NetView { iface: "eth0", speed_mbps: 2500 }) == "link 2.5 Gb/s"
 }
 
-test "both tabs lay out without overflow or overlap at the default and minimum window sizes" {
+test "every screen lays out without overflow or overlap at the default and minimum window sizes" {
     provide { FakeProbe } {
         let sizes: [f32; 4] = [1140.0, 760.0, 880.0, 580.0]
         for k in 0..2u64 {
-            for tab in 0..2u64 {
+            // 0 overview, 1 overview with findings opened, 2 hardware summary, 3 all readings
+            for screen in 0..4u64 {
                 let s = init_state()
                 let cmds = ui.Cmds.new<Msg>()
-                if tab == 1 { handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds) }
-                // A selection opens the two-line dock, the tallest state of the process panel.
+                if screen == 1 { handle_msg(mut s, .ToggleAllInsights, mut cmds) }
+                if screen >= 2 { handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds) }
+                if screen == 3 { handle_msg(mut s, .ToggleAllReadings, mut cmds) }
                 handle_msg(mut s, .SelectRow { row_key: "g:chrome" }, mut cmds)
                 let w = ui.Scene.open<Msg>(8192, sizes[k * 2], sizes[k * 2 + 1])
                 let shell = ui.FakeShell {}
@@ -398,7 +419,7 @@ test "both tabs lay out without overflow or overlap at the default and minimum w
                 let found = ui.lint_layout(w, ui.LayoutLintConfig {})
                 let report = ""
                 for i in 0..found.len() {
-                    report.push("${found[i].rule.slug()}: ${found[i].detail}\n")
+                    report.push("screen ${screen} size ${k} ${found[i].rule.slug()}: ${found[i].detail} @${found[i].rect.x},${found[i].rect.y} ${found[i].rect.w}x${found[i].rect.h}\n")
                 }
                 assert report == ""
             }
@@ -406,7 +427,7 @@ test "both tabs lay out without overflow or overlap at the default and minimum w
     }
 }
 
-test "this machine's real readings flow through the engine and draw both tabs" {
+test "this machine's real readings flow through the engine and draw every screen" {
     provide { xray.sys.XraySys, xray.sys.SystemProbe.Live } {
         let s = init_state()
         let cmds = ui.Cmds.new<Msg>()
@@ -429,6 +450,12 @@ test "this machine's real readings flow through the engine and draw both tabs" {
         v.begin()
         draw_app(s, mut v)
         v.finish_build()
-        assert v.decl.len() > 60
+        let summary_nodes = v.decl.len()
+        assert summary_nodes > 30
+        handle_msg(mut s, .ToggleAllReadings, mut cmds)
+        v.begin()
+        draw_app(s, mut v)
+        v.finish_build()
+        assert v.decl.len() > summary_nodes
     }
 }

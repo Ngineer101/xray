@@ -671,7 +671,381 @@ priv fn draw_system_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
     }
 }
 
+/// The one thing worth saying about how the machine is coping, or "" when it is coping fine.
+pub fn cpu_wait_note(snap: xray.model.Snapshot) -> str {
+    if snap.cpu_throttle_recent > 0 {
+        return "Slowed down ${snap.cpu_throttle_recent} times in the last few seconds to stay cool"
+    }
+    let pr = snap.pressure
+    if !pr.has_psi { return "" }
+    // Each kind of waiting has its own bar for "notable"; report the one furthest past it.
+    let over_mem = pr.mem_some / 10.0
+    let over_io = pr.io_some / 25.0
+    let over_cpu = pr.cpu_some / 30.0
+    if over_mem >= 1.0 && over_mem >= over_io && over_mem >= over_cpu {
+        "Work spent ${xray.model.format_pct_int(pr.mem_some)} of the last 10 seconds waiting for memory"
+    } else if over_io >= 1.0 && over_io >= over_cpu {
+        "Work spent ${xray.model.format_pct_int(pr.io_some)} of the last 10 seconds waiting on disk"
+    } else if over_cpu >= 1.0 {
+        "Work spent ${xray.model.format_pct_int(pr.cpu_some)} of the last 10 seconds waiting for a free core"
+    } else {
+        ""
+    }
+}
+
+/// Why a physical drive deserves a line in the summary, or "" when it is cool and idle.
+pub fn drive_note(d: xray.model.DriveView) -> str {
+    let parts: Vec<str> = []
+    if d.temp_c_x10 >= 700 { parts.push("${(d.temp_c_x10 + 5) / 10}°C") }
+    if d.has_busy && d.busy_pct >= 50.0 { parts.push("busy ${xray.model.format_pct_int(d.busy_pct)}") }
+    join_parts(parts)
+}
+
+/// Styles for the summary view: plain rows on the card, no inner boxes.
+@derive(Copy)
+priv struct CalmStyles {
+    card: ui.StyleId
+    title: ui.StyleId
+    meta: ui.StyleId
+    name: ui.StyleId
+    val: ui.StyleId
+    val_ice: ui.StyleId
+    sub: ui.StyleId
+    dim: ui.StyleId
+    warn: ui.StyleId
+}
+
+priv fn calm_styles(mut v: ui.View<Msg>) -> CalmStyles {
+    CalmStyles {
+        card: v.style(ui.Style {
+            bg: .Some(bg_card())
+            border: .Some(border_subtle())
+            border_w: 1.0
+            radius: 12.0
+            corners: .Squircle
+            pad: ui.Insets.xy(16.0, 14.0)
+        })
+        title: v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(14.0, ui.FACE_SEMIBOLD) })
+        meta: v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.5, ui.FACE_REGULAR) })
+        name: v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.0, ui.FACE_MEDIUM) })
+        val: v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_MEDIUM) })
+        val_ice: v.style(ui.Style { color: .Some(accent_ice()), font: font_num(12.0, ui.FACE_SEMIBOLD) })
+        sub: v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+        dim: v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.5, ui.FACE_REGULAR) })
+        warn: v.style(ui.Style { color: .Some(accent_warn()), font: font_num(11.5, ui.FACE_REGULAR) })
+    }
+}
+
+/// Card title on the left with an optional quiet note beside it, and one figure on the right.
+priv fn calm_head(mut v: ui.View<Msg>, st: CalmStyles, title: str, note: str, right: str) {
+    v.row("head", ui.Box { h: .Fixed(22.0), align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("t", title, st.title)
+            if !note.is_empty() { v.text("n", note, st.meta) }
+        }
+        if !right.is_empty() { v.text("r", right, st.sub) }
+    }
+}
+
+priv fn draw_calm_cpu(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
+    let snap = s.snap
+    let inner_w = card_inner_w(v.width(), 1, 0.0)
+    let col_count = core_grid_cols(snap.core_pcts.len(), core_grid_max_cols(inner_w))
+    v.col("hwc_cpu_card", ui.Box { style: st.card, gap: 12.0 }) { mut v =>
+        let right = if snap.cpu_freq_mhz > 0 {
+            "${xray.model.format_freq(snap.cpu_freq_mhz)} · load ${xray.model.format_load(snap.load_1m_x100)}"
+        } else {
+            "load ${xray.model.format_load(snap.load_1m_x100)}"
+        }
+        calm_head(mut v, st, "Processor", xray.model.truncate_text(snap.cpu_brand, 44), right)
+        let cols: Vec<ui.GridTrack> = []
+        for _ in 0..col_count { cols.push(.Fr(1.0)) }
+        v.grid("cores", ui.Box { gap: 14.0 }, cols.view_of()) { mut v =>
+            for i in 0..snap.core_pcts.len() {
+                let pct = snap.core_pcts[i]
+                v.col_ix(i, ui.Box { gap: 5.0 }) { mut v =>
+                    v.text("p", xray.model.format_pct_int(pct), if pct >= 70.0 { st.val_ice } else { st.val })
+                    draw_meter_fill(mut v, "b", 4.0, pct, bar_usage_color(pct))
+                }
+            }
+        }
+        let note = cpu_wait_note(snap)
+        if !note.is_empty() { v.text("wait", note, st.warn) }
+    }
+}
+
+priv fn draw_calm_memory(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
+    let snap = s.snap
+    let m = snap.mem
+    v.col("hwc_mem_card", ui.Box { style: st.card, h: .Fill, gap: 12.0 }) { mut v =>
+        calm_head(mut v, st, "Memory", "", "${xray.model.format_bytes(snap.mem_used_bytes)} of ${xray.model.format_bytes(snap.mem_total_bytes)}")
+        if m.available && snap.mem_total_bytes > 0 {
+            // Three groups a person can act on: what apps hold, what the system holds, and cache
+            // that is handed back on demand.
+            let apps = m.apps + m.shared
+            let system = m.kernel + m.wired + m.compressed + m.other
+            let total = snap.mem_total_bytes.to_f32()
+            let shares: Vec<f32> = [apps.to_f32() / total, system.to_f32() / total, m.cache.to_f32() / total]
+            let colors: Vec<ui.Color> = [seg_apps(), seg_kernel(), seg_cache()]
+            draw_segment_meter(mut v, "seg", 8.0, shares, colors)
+            let names: [str; 3] = ["Apps", "System", "Cache"]
+            let sizes: [u64; 3] = [apps, system, m.cache]
+            v.row("legend", ui.Box { align: .Center, gap: 20.0 }) { mut v =>
+                for i in 0..3u64 {
+                    let dot_st = v.style(ui.Style { bg: .Some(colors[i]), radius: 2.0 })
+                    v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.rect("d", ui.Box { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                        v.text("n", names[i], st.sub)
+                        v.text("b", xray.model.format_bytes(sizes[i]), st.val)
+                    }
+                }
+                v.row("free", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("n", "Free", st.sub)
+                    v.text("b", xray.model.format_bytes(m.free), st.val)
+                }
+            }
+        } else {
+            draw_stacked_meter_fill(mut v, "bar", 8.0, snap.mem_pct, bar_usage_color(snap.mem_pct), snap.mem_cached_pct, bar_secondary())
+            v.text("avail", "${xray.model.format_bytes(snap.mem_available_bytes)} available", st.sub)
+        }
+        // Swap that exists but is not in use is the normal case and needs no line.
+        if snap.swap_total_bytes > 0 && snap.swap_used_bytes > 0 {
+            v.row("swap", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.text("l", "Swap", st.sub)
+                v.text("r", "${xray.model.format_bytes(snap.swap_used_bytes)} of ${xray.model.format_bytes(snap.swap_total_bytes)}", st.sub)
+            }
+        }
+        if snap.oom_kills_session > 0 {
+            let noun = if snap.oom_kills_session == 1 { "process was" } else { "processes were" }
+            v.text("oom", "${snap.oom_kills_session} ${noun} killed for lack of memory since xray started", st.warn)
+        } else if snap.pressure.mem_level >= 2 {
+            v.text("press", "The system reports memory pressure", st.warn)
+        }
+    }
+}
+
+priv fn draw_calm_storage(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
+    let snap = s.snap
+    v.col("hwc_disks_card", ui.Box { style: st.card, h: .Fill, gap: 12.0 }) { mut v =>
+        calm_head(mut v, st, "Storage", "", xray.model.format_rate(snap.disk_read_bps + snap.disk_write_bps))
+        let shown: u64 = 0
+        for i in 0..snap.disks.len() {
+            let d = snap.disks[i]
+            if d.is_system || shown >= 4 { continue }
+            shown += 1
+            let title_lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
+            v.col_ix(i, ui.Box { gap: 5.0 }) { mut v =>
+                v.row("r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("n", xray.model.truncate_text(title_lbl, 28), st.name)
+                        if d.eta_full_secs > 0 {
+                            v.text("eta", "full in about ${xray.model.format_span(d.eta_full_secs)}", st.warn)
+                        } else if d.inode_pct >= 90.0 {
+                            v.text("ino", "almost out of file slots", st.warn)
+                        } else if d.is_readonly {
+                            v.text("ro", "read-only", st.dim)
+                        }
+                    }
+                    v.text("f", "${xray.model.format_bytes(d.avail_bytes)} free of ${xray.model.format_bytes(d.total_bytes)}", st.sub)
+                }
+                let bar_col = if d.is_readonly { bar_secondary() } else { bar_usage_color(d.used_pct) }
+                draw_meter_fill(mut v, "b", 5.0, d.used_pct, bar_col)
+            }
+        }
+        if shown == 0 {
+            v.text("none", "No user volumes mounted", st.dim)
+        }
+        // A drive is only mentioned when it is hot or working hard.
+        for i in 0..snap.drives.len() {
+            let d = snap.drives[i]
+            let note = drive_note(d)
+            if note.is_empty() { continue }
+            let title_lbl = if d.model.is_empty() { d.name.clone() } else { d.model.clone() }
+            v.row("drv${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.text("n", xray.model.truncate_text(title_lbl, 32), st.sub)
+                v.text("w", note, st.warn)
+            }
+        }
+    }
+}
+
+/// A few plain words on the state of a link: the Wi-Fi network and its signal, or packet loss.
+pub fn net_calm_note(n: xray.model.NetView) -> str {
+    if n.errs_recent >= 20 && n.err_pct >= 1.0 {
+        return "losing ${xray.model.format_pct(n.err_pct)} of packets"
+    }
+    let parts: Vec<str> = []
+    if !n.ssid.is_empty() { parts.push("${xray.model.truncate_text(n.ssid, 24)}") }
+    if n.signal_dbm < 0 { parts.push("${xray.model.format_signal_quality(n.signal_dbm)} signal") }
+    join_parts(parts)
+}
+
+priv fn draw_calm_network(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
+    let snap = s.snap
+    v.col("hwc_nets_card", ui.Box { style: st.card, h: .Fill, gap: 12.0 }) { mut v =>
+        calm_head(mut v, st, "Network", "", "↓ ${xray.model.format_rate(snap.net_rx_bps)} · ↑ ${xray.model.format_rate(snap.net_tx_bps)}")
+        let shown: u64 = 0
+        for i in 0..snap.nets.len() {
+            let n = snap.nets[i]
+            if !xray.model.is_net_active(n) || shown >= 4 { continue }
+            shown += 1
+            let title_lbl = if n.label.is_empty() { n.iface.clone() } else { n.label.clone() }
+            let lossy = n.errs_recent >= 20 && n.err_pct >= 1.0
+            v.row_ix(i, ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("n", xray.model.truncate_text(title_lbl, 22), st.name)
+                    let note = net_calm_note(n)
+                    if !note.is_empty() { v.text("s", note, if lossy { st.warn } else { st.dim }) }
+                }
+                v.text("ip", n.ipv4, st.sub)
+            }
+        }
+        if shown == 0 {
+            v.text("none", "No active connection", st.dim)
+        }
+    }
+}
+
+/// The part of the machine a sensor sits on, from the driver name the OS reports it under.
+pub fn thermal_part_name(label: str) -> str {
+    let l = std.text.ascii_lower_str(label)
+    if l.contains("k10temp") || l.contains("coretemp") || l.contains("zenpower") || l.contains("cpu") || l.contains("tctl") || l.contains("package") {
+        "CPU"
+    } else if l.contains("amdgpu") || l.contains("nvidia") || l.contains("radeon") || l.contains("i915") || l.contains("nouveau") || l.contains("gpu") {
+        "GPU"
+    } else if l.contains("nvme") || l.contains("ssd") || l.contains("drivetemp") || l.contains("nand") {
+        "Drive"
+    } else if l.contains("mt79") || l.contains("iwlwifi") || l.contains("ath1") || l.contains("wifi") || l.contains("wlan") {
+        "Wi-Fi"
+    } else if l.contains("bat") {
+        "Battery"
+    } else if l.contains("acpitz") || l.contains("board") || l.contains("pch") {
+        "Board"
+    } else {
+        xray.model.truncate_text(label, 14)
+    }
+}
+
+/// Up to three sensors for the summary: the processor, graphics and drive first, one each, then
+/// whatever else is hottest. Returns indexes into `thermals`.
+pub fn summary_thermals(thermals: Vec<xray.model.ThermalView>) -> Vec<u64> {
+    let picks: Vec<u64> = []
+    let wanted: [str; 3] = ["CPU", "GPU", "Drive"]
+    for w in 0..3u64 {
+        // Several sensors can sit on one part; its hottest one speaks for it.
+        let best: u64 = 0
+        let found = false
+        for i in 0..thermals.len() {
+            if thermal_part_name(thermals[i].label) != wanted[w] { continue }
+            if !found || thermals[i].temp_c_x10 > thermals[best].temp_c_x10 {
+                best = i
+                found = true
+            }
+        }
+        if found { picks.push(best) }
+    }
+    if picks.is_empty() {
+        for i in 0..thermals.len() {
+            if picks.len() >= 3 { break }
+            picks.push(i)
+        }
+    }
+    picks
+}
+
+priv fn draw_calm_power(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
+    let snap = s.snap
+    let b = snap.battery
+    v.col("hwc_power_card", ui.Box { style: st.card, h: .Fill, gap: 12.0 }) { mut v =>
+        let draw_mw: u64 = if !snap.powers.is_empty() { snap.powers[0].mw } else { b.power_mw.to_u64() }
+        calm_head(mut v, st, "Power & Heat", "", if draw_mw > 0 { xray.model.format_watts(draw_mw) } else { "" })
+        if b.present {
+            let bpct = b.pct_x10.to_f32() / 10.0
+            v.col("bat", ui.Box { gap: 5.0 }) { mut v =>
+                v.row("r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("n", "Battery ${xray.model.format_pct_int(bpct)}", st.name)
+                        let rem = xray.model.format_mins(b.mins_left)
+                        let state = if !rem.is_empty() { move rem } else { xray.model.format_battery_state(b.state) }
+                        v.text("s", state, st.dim)
+                    }
+                    if b.health_x10 > 0 {
+                        let worn = b.health_x10 < 800
+                        v.text("h", "health ${xray.model.format_pct_int(b.health_x10.to_f32() / 10.0)}", if worn { st.warn } else { st.sub })
+                    }
+                }
+                draw_meter_fill(mut v, "b", 5.0, bpct, if bpct < 20.0 { accent_danger() } else { bar_primary() })
+            }
+        }
+        let picks = summary_thermals(snap.thermals)
+        if !picks.is_empty() || !snap.fans.is_empty() {
+            v.row("readings", ui.Box { align: .Center, gap: 22.0 }) { mut v =>
+                for i in 0..picks.len() {
+                    let t = snap.thermals[picks[i]]
+                    let hot = t.temp_c_x10 >= 850
+                    v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("n", thermal_part_name(t.label), st.sub)
+                        v.text("t", "${(t.temp_c_x10 + 5) / 10}°C", if hot { st.warn } else { st.val })
+                    }
+                }
+                if !snap.fans.is_empty() {
+                    let f = snap.fans[0]
+                    v.row("fan", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("n", "Fan", st.sub)
+                        v.text("t", if f.rpm == 0 { "off" } else { "${xray.model.format_count(f.rpm.to_u64())} rpm" }, st.val)
+                    }
+                }
+            }
+        } else if !b.present {
+            v.text("none", "No battery or sensors reported", st.dim)
+        }
+    }
+}
+
+/// The summary: what a glance should tell you, with everything else one click away.
+priv fn draw_hardware_calm(s: AppState, mut v: ui.View<Msg>) {
+    let st = calm_styles(mut v)
+    let link_st = link_style(mut v, ink_secondary())
+    let two_cols: [ui.GridTrack; 2] = [.Fr(1.0), .Fr(1.0)]
+    v.scroll("hw_scroll", ui.Box.fill()) { mut v =>
+        v.col("hw_body", ui.Box { h: .Hug, gap: HW_ROW_GAP }) { mut v =>
+            draw_calm_cpu(s, mut v, st)
+            v.grid("hwc_mid_grid", ui.Box { h: .Hug, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                draw_calm_memory(s, mut v, st)
+                draw_calm_storage(s, mut v, st)
+            }
+            v.grid("hwc_bot_grid", ui.Box { h: .Hug, gap: HW_ROW_GAP }, two_cols) { mut v =>
+                draw_calm_network(s, mut v, st)
+                draw_calm_power(s, mut v, st)
+            }
+            v.row("hwc_foot", ui.Box { pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                let gpu = if s.snap.gpus.is_empty() {
+                    ""
+                } else {
+                    let g = s.snap.gpus[0]
+                    let vram = if g.vram_total_bytes > 0 {
+                        " · ${xray.model.format_bytes(g.vram_used_bytes)} of ${xray.model.format_bytes(g.vram_total_bytes)}"
+                    } else {
+                        ""
+                    }
+                    "GPU ${xray.model.truncate_text(g.name, 30)} · ${xray.model.format_pct_int(g.util_pct)}${vram}"
+                }
+                v.text("gpu", gpu, st.dim)
+                v.button_styled("all", "All readings", link_st, .ToggleAllReadings)
+            }
+        }
+    }
+}
+
 priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
+    if s.show_all_readings {
+        draw_hardware_full(s, mut v)
+    } else {
+        draw_hardware_calm(s, mut v)
+    }
+}
+
+priv fn draw_hardware_full(s: AppState, mut v: ui.View<Msg>) {
     let st = hw_styles(mut v)
     // The body is at least as tall as the space under the header and the last row takes what the
     // others leave, so a tall window is filled and a short one scrolls instead of squashing cards.
@@ -681,6 +1055,11 @@ priv fn draw_hardware_view(s: AppState, mut v: ui.View<Msg>) {
 
     v.scroll("hw_scroll", ui.Box.fill()) { mut v =>
         v.col("hw_body", ui.Box { h: .Hug, min_h: body_min_h, gap: HW_ROW_GAP }) { mut v =>
+            let back_st = link_style(mut v, ink_secondary())
+            v.row("hw_back", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.text("hw_back_t", "All readings", st.lbl)
+                v.button_styled("hw_back_btn", "Back to summary", back_st, .ToggleAllReadings)
+            }
             draw_cpu_card(s, mut v, st)
             v.grid("hw_mid_grid", ui.Box { h: .Hug, gap: HW_ROW_GAP }, two_cols) { mut v =>
                 draw_memory_card(s, mut v, st)
