@@ -548,8 +548,38 @@ static void *idle_thread(void *arg) {
     return NULL;
 }
 
+/* Thread count the probe reports for this process, or -1 when its row is missing or malformed. */
+static long probe_own_threads(char *age_out, size_t age_cap, char *io_known_out, size_t io_cap) {
+    int64_t len = 0;
+    char *text = read_dynamic(xray_sys_procs, 64 * 1024, &len);
+    if (!text) return -1;
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d", (int)getpid());
+    char row[8192];
+    long threads = -1;
+    if (find_row(text, pid_str, row, sizeof(row))) {
+        char *cols[24];
+        size_t n = split_tabs(row, cols, 24);
+        CHECK(n == 17, "process row should have 17 columns, got %zu", n);
+        if (n == 17) {
+            threads = strtol(cols[10], NULL, 10);
+            snprintf(age_out, age_cap, "%s", cols[11]);
+            snprintf(io_known_out, io_cap, "%s", cols[15]);
+        }
+    }
+    free(text);
+    return threads;
+}
+
 static void test_process_detail_columns(void) {
     printf("[test] per-process threads, age and disk I/O columns...\n");
+    char age_str[32] = "";
+    char io_known[8] = "";
+    /* The OS may run helper threads of its own (macOS dispatch workers), so compare against a
+     * baseline taken before starting ours rather than assuming the process began with one. */
+    long before = probe_own_threads(age_str, sizeof(age_str), io_known, sizeof(io_known));
+    CHECK(before >= 1, "own PID missing from xray_sys_procs or reports no threads (%ld)", before);
+
     enum { EXTRA_THREADS = 3 };
     pthread_t tids[EXTRA_THREADS];
     int started = 0;
@@ -557,30 +587,18 @@ static void test_process_detail_columns(void) {
         if (pthread_create(&tids[i], NULL, idle_thread, NULL) == 0) started++;
     }
 
-    int64_t len = 0;
-    char *text = read_dynamic(xray_sys_procs, 64 * 1024, &len);
-    CHECK(text != NULL, "xray_sys_procs failed (%lld)", (long long)len);
-    if (text) {
-        char pid_str[32];
-        snprintf(pid_str, sizeof(pid_str), "%d", (int)getpid());
-        char row[8192];
-        bool found = find_row(text, pid_str, row, sizeof(row));
-        CHECK(found, "own PID %s missing from xray_sys_procs", pid_str);
-        if (found) {
-            char *cols[24];
-            size_t n = split_tabs(row, cols, 24);
-            CHECK(n == 17, "process row should have 17 columns, got %zu", n);
-            if (n == 17) {
-                long threads = strtol(cols[10], NULL, 10);
-                long age = strtol(cols[11], NULL, 10);
-                printf("       threads=%ld (started %d extra), age=%lds, io_known=%s, read=%s, written=%s\n",
-                       threads, started, age, cols[15], cols[13], cols[14]);
-                CHECK(threads == started + 1, "expected %d threads, probe says %ld", started + 1, threads);
-                CHECK(age >= 0 && age < 3600, "a test that just started cannot be %lds old", age);
-                CHECK(strcmp(cols[15], "1") == 0, "a process can always read its own I/O counters");
-            }
-        }
-        free(text);
+    long after = probe_own_threads(age_str, sizeof(age_str), io_known, sizeof(io_known));
+    long age = strtol(age_str, NULL, 10);
+    printf("       threads before=%ld, after starting %d=%ld, age=%lds, io_known=%s\n",
+           before, started, after, age, io_known);
+    if (before >= 1 && after >= 1) {
+        CHECK(after >= before + started, "started %d threads but the count went %ld -> %ld", started, before, after);
+        CHECK(after <= before + started + 8, "thread count jumped implausibly: %ld -> %ld", before, after);
+#if defined(__linux__)
+        CHECK(after == before + started, "expected exactly %ld threads, probe says %ld", before + started, after);
+#endif
+        CHECK(age >= 0 && age < 3600, "a test that just started cannot be %lds old", age);
+        CHECK(strcmp(io_known, "1") == 0, "a process can always read its own I/O counters");
     }
 
     g_threads_stop = 1;
