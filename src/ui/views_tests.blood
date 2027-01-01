@@ -796,14 +796,33 @@ test "mini HUD lays out cleanly and critical alerts deduplicate per finding" {
         handle_msg(mut s, .WindowChanged { focused: false, height: 760.0 }, mut cmds)
         assert refresh_ms(s) == REFRESH_MS
 
-        let wh = ui.Scene.open<Msg>(64, 430.0, 42.0)
+        let wh = ui.Scene.open<Msg>(64, hud_width(s), 38.0)
         let shell = ui.FakeShell {}
         let _ = wh.step_with(s, mut shell, ui.OutlineText {}, draw_hud)
         assert ui.lint_layout(wh, ui.LayoutLintConfig {}).is_empty()
 
-        let wh_min = ui.Scene.open<Msg>(64, 320.0, 38.0)
+        let wh_min = ui.Scene.open<Msg>(64, 342.0, 36.0)
         let _ = wh_min.step_with(s, mut shell, ui.OutlineText {}, draw_hud)
         assert ui.lint_layout(wh_min, ui.LayoutLintConfig {}).is_empty()
+
+        // Dragging updates hud_origin cleanly for macOS (bottom-left Y) and Linux (top-left Y),
+        // without double-counting multiple moves against the same live window origin.
+        s.hud_live_origin = .Some((200.0, 600.0))
+        s.hud_top_left_origin = false
+        handle_msg(mut s, .HudDragStart { x: 40.0, y: 18.0 }, mut cmds)
+        handle_msg(mut s, .HudDragMove { x: 60.0, y: 28.0 }, mut cmds)
+        handle_msg(mut s, .HudDragMove { x: 75.0, y: 38.0 }, mut cmds)
+        assert s.hud_origin is .Some((ox, oy)) && ox == 235.0 && oy == 580.0
+        s.hud_top_left_origin = true
+        handle_msg(mut s, .HudDragMove { x: 75.0, y: 38.0 }, mut cmds)
+        assert s.hud_origin is .Some((ox2, oy2)) && ox2 == 235.0 && oy2 == 620.0
+        handle_msg(mut s, .HudDragEnd, mut cmds)
+        assert s.hud_drag_grab is .None
+        // Toggling HUD off and back on preserves the user's chosen position.
+        handle_msg(mut s, .ToggleHud, mut cmds)
+        assert !s.hud_mode && s.hud_origin is .Some(_)
+        handle_msg(mut s, .ToggleHud, mut cmds)
+        assert s.hud_mode && s.hud_origin is .Some(_)
 
         // Critical insight triggers deduplicated notification key when alerts are enabled.
         let crit_raw = xray.sys.SystemProbe.sample()

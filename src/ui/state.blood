@@ -124,6 +124,10 @@ pub enum Msg {
     ToggleEvents
     /// Switch between full window and compact floating HUD strip.
     ToggleHud
+    /// Drag the floating Mini HUD panel to a user-chosen screen position.
+    HudDragStart { x: f32, y: f32 }
+    HudDragMove { x: f32, y: f32 }
+    HudDragEnd
     /// Enable or disable OS desktop notifications for critical health findings.
     ToggleAlerts
     /// Switch the Overview table between Processes and Listening Ports.
@@ -183,6 +187,11 @@ pub struct AppState {
     pub tick_count: u64 = 0
     pub cached_ghost_files: Vec<xray.sys.RawGhostFile> = []
     pub hud_mode: bool = false
+    pub hud_host: u64 = 0
+    pub hud_origin: Option<(f32, f32)> = .None
+    pub hud_live_origin: Option<(f32, f32)> = .None
+    pub hud_drag_grab: Option<(f32, f32)> = .None
+    pub hud_top_left_origin: bool = false
     pub alerts_enabled: bool = false
     pub notified_keys: Set<str> = Set.new()
     pub ports_mode: bool = false
@@ -960,6 +969,30 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .ToggleHud => {
             s.hud_mode = !s.hud_mode
+            s.hud_drag_grab = .None
+            if !s.hud_mode {
+                s.hud_host = 0
+                s.hud_live_origin = .None
+            }
+        }
+        .HudDragStart { x, y } => {
+            s.hud_drag_grab = .Some((x, y))
+        }
+        .HudDragMove { x, y } => {
+            let .Some((gx, gy)) = s.hud_drag_grab else { return }
+            let base: Option<(f32, f32)> = match s.hud_live_origin {
+                .Some(p) => .Some(p)
+                .None => s.hud_origin
+            }
+            let .Some((ox, oy)) = base else { return }
+            let dx = x - gx
+            let dy = y - gy
+            let nx = ox + dx
+            let ny = if s.hud_top_left_origin { oy + dy } else { oy - dy }
+            s.hud_origin = .Some((nx, ny))
+        }
+        .HudDragEnd => {
+            s.hud_drag_grab = .None
         }
         .ToggleAlerts => {
             s.alerts_enabled = !s.alerts_enabled

@@ -27,10 +27,15 @@ pub fn main() -> u8 {
                 })
                 sh.on_change({ info => .WindowChanged { focused: info.focused, height: info.h } })
                 if s.hud_mode {
+                    let hud_orig = match s.hud_origin {
+                        .Some((x, y)) => Option<ui.app.Point>.Some(ui.app.Point { x, y })
+                        .None => Option<ui.app.Point>.None
+                    }
                     sh.window_with(WinId.Hud, "xray HUD", ui.app.WindowSpec {
                         kind: .FloatingPanel {
-                            size: ui.Size { w: 430.0, h: 42.0 }
-                            min: .Some(ui.Size { w: 320.0, h: 38.0 })
+                            size: ui.Size { w: xray.ui.hud_width(s), h: 38.0 }
+                            origin: hud_orig
+                            min: .Some(ui.Size { w: 270.0, h: 36.0 })
                             focus: ui.PanelFocus.NonActivating
                             close: ui.app.ClosePolicy.Hide
                             visible: true
@@ -51,10 +56,38 @@ pub fn main() -> u8 {
                     .Hud => xray.ui.draw_hud(s, mut v)
                 }
             },
-            { mut s, move msg, mut cmds => xray.ui.handle_msg(mut s, move msg, mut cmds) },
+            { mut s, move msg, mut cmds =>
+                let is_hud_drag = match msg {
+                    .HudDragStart { .. } | .HudDragMove { .. } => true
+                    _ => false
+                }
+                if is_hud_drag && s.hud_host != 0u64 {
+                    let xy: [f32; 2] = [0.0, 0.0]
+                    if ui.WindowHost.panel_origin(s.hud_host, mut xy) == 1u64 {
+                        s.hud_live_origin = .Some((xy[0u64], xy[1u64]))
+                    }
+                }
+                xray.ui.handle_msg(mut s, move msg, mut cmds)
+            },
         ) {
             if !opened && r.is_open(WinId.Main) {
                 opened = true
+            }
+            let hud_h = r.window_handle(WinId.Hud)
+            state.hud_host = hud_h
+            if hud_h != 0u64 {
+                let dm: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+                if ui.WindowHost.window_display(hud_h, mut dm) == 1u64 {
+                    state.hud_top_left_origin = dm[0u64].top_left_origin()
+                } else {
+                    state.hud_top_left_origin = std.os.target_os() == 0u8
+                }
+                if state.hud_live_origin is .None {
+                    let xy: [f32; 2] = [0.0, 0.0]
+                    if ui.WindowHost.panel_origin(hud_h, mut xy) == 1u64 {
+                        state.hud_live_origin = .Some((xy[0u64], xy[1u64]))
+                    }
+                }
             }
         }
         if !opened && r.has_open_error(WinId.Main) { 2u8 } else { 0u8 }

@@ -923,17 +923,62 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-/// Ultra-compact floating HUD strip shown when Mini HUD mode is active.
+/// Target width for the Mini HUD strip so it hugs its active metrics without trailing dead space.
+pub fn hud_width(s: AppState) -> f32 {
+    let items: u64 = 2
+    let has_bat = s.snap.battery.present && s.snap.battery.state == 2
+    let has_net = !has_bat && (s.snap.net_rx_bps + s.snap.net_tx_bps >= 10240)
+    if has_bat { items += 1 }
+    if has_net { items += 1 }
+    let has_temp = for i in 0..s.snap.thermals.len() {
+        if s.snap.thermals[i].temp_c_x10 > 0 { break true }
+    } else {
+        false
+    }
+    if has_temp { items += 1 }
+    if items >= 4 {
+        416.0
+    } else if items == 3 {
+        if has_net { 370.0 } else { 342.0 }
+    } else {
+        276.0
+    }
+}
+
+priv fn draw_hud_grip(mut v: ui.View<Msg>, active: bool) {
+    let dot_col = if active { ink_secondary() } else { ink_muted().with_alpha(0.75) }
+    v.canvas_static("hud_grip", ui.Size { w: 8.0, h: 14.0 }, { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.8, ink: dot_col }
+        let ys: [f32; 3] = [3.0, 7.0, 11.0]
+        let xs: [f32; 2] = [2.0, 6.0]
+        for r in 0..3u64 {
+            for col in 0..2u64 {
+                c.line(ui.canvas.Pt.new(xs[col], ys[r] - 0.9), ui.canvas.Pt.new(xs[col], ys[r] + 0.9), st)
+            }
+        }
+    })
+}
+
+/// Ultra-compact draggable floating HUD strip shown when Mini HUD mode is active.
 pub fn draw_hud(s: AppState, mut v: ui.View<Msg>) {
     let strip_st = v.style(ui.Style {
         bg: .Some(bg_card())
         border: .Some(border_subtle())
         border_w: 1.0
-        pad: ui.Insets.xy(12.0, 6.0)
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let dragging = s.hud_drag_grab is .Some(_)
+    let drag_st = v.style(ui.Style {
+        bg: .Some(if dragging { bg_hover().with_alpha(0.55) } else { ui.Color.clear() })
+        hover_bg: .Some(bg_hover().with_alpha(0.35))
+        radius: 6.0
+        pad: ui.Insets.xy(4.0, 2.0)
     })
     let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(9.5) })
     let val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_SEMIBOLD) })
-    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    let warn_st = v.style(ui.Style { color: .Some(accent_warn()), font: font_num(12.0, ui.FACE_SEMIBOLD) })
+    let danger_st = v.style(ui.Style { color: .Some(accent_danger_text()), font: font_num(12.0, ui.FACE_SEMIBOLD) })
+    let sep_st = v.style(ui.Style { bg: .Some(border_subtle()) })
     let exp_st = link_style(mut v, accent_ice())
 
     let hottest: u32 = 0
@@ -944,27 +989,56 @@ pub fn draw_hud(s: AppState, mut v: ui.View<Msg>) {
     }
     let has_alert = !visible_insights(s).is_empty()
     let alert_col = if has_alert { severity_color(visible_insights(s)[0].severity) } else { accent_ice() }
+    let show_bat = s.snap.battery.present && s.snap.battery.state == 2
+    let show_net = !show_bat && (s.snap.net_rx_bps + s.snap.net_tx_bps >= 10240)
+    let show_temp = hottest > 0 && v.width() >= 356.0
 
-    v.row("hud_root", ui.Box { style: strip_st, w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-        v.row("hud_metrics", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+    v.row("hud_root", ui.Box { style: strip_st, w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.row("hud_metrics", ui.Box { style: drag_st, w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            draw_hud_grip(mut v, dragging)
             icon_pulse(mut v, "hud_ico", 13.0, alert_col)
             v.row("hud_cpu", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 v.text("l", "CPU", lbl_st)
                 v.text("v", xray.model.format_pct_int(s.snap.cpu_total_pct), val_st)
             }
+            v.rect("hud_s1", ui.Box { style: sep_st, w: .Fixed(1.0), h: .Fixed(13.0) })
             v.row("hud_ram", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 v.text("l", "RAM", lbl_st)
                 v.text("v", xray.model.format_pct_int(s.snap.mem_pct), val_st)
             }
-            if hottest > 0 {
-                v.text("hud_tmp", xray.model.format_temp(hottest), dim_st)
+            if show_bat {
+                let bat_pct = s.snap.battery.pct_x10 / 10
+                v.rect("hud_s2", ui.Box { style: sep_st, w: .Fixed(1.0), h: .Fixed(13.0) })
+                v.row("hud_bat", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("l", "BAT", lbl_st)
+                    v.text("v", "${bat_pct}%", if bat_pct < 20 { danger_st } else { val_st })
+                }
+            } else if show_net {
+                v.rect("hud_s2", ui.Box { style: sep_st, w: .Fixed(1.0), h: .Fixed(13.0) })
+                v.row("hud_net", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("l", "NET", lbl_st)
+                    v.text("v", "↓${xray.model.format_rate(s.snap.net_rx_bps)}", val_st)
+                }
             }
-            if s.snap.battery.present && s.snap.battery.state == 2 {
-                v.text("hud_bat", "${s.snap.battery.pct_x10 / 10}%", dim_st)
-            } else if s.snap.net_rx_bps + s.snap.net_tx_bps >= 10240 {
-                v.text("hud_net", "↓${xray.model.format_rate(s.snap.net_rx_bps)}", dim_st)
+            if show_temp {
+                v.rect("hud_s3", ui.Box { style: sep_st, w: .Fixed(1.0), h: .Fixed(13.0) })
+                v.row("hud_tmp", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("l", "TEMP", lbl_st)
+                    v.text("v", "${(hottest + 5) / 10}°C", if hottest >= 850 { warn_st } else { val_st })
+                }
             }
         }
+        v.on_input_masked(
+            ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel),
+            { move e =>
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(.HudDragStart { x: e.x, y: e.y })
+                    .Move => if dragging { .Send(.HudDragMove { x: e.x, y: e.y }) } else { .Pass }
+                    .Up { .. } | .Cancel => .Send(.HudDragEnd)
+                    _ => .Pass
+                }
+            },
+        )
         v.button_styled("hud_expand", "Expand", exp_st, .ToggleHud)
     }
 }
