@@ -40,6 +40,7 @@
 #include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
+#include <sys/vfs.h>
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -3052,13 +3053,27 @@ static bool id_stack_push(IdStack *st, int32_t id) {
     return true;
 }
 
+#define XRAY_MAX_ALLOWED_DEVS 128
+
+#if defined(__linux__)
+#define XRAY_BTRFS_SUPER_MAGIC         0x9123683eUL
+#define XRAY_BTRFS_IOC_FS_INFO         _IOR(0x94, 31, char[1024])
+#define XRAY_BTRFS_IOC_SUBVOL_GETFLAGS _IOR(0x94, 25, uint64_t)
+#define XRAY_BTRFS_SUBVOL_RDONLY       (1ULL << 1)
+#endif
+
 typedef struct {
     char root_path[PATH_MAX];
     size_t root_len;
     bool root_is_slash;
-    dev_t root_dev;
-    bool has_alt_dev;
-    dev_t alt_dev;
+    dev_t allowed_devs[XRAY_MAX_ALLOWED_DEVS];
+    size_t allowed_dev_len;
+#if defined(__linux__)
+    dev_t rejected_devs[XRAY_MAX_ALLOWED_DEVS];
+    size_t rejected_dev_len;
+    bool has_btrfs_fsid;
+    uint8_t btrfs_fsid[16];
+#endif
 
     uint64_t scan_id;
     uint32_t state;
@@ -3143,7 +3158,7 @@ static bool out_append_esc(OutBuf *o, const char *s, size_t n) {
 }
 
 static uint64_t file_disk_bytes(const struct stat *st) {
-    if (S_ISDIR(st->st_mode)) return 0;
+    if (S_ISDIR(st->st_mode) || S_ISLNK(st->st_mode)) return 0;
 #if defined(__APPLE__) && defined(SF_DATALESS)
     if ((st->st_flags & SF_DATALESS) != 0) return 0;
 #endif
@@ -3155,9 +3170,159 @@ static uint64_t file_disk_bytes(const struct stat *st) {
     return 0;
 }
 
-static bool scan_dev_allowed(const ScanCtx *ctx, dev_t dev) {
-    return dev == ctx->root_dev || (ctx->has_alt_dev && dev == ctx->alt_dev);
+static bool path_is_within(const char *path, const char *dir);
+
+static void scan_add_allowed_dev(ScanCtx *ctx, dev_t dev) {
+    for (size_t i = 0; i < ctx->allowed_dev_len; i++) {
+        if (ctx->allowed_devs[i] == dev) return;
+    }
+    if (ctx->allowed_dev_len < XRAY_MAX_ALLOWED_DEVS) {
+        ctx->allowed_devs[ctx->allowed_dev_len++] = dev;
+    }
 }
+
+static bool scan_dev_allowed(const ScanCtx *ctx, dev_t dev) {
+    for (size_t i = 0; i < ctx->allowed_dev_len; i++) {
+        if (ctx->allowed_devs[i] == dev) return true;
+    }
+    return false;
+}
+
+#if defined(__linux__)
+static bool scan_dev_rejected(const ScanCtx *ctx, dev_t dev) {
+    for (size_t i = 0; i < ctx->rejected_dev_len; i++) {
+        if (ctx->rejected_devs[i] == dev) return true;
+    }
+    return false;
+}
+
+static void scan_add_rejected_dev(ScanCtx *ctx, dev_t dev) {
+    for (size_t i = 0; i < ctx->rejected_dev_len; i++) {
+        if (ctx->rejected_devs[i] == dev) return;
+    }
+    if (ctx->rejected_dev_len < XRAY_MAX_ALLOWED_DEVS) {
+        ctx->rejected_devs[ctx->rejected_dev_len++] = dev;
+    }
+}
+
+static bool linux_is_snapshot_mount(const char *mnt, const char *opts) {
+    if (strstr(mnt, "/.snapshots") != NULL || strstr(mnt, "timeshift-btrfs") != NULL) {
+        return true;
+    }
+    if (opts && (strstr(opts, "subvol=/.snapshots") != NULL ||
+                 strstr(opts, "subvol=/@.snapshots") != NULL ||
+                 strstr(opts, "timeshift-btrfs") != NULL)) {
+        return true;
+    }
+    return false;
+}
+
+static void linux_unescape_mount_path(const char *src, char *dst, size_t cap) {
+    size_t out = 0;
+    for (size_t i = 0; src[i] != '\0' && out + 1 < cap; i++) {
+        if (src[i] == '\\' && src[i + 1] >= '0' && src[i + 1] <= '3' &&
+            src[i + 2] >= '0' && src[i + 2] <= '7' &&
+            src[i + 3] >= '0' && src[i + 3] <= '7') {
+            int val = (src[i + 1] - '0') * 64 + (src[i + 2] - '0') * 8 + (src[i + 3] - '0');
+            dst[out++] = (char)val;
+            i += 3;
+        } else {
+            dst[out++] = src[i];
+        }
+    }
+    dst[out] = '\0';
+}
+
+/* On Linux (especially Btrfs), multiple subvolumes like /@, /@home, /@log, /@pkg share
+ * one block device but get distinct anonymous st_dev values. Include every non-snapshot
+ * mount sharing the root's block device, plus capture Btrfs fsid for nested subvolumes. */
+static void linux_collect_same_fs_devs(ScanCtx *ctx) {
+    struct statfs rsf;
+    if (statfs(ctx->root_path, &rsf) == 0 &&
+        (unsigned long)rsf.f_type == XRAY_BTRFS_SUPER_MAGIC) {
+        int rfd = open(ctx->root_path, O_RDONLY | O_DIRECTORY);
+        if (rfd >= 0) {
+            char info[1024];
+            memset(info, 0, sizeof(info));
+            if (ioctl(rfd, XRAY_BTRFS_IOC_FS_INFO, info) == 0) {
+                memcpy(ctx->btrfs_fsid, info + 16, 16);
+                ctx->has_btrfs_fsid = true;
+            }
+            close(rfd);
+        }
+    }
+
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return;
+    char root_src[256] = "";
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char dev[256], mnt_raw[512], fs[64], opts[512];
+        if (sscanf(line, "%255s %511s %63s %511s", dev, mnt_raw, fs, opts) != 4) continue;
+        if (dev[0] != '/') continue;
+        char mnt[512];
+        linux_unescape_mount_path(mnt_raw, mnt, sizeof(mnt));
+        if (strcmp(mnt, ctx->root_path) == 0) {
+            snprintf(root_src, sizeof(root_src), "%s", dev);
+            break;
+        }
+    }
+    if (root_src[0] == '\0') {
+        fclose(f);
+        return;
+    }
+
+    rewind(f);
+    while (fgets(line, sizeof(line), f)) {
+        char dev[256], mnt_raw[512], fs[64], opts[512];
+        if (sscanf(line, "%255s %511s %63s %511s", dev, mnt_raw, fs, opts) != 4) continue;
+        if (strcmp(dev, root_src) != 0) continue;
+        char mnt[512];
+        linux_unescape_mount_path(mnt_raw, mnt, sizeof(mnt));
+        if (!path_is_within(mnt, ctx->root_path)) continue;
+        if (linux_is_snapshot_mount(mnt, opts)) continue;
+        struct stat mst;
+        if (lstat(mnt, &mst) == 0 && S_ISDIR(mst.st_mode)) {
+            scan_add_allowed_dev(ctx, mst.st_dev);
+        }
+    }
+    fclose(f);
+}
+
+/* Dynamically allow nested writable Btrfs subvolumes belonging to the same filesystem UUID. */
+static bool linux_probe_nested_btrfs_subvol(ScanCtx *ctx, int dfd, const char *nm, dev_t dev) {
+    if (!ctx->has_btrfs_fsid) return false;
+    if (scan_dev_rejected(ctx, dev)) return false;
+    if (strcmp(nm, ".snapshots") == 0 || strcmp(nm, "timeshift-btrfs") == 0) {
+        scan_add_rejected_dev(ctx, dev);
+        return false;
+    }
+    int cfd = openat(dfd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (cfd < 0) return false;
+
+    bool ok = false;
+    struct statfs csf;
+    if (fstatfs(cfd, &csf) == 0 && (unsigned long)csf.f_type == XRAY_BTRFS_SUPER_MAGIC) {
+        char info[1024];
+        memset(info, 0, sizeof(info));
+        if (ioctl(cfd, XRAY_BTRFS_IOC_FS_INFO, info) == 0 &&
+            memcmp(info + 16, ctx->btrfs_fsid, 16) == 0) {
+            uint64_t sv_flags = 0;
+            bool is_ro_snap = (ioctl(cfd, XRAY_BTRFS_IOC_SUBVOL_GETFLAGS, &sv_flags) == 0 &&
+                               (sv_flags & XRAY_BTRFS_SUBVOL_RDONLY) != 0);
+            if (!is_ro_snap) ok = true;
+        }
+    }
+    close(cfd);
+
+    if (ok) {
+        scan_add_allowed_dev(ctx, dev);
+        return true;
+    }
+    scan_add_rejected_dev(ctx, dev);
+    return false;
+}
+#endif
 
 static bool scan_should_skip_path(const ScanCtx *ctx, const char *full_path) {
     if (!ctx->root_is_slash) return false;
@@ -3171,7 +3336,8 @@ static bool scan_should_skip_path(const ScanCtx *ctx, const char *full_path) {
 #elif defined(__linux__)
     if (strcmp(full_path, "/proc") == 0 ||
         strcmp(full_path, "/sys") == 0 ||
-        strcmp(full_path, "/dev") == 0) {
+        strcmp(full_path, "/dev") == 0 ||
+        strcmp(full_path, "/.snapshots") == 0) {
         return true;
     }
 #else
@@ -3395,8 +3561,24 @@ static void *scan_worker_main(void *arg) {
             bool is_dir = S_ISDIR(st.st_mode);
             bool is_link = S_ISLNK(st.st_mode);
 
-            /* Stay inside this volume's filesystem boundary (and macOS APFS Data firmlinks). */
-            if (!scan_dev_allowed(&g_scan, st.st_dev)) continue;
+            /* Stay inside this volume's filesystem boundary (including macOS APFS Data firmlinks
+             * and Linux Btrfs subvolumes on the same filesystem). */
+            if (!scan_dev_allowed(&g_scan, st.st_dev)) {
+#if defined(__linux__)
+                if (!is_dir || !linux_probe_nested_btrfs_subvol(&g_scan, dfd, nm, st.st_dev)) {
+                    continue;
+                }
+#else
+                continue;
+#endif
+            }
+
+#if defined(__linux__)
+            if (is_dir && g_scan.has_btrfs_fsid &&
+                (strcmp(nm, ".snapshots") == 0 || strcmp(nm, "timeshift-btrfs") == 0)) {
+                continue;
+            }
+#endif
 
             if (is_dir && g_scan.root_is_slash) {
                 char child_path[PATH_MAX];
@@ -3533,18 +3715,18 @@ uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len) {
     snprintf(g_scan.root_path, sizeof(g_scan.root_path), "%s", clean);
     g_scan.root_len = strlen(g_scan.root_path);
     g_scan.root_is_slash = (strcmp(g_scan.root_path, "/") == 0);
-    g_scan.root_dev = root_st.st_dev;
-    g_scan.has_alt_dev = false;
-    g_scan.alt_dev = 0;
+    g_scan.allowed_dev_len = 0;
+    scan_add_allowed_dev(&g_scan, root_st.st_dev);
 
 #if defined(__APPLE__)
     if (g_scan.root_is_slash) {
         struct stat data_st;
-        if (lstat("/System/Volumes/Data", &data_st) == 0 && data_st.st_dev != root_st.st_dev) {
-            g_scan.has_alt_dev = true;
-            g_scan.alt_dev = data_st.st_dev;
+        if (lstat("/System/Volumes/Data", &data_st) == 0) {
+            scan_add_allowed_dev(&g_scan, data_st.st_dev);
         }
     }
+#elif defined(__linux__)
+    linux_collect_same_fs_devs(&g_scan);
 #endif
 
     uint64_t id = g_next_scan_id++;

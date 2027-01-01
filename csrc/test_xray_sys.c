@@ -971,6 +971,51 @@ static void test_disk_scan_and_delete(void) {
     /* Clean up our entire scratch dir via permanent delete (passing "/" as mount so root isn't mount). */
     CHECK(xray_sys_fs_delete((const uint8_t *)root, strlen(root), (const uint8_t *)"/", 1, 1) == 0,
           "cleanup delete of test scratch dir failed");
+
+#if defined(__linux__)
+    /* On Btrfs/multi-subvolume roots where /home shares the same block device as /
+     * under a distinct st_dev, scanning / must include home while still excluding /proc and /sys. */
+    struct stat st_root, st_home;
+    if (lstat("/", &st_root) == 0 && lstat("/home", &st_home) == 0 && st_root.st_dev != st_home.st_dev) {
+        FILE *mf = fopen("/proc/mounts", "r");
+        char dev_root[256] = "", dev_home[256] = "";
+        if (mf) {
+            char mline[1024];
+            while (fgets(mline, sizeof(mline), mf)) {
+                char d[256], m[512], fs[64];
+                if (sscanf(mline, "%255s %511s %63s", d, m, fs) != 3) continue;
+                if (strcmp(m, "/") == 0 && dev_root[0] == '\0') snprintf(dev_root, sizeof(dev_root), "%s", d);
+                if (strcmp(m, "/home") == 0 && dev_home[0] == '\0') snprintf(dev_home, sizeof(dev_home), "%s", d);
+            }
+            fclose(mf);
+        }
+        if (dev_root[0] == '/' && strcmp(dev_root, dev_home) == 0) {
+            uint64_t rsid = xray_sys_scan_start((const uint8_t *)"/", 1);
+            CHECK(rsid > 0, "scan_start(/) failed");
+            char *rlist = NULL;
+            XrayScanStatus rst;
+            memset(&rst, 0, sizeof(rst));
+            for (int tries = 0; tries < 200; tries++) {
+                int64_t rlen = 0;
+                rlist = scan_list_dynamic("/", &rst, &rlen);
+                if (rlist && rlen > 0) break;
+                free(rlist);
+                rlist = NULL;
+                usleep(5000);
+            }
+            CHECK(rlist != NULL, "scan_list(/) returned no top-level entries");
+            if (rlist) {
+                char row[512];
+                CHECK(find_row(rlist, "home", row, sizeof(row)),
+                      "same-device Btrfs subvolume /home missing from scan_list(/)");
+                CHECK(!find_row(rlist, "proc", row, sizeof(row)), "/proc should be excluded from /");
+                CHECK(!find_row(rlist, "sys", row, sizeof(row)), "/sys should be excluded from /");
+                free(rlist);
+            }
+            xray_sys_scan_cancel();
+        }
+    }
+#endif
 }
 
 int main(void) {
