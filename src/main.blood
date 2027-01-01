@@ -5,10 +5,11 @@ pub fn main() -> u8 {
         let state = xray.ui.init_state()
         let r = ui.app.Runner.open<ui.app.Main, xray.ui.Msg>()
         defer r.close()
+        defer xray.sys.SystemProbe.scan_cancel()
         let opened = false
         while r.next(
             mut state,
-            { _s, mut sh =>
+            { s, mut sh =>
                 sh.window_with(ui.app.MAIN, "xray — Resource Monitor", ui.app.WindowSpec {
                     kind: .Standard {
                         initial_size: ui.Size { w: 1140.0, h: 760.0 }
@@ -18,6 +19,9 @@ pub fn main() -> u8 {
                     capacity: 8192u64
                 })
                 sh.every("sample", std.time.millis(xray.ui.REFRESH_MS), .Tick)
+                if xray.ui.disk_scan_active(s) {
+                    sh.every("disk_scan", std.time.millis(xray.ui.DISK_SCAN_POLL_MS), .DiskScanPoll)
+                }
             },
             { _wid, s, mut v => xray.ui.draw_app(s, mut v) },
             { mut s, move msg, mut cmds => xray.ui.handle_msg(mut s, move msg, mut cmds) },

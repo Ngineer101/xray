@@ -315,16 +315,26 @@ priv fn draw_storage_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
         } else if vis_disk_cnt == 0 {
             v.text("no_user_disks", "No user volumes (${sys_disk_cnt} system mounts hidden)", st.dim)
         }
+        let disk_cell_st = v.style(ui.Style {
+            bg: .Some(bg_elevated())
+            hover_bg: .Some(bg_hover())
+            pressed_bg: .Some(bg_pressed())
+            border: .Some(border_subtle())
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
         for i in 0..s.snap.disks.len() {
             let d = s.snap.disks[i]
             if d.is_system && !s.show_system_disks { continue }
             let muted_vol = d.is_readonly || d.is_system
             let bar_col = if muted_vol { bar_secondary() } else { bar_usage_color(d.used_pct) }
             let title_lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
-            v.col_ix(i, ui.Box { style: st.cell, gap: 5.0 }) { mut v =>
+            v.col_ix(i, ui.Box { style: disk_cell_st, gap: 5.0 }) { mut v =>
+                v.on_click(.OpenDiskCleanup { mount: d.mount.clone() })
                 v.row("dr1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.row("dm_grp", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                        v.text("dm", xray.model.truncate_text(title_lbl, 30), if muted_vol { st.sub } else { st.val })
+                        v.text("dm", xray.model.truncate_text(title_lbl, 28), if muted_vol { st.sub } else { st.val })
                         if d.is_readonly {
                             v.text("dro", "read-only", st.tag)
                         } else if d.is_system {
@@ -338,11 +348,14 @@ priv fn draw_storage_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
                             v.text("dino", "file slots ${xray.model.format_pct_int(d.inode_pct)}", st.tag_warn)
                         }
                     }
-                    v.text("dp", xray.model.format_pct(d.used_pct), if muted_vol { st.dim } else { st.val })
+                    v.row("dp_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("dp", xray.model.format_pct(d.used_pct), if muted_vol { st.dim } else { st.val })
+                        icon_chevron(mut v, "dgo", 11.0, false, ink_muted())
+                    }
                 }
                 draw_meter_fill(mut v, "dbar", 5.0, d.used_pct, bar_col)
                 v.row("dr2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                    v.text("dd", xray.model.truncate_text("${d.mount} · ${d.fstype} · ${d.device}", 38), st.dim)
+                    v.text("dd", xray.model.truncate_text("${d.mount} · ${d.fstype} · ${d.device}", 36), st.dim)
                     v.text("du", "${xray.model.format_bytes(d.used_bytes)} / ${xray.model.format_bytes(d.total_bytes)} (${xray.model.format_bytes(d.avail_bytes)} free)", st.dim)
                 }
             }
@@ -826,27 +839,38 @@ priv fn draw_calm_memory(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
 
 priv fn draw_calm_storage(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
     let snap = s.snap
-    v.col("hwc_disks_card", ui.Box { style: st.card, h: .Fill, gap: 12.0 }) { mut v =>
-        calm_head(mut v, st, "Storage", "", xray.model.format_rate(snap.disk_read_bps + snap.disk_write_bps))
+    let hit_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(bg_hover())
+        pressed_bg: .Some(bg_pressed())
+        radius: 8.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    v.col("hwc_disks_card", ui.Box { style: st.card, h: .Fill, gap: 8.0 }) { mut v =>
+        calm_head(mut v, st, "Storage", "click a disk to inspect", xray.model.format_rate(snap.disk_read_bps + snap.disk_write_bps))
         let shown: u64 = 0
         for i in 0..snap.disks.len() {
             let d = snap.disks[i]
             if d.is_system || shown >= 4 { continue }
             shown += 1
             let title_lbl = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
-            v.col_ix(i, ui.Box { gap: 5.0 }) { mut v =>
+            v.col_ix(i, ui.Box { style: hit_st, gap: 5.0 }) { mut v =>
+                v.on_click(.OpenDiskCleanup { mount: d.mount.clone() })
                 v.row("r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                     v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("n", xray.model.truncate_text(title_lbl, 28), st.name)
+                        v.text("n", xray.model.truncate_text(title_lbl, 24), st.name)
                         if d.eta_full_secs > 0 {
-                            v.text("eta", "full in about ${xray.model.format_span(d.eta_full_secs)}", st.warn)
+                            v.text("eta", "full in ~${xray.model.format_span(d.eta_full_secs)}", st.warn)
                         } else if d.inode_pct >= 90.0 {
                             v.text("ino", "almost out of file slots", st.warn)
                         } else if d.is_readonly {
                             v.text("ro", "read-only", st.dim)
                         }
                     }
-                    v.text("f", "${xray.model.format_bytes(d.avail_bytes)} free of ${xray.model.format_bytes(d.total_bytes)}", st.sub)
+                    v.row("rf", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("f", "${xray.model.format_bytes(d.avail_bytes)} free of ${xray.model.format_bytes(d.total_bytes)}", st.sub)
+                        icon_chevron(mut v, "go", 11.0, false, ink_muted())
+                    }
                 }
                 let bar_col = if d.is_readonly { bar_secondary() } else { bar_usage_color(d.used_pct) }
                 draw_meter_fill(mut v, "b", 5.0, d.used_pct, bar_col)

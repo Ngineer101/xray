@@ -1,6 +1,7 @@
 namespace xray.ui
 
 pub const REFRESH_MS: i64 = 5000
+pub const DISK_SCAN_POLL_MS: i64 = 120
 
 @derive(Copy, Eq)
 pub enum ViewTab {
@@ -13,6 +14,46 @@ pub struct PendingKill {
     pub pids: Vec<i32> = []
     pub rss_bytes: u64 = 0
     pub user: str = ""
+}
+
+pub struct PendingDelete {
+    pub name: str = ""
+    pub path: str = ""
+    pub mount: str = ""
+    pub size_bytes: u64 = 0
+    pub item_count: u64 = 0
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub trash_disabled: bool = false
+    pub trash_note: str = ""
+}
+
+pub struct DiskCleanupState {
+    pub active: bool = false
+    pub return_tab: ViewTab = .Hardware
+    pub disk_mount: str = ""
+    pub disk_label: str = ""
+    pub disk_fstype: str = ""
+    pub disk_readonly: bool = false
+    pub current_path: str = ""
+    pub scan_id: u64 = 0
+    pub scan_state: u32 = xray.sys.SCAN_IDLE
+    pub scanned_bytes: u64 = 0
+    pub scanned_items: u64 = 0
+    pub unreadable_dirs: u64 = 0
+    pub dir_bytes: u64 = 0
+    pub dir_items: u64 = 0
+    pub dir_unreadable: u64 = 0
+    pub raw_entries: Vec<xray.sys.RawFsEntry> = []
+    pub rows: Vec<xray.model.FsRow> = []
+    pub total_count: u64 = 0
+    pub hidden_count: u64 = 0
+    pub hidden_bytes: u64 = 0
+    pub query: str = ""
+    pub show_hidden: bool = true
+    pub sort_key: xray.model.DiskSortKey = .Size
+    pub sort_desc: bool = true
+    pub selected_path: Option<str> = .None
 }
 
 pub struct Toast {
@@ -46,6 +87,22 @@ pub enum Msg {
     ToggleAllInsights
     /// Jump to an app in the process list.
     FocusProcess { name: str }
+    /// Drill down into a mounted disk's storage usage.
+    OpenDiskCleanup { mount: str }
+    CloseDiskCleanup
+    DiskScanPoll
+    DiskRescan
+    DiskNavigate { path: str }
+    DiskNavigateUp
+    DiskSelectRow { path: str }
+    DiskSetQuery { text: str }
+    DiskClearQuery
+    DiskToggleHidden
+    DiskSetSort { key: xray.model.DiskSortKey }
+    DiskRevealSelected
+    DiskRequestDelete
+    DiskConfirmDelete { permanent: bool }
+    DiskCancelDelete
 }
 
 pub struct AppState {
@@ -61,6 +118,8 @@ pub struct AppState {
     pub expanded_groups: Set<str> = Set.new()
     pub selected_key: Option<str> = .None
     pub pending_kill: Option<PendingKill> = .None
+    pub pending_delete: Option<PendingDelete> = .None
+    pub disk_cleanup: DiskCleanupState = DiskCleanupState {}
     pub toast: Option<Toast> = .None
     pub show_system_disks: bool = false
     pub show_idle_nets: bool = false
@@ -145,6 +204,219 @@ pub fn find_selected_row(s: AppState) -> Option<xray.model.DisplayRow> {
     .None
 }
 
+pub fn disk_scan_active(s: AppState) -> bool {
+    s.disk_cleanup.active && s.disk_cleanup.scan_state == xray.sys.SCAN_RUNNING
+}
+
+pub fn find_selected_fs_row(s: AppState) -> Option<xray.model.FsRow> {
+    if s.disk_cleanup.selected_path is .Some(sel) {
+        for i in 0..s.disk_cleanup.rows.len() {
+            if s.disk_cleanup.rows[i].path == sel {
+                return .Some(s.disk_cleanup.rows[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn find_active_disk(s: AppState) -> Option<xray.model.DiskView> {
+    let m = s.disk_cleanup.disk_mount
+    if m.is_empty() { return .None }
+    for i in 0..s.snap.disks.len() {
+        if s.snap.disks[i].mount == m {
+            return .Some(s.snap.disks[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn rebuild_disk_rows(mut s: AppState) {
+    let res = xray.model.filter_and_sort_fs_entries(
+        s.disk_cleanup.raw_entries,
+        s.disk_cleanup.dir_bytes,
+        xray.model.FsFilter {
+            query: s.disk_cleanup.query.clone()
+            show_hidden: s.disk_cleanup.show_hidden
+            sort_key: s.disk_cleanup.sort_key
+            sort_desc: s.disk_cleanup.sort_desc
+        },
+    )
+    s.disk_cleanup.rows = move res.rows
+    s.disk_cleanup.total_count = res.total_count
+    s.disk_cleanup.hidden_count = res.hidden_count
+    s.disk_cleanup.hidden_bytes = res.hidden_bytes
+    if s.disk_cleanup.selected_path is .Some(sel) {
+        let found = for i in 0..s.disk_cleanup.rows.len() {
+            if s.disk_cleanup.rows[i].path == sel { break true }
+        } else {
+            false
+        }
+        if !found { s.disk_cleanup.selected_path = .None }
+    }
+}
+
+priv fn refresh_disk_listing(mut s: AppState) needs { xray.sys.SystemProbe } {
+    if !s.disk_cleanup.active || s.disk_cleanup.current_path.is_empty() { return }
+    let page = xray.sys.SystemProbe.scan_list(s.disk_cleanup.current_path)
+    s.disk_cleanup.scan_state = page.status.state
+    s.disk_cleanup.scanned_bytes = page.status.scanned_bytes
+    s.disk_cleanup.scanned_items = page.status.scanned_items
+    s.disk_cleanup.unreadable_dirs = page.status.unreadable_dirs
+    s.disk_cleanup.dir_bytes = page.status.dir_bytes
+    s.disk_cleanup.dir_items = page.status.dir_items
+    s.disk_cleanup.dir_unreadable = page.status.dir_unreadable
+    s.disk_cleanup.raw_entries = move page.entries
+    rebuild_disk_rows(mut s)
+}
+
+priv fn close_disk_cleanup(mut s: AppState) needs { xray.sys.SystemProbe } {
+    if s.disk_cleanup.active {
+        xray.sys.SystemProbe.scan_cancel()
+    }
+    let back_tab = s.disk_cleanup.return_tab
+    s.disk_cleanup = DiskCleanupState {
+        return_tab: back_tab
+        show_hidden: s.disk_cleanup.show_hidden
+    }
+    s.pending_delete = .None
+}
+
+priv fn open_disk_cleanup(mut s: AppState, mount: str) needs { xray.sys.SystemProbe } {
+    let return_tab = if s.disk_cleanup.active { s.disk_cleanup.return_tab } else { s.tab }
+    let keep_hidden = s.disk_cleanup.show_hidden
+    let label = mount.clone()
+    let fstype = ""
+    let readonly = false
+    for i in 0..s.snap.disks.len() {
+        if s.snap.disks[i].mount == mount {
+            let d = s.snap.disks[i]
+            label = if d.label.is_empty() { d.mount.clone() } else { d.label.clone() }
+            fstype = d.fstype.clone()
+            readonly = d.is_readonly
+            break
+        }
+    }
+    let sid = xray.sys.SystemProbe.scan_start(mount)
+    s.pending_delete = .None
+    s.pending_kill = .None
+    s.disk_cleanup = DiskCleanupState {
+        active: true
+        return_tab
+        disk_mount: mount.clone()
+        disk_label: move label
+        disk_fstype: move fstype
+        disk_readonly: readonly
+        current_path: mount.clone()
+        scan_id: sid
+        scan_state: if sid > 0 { xray.sys.SCAN_RUNNING } else { xray.sys.SCAN_ERROR }
+        show_hidden: keep_hidden
+    }
+    if sid == 0 {
+        s.toast = .Some(Toast {
+            message: "Could not scan ${mount} (unreadable or unavailable)"
+            is_error: true
+            ttl: 5
+        })
+        return
+    }
+    refresh_disk_listing(mut s)
+}
+
+priv fn execute_pending_delete(mut s: AppState, move pd: PendingDelete, permanent: bool) needs { xray.sys.SystemProbe } {
+    let res = xray.sys.SystemProbe.fs_delete(pd.path, pd.mount, permanent)
+    let sz = xray.model.format_bytes(pd.size_bytes)
+    match res {
+        .Ok => {
+            s.disk_cleanup.selected_path = .None
+            refresh_disk_listing(mut s)
+            sample_now(mut s)
+            let msg = if permanent {
+                if pd.size_bytes > 0 { "Deleted ${pd.name} (~${sz} freed)" } else { "Deleted ${pd.name}" }
+            } else {
+                if pd.size_bytes > 0 { "Moved ${pd.name} (~${sz}) to Trash" } else { "Moved ${pd.name} to Trash" }
+            }
+            s.toast = .Some(Toast { message: move msg, is_error: false, ttl: 5 })
+        }
+        .TrashUnavailable => {
+            // Keep the dialog open with only permanent deletion so the user can confirm in one click.
+            s.pending_delete = .Some(PendingDelete {
+                name: pd.name
+                path: pd.path
+                mount: pd.mount
+                size_bytes: pd.size_bytes
+                item_count: pd.item_count
+                is_dir: pd.is_dir
+                is_symlink: pd.is_symlink
+                trash_disabled: true
+                trash_note: "Trash is not available on this volume — delete permanently to remove it."
+            })
+        }
+        .AlreadyInTrash => {
+            s.pending_delete = .Some(PendingDelete {
+                name: pd.name
+                path: pd.path
+                mount: pd.mount
+                size_bytes: pd.size_bytes
+                item_count: pd.item_count
+                is_dir: pd.is_dir
+                is_symlink: pd.is_symlink
+                trash_disabled: true
+                trash_note: "Already in Trash — delete permanently to free disk space."
+            })
+        }
+        .Protected => {
+            s.toast = .Some(Toast {
+                message: "${pd.name} is a protected system path and cannot be removed"
+                is_error: true
+                ttl: 5
+            })
+        }
+        .PermissionDenied => {
+            s.toast = .Some(Toast {
+                message: "Permission denied for ${pd.name} (protected or owned by another user)"
+                is_error: true
+                ttl: 6
+            })
+        }
+        .ReadOnlyFs => {
+            s.toast = .Some(Toast {
+                message: "Cannot remove ${pd.name}: volume is read-only"
+                is_error: true
+                ttl: 5
+            })
+        }
+        .NotFound => {
+            s.disk_cleanup.selected_path = .None
+            refresh_disk_listing(mut s)
+            s.toast = .Some(Toast {
+                message: "${pd.name} was already removed"
+                is_error: false
+                ttl: 4
+            })
+        }
+        .Partial => {
+            let sid = xray.sys.SystemProbe.scan_start(s.disk_cleanup.disk_mount)
+            s.disk_cleanup.scan_id = sid
+            s.disk_cleanup.scan_state = if sid > 0 { xray.sys.SCAN_RUNNING } else { xray.sys.SCAN_ERROR }
+            s.disk_cleanup.selected_path = .None
+            refresh_disk_listing(mut s)
+            sample_now(mut s)
+            s.toast = .Some(Toast {
+                message: "Partially removed ${pd.name} (some protected files could not be deleted)"
+                is_error: true
+                ttl: 6
+            })
+        }
+        .Failed { code } => {
+            s.toast = .Some(Toast {
+                message: "Could not remove ${pd.name} (error ${code})"
+                is_error: true
+                ttl: 5
+            })
+        }
+    }
+}
+
 priv fn execute_pending_kill(mut s: AppState, pk: PendingKill) needs { xray.sys.SystemProbe } {
     let ok_count: u64 = 0
     let denied_count: u64 = 0
@@ -200,6 +472,9 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
             sample_now(mut s)
         }
         .SetTab { tab } => {
+            if s.disk_cleanup.active {
+                close_disk_cleanup(mut s)
+            }
             s.tab = tab
         }
         .SetQuery { text } => {
@@ -246,8 +521,23 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
             rebuild_rows(mut s)
         }
         .ClearSelection => {
-            if s.pending_kill is .Some(_) {
+            if s.pending_delete is .Some(_) {
+                s.pending_delete = .None
+            } else if s.pending_kill is .Some(_) {
                 s.pending_kill = .None
+            } else if s.disk_cleanup.active {
+                if s.disk_cleanup.selected_path is .Some(_) {
+                    s.disk_cleanup.selected_path = .None
+                } else if xray.model.parent_dir_path(s.disk_cleanup.disk_mount, s.disk_cleanup.current_path) is .Some(parent) {
+                    s.disk_cleanup.current_path = move parent
+                    s.disk_cleanup.query = ""
+                    s.disk_cleanup.selected_path = .None
+                    refresh_disk_listing(mut s)
+                } else {
+                    let back = s.disk_cleanup.return_tab
+                    close_disk_cleanup(mut s)
+                    s.tab = back
+                }
             } else {
                 s.selected_key = .None
             }
@@ -292,6 +582,9 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
             s.tab = .Overview
         }
         .FocusProcess { name } => {
+            if s.disk_cleanup.active {
+                close_disk_cleanup(mut s)
+            }
             s.tab = .Overview
             s.high_ram_only = false
             s.grouped = true
@@ -304,6 +597,132 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     break
                 }
             }
+        }
+        .OpenDiskCleanup { mount } => {
+            open_disk_cleanup(mut s, mount)
+        }
+        .CloseDiskCleanup => {
+            let back = s.disk_cleanup.return_tab
+            close_disk_cleanup(mut s)
+            s.tab = back
+        }
+        .DiskScanPoll => {
+            if s.disk_cleanup.active {
+                refresh_disk_listing(mut s)
+            }
+        }
+        .DiskRescan => {
+            if s.disk_cleanup.active {
+                let keep_path = s.disk_cleanup.current_path.clone()
+                let sid = xray.sys.SystemProbe.scan_start(s.disk_cleanup.disk_mount)
+                s.disk_cleanup.scan_id = sid
+                s.disk_cleanup.scan_state = if sid > 0 { xray.sys.SCAN_RUNNING } else { xray.sys.SCAN_ERROR }
+                s.disk_cleanup.current_path = move keep_path
+                s.disk_cleanup.selected_path = .None
+                refresh_disk_listing(mut s)
+            }
+        }
+        .DiskNavigate { path } => {
+            if s.disk_cleanup.active {
+                s.disk_cleanup.current_path = move path
+                s.disk_cleanup.query = ""
+                s.disk_cleanup.selected_path = .None
+                refresh_disk_listing(mut s)
+            }
+        }
+        .DiskNavigateUp => {
+            if s.disk_cleanup.active {
+                if xray.model.parent_dir_path(s.disk_cleanup.disk_mount, s.disk_cleanup.current_path) is .Some(parent) {
+                    s.disk_cleanup.current_path = move parent
+                    s.disk_cleanup.query = ""
+                    s.disk_cleanup.selected_path = .None
+                    refresh_disk_listing(mut s)
+                }
+            }
+        }
+        .DiskSelectRow { path } => {
+            if !s.disk_cleanup.active { return }
+            if s.disk_cleanup.selected_path is .Some(cur) && cur == path {
+                // Clicking an already-selected folder drills into it; clicking a selected file clears it.
+                let is_dir = for i in 0..s.disk_cleanup.rows.len() {
+                    if s.disk_cleanup.rows[i].path == path { break s.disk_cleanup.rows[i].is_dir }
+                } else {
+                    false
+                }
+                if is_dir {
+                    s.disk_cleanup.current_path = move path
+                    s.disk_cleanup.query = ""
+                    s.disk_cleanup.selected_path = .None
+                    refresh_disk_listing(mut s)
+                } else {
+                    s.disk_cleanup.selected_path = .None
+                }
+            } else {
+                s.disk_cleanup.selected_path = .Some(move path)
+            }
+        }
+        .DiskSetQuery { text } => {
+            s.disk_cleanup.query = move text
+            rebuild_disk_rows(mut s)
+        }
+        .DiskClearQuery => {
+            s.disk_cleanup.query = ""
+            rebuild_disk_rows(mut s)
+        }
+        .DiskToggleHidden => {
+            s.disk_cleanup.show_hidden = !s.disk_cleanup.show_hidden
+            rebuild_disk_rows(mut s)
+        }
+        .DiskSetSort { key } => {
+            if s.disk_cleanup.sort_key == key {
+                s.disk_cleanup.sort_desc = !s.disk_cleanup.sort_desc
+            } else {
+                s.disk_cleanup.sort_key = key
+                s.disk_cleanup.sort_desc = match key {
+                    .Name => false
+                    .Size | .Items => true
+                }
+            }
+            rebuild_disk_rows(mut s)
+        }
+        .DiskRevealSelected => {
+            if find_selected_fs_row(s) is .Some(row) {
+                let res = xray.sys.SystemProbe.fs_reveal(row.path)
+                if !(res is .Ok) {
+                    s.toast = .Some(Toast {
+                        message: "Could not reveal ${row.name} in the file manager"
+                        is_error: true
+                        ttl: 4
+                    })
+                }
+            }
+        }
+        .DiskRequestDelete => {
+            if s.disk_cleanup.disk_readonly { return }
+            if find_selected_fs_row(s) is .Some(row) {
+                if xray.model.is_protected_delete_path(row.path, s.disk_cleanup.disk_mount) { return }
+                let in_trash = xray.model.is_trash_path(row.path)
+                s.pending_delete = .Some(PendingDelete {
+                    name: row.name
+                    path: row.path
+                    mount: s.disk_cleanup.disk_mount.clone()
+                    size_bytes: row.size_bytes
+                    item_count: row.item_count
+                    is_dir: row.is_dir
+                    is_symlink: row.is_symlink
+                    trash_disabled: in_trash
+                    trash_note: if in_trash { "Already in Trash — delete permanently to free disk space." } else { "" }
+                })
+            }
+        }
+        .DiskConfirmDelete { permanent } => {
+            if std.mem.replace(mut s.pending_delete, .None) is .Some(pd) {
+                let use_permanent = permanent || pd.trash_disabled
+                execute_pending_delete(mut s, move pd, use_permanent)
+            }
+        }
+        .DiskCancelDelete => {
+            s.pending_delete = .None
         }
     }
 }

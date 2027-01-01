@@ -23,12 +23,17 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <time.h>
 #endif
 
 #if defined(__linux__)
-#include <dirent.h>
 #include <dlfcn.h>
 #include <linux/wireless.h>
 #include <sys/ioctl.h>
@@ -2925,4 +2930,1334 @@ int64_t xray_sys_drives(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return
 int64_t xray_sys_sensors(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 int64_t xray_sys_vitals(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 int64_t xray_sys_ports(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+#endif
+
+/* ============================================================================
+ * DISK USAGE SCANNER & SAFE FILE CLEANUP (SHARED POSIX: LINUX + MACOS)
+ * ============================================================================ */
+#if defined(__linux__) || defined(__APPLE__)
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define XRAY_NODE_DIR        (1u << 0)
+#define XRAY_NODE_HIDDEN     (1u << 1)
+#define XRAY_NODE_SYMLINK    (1u << 2)
+#define XRAY_NODE_UNREADABLE (1u << 3)
+#define XRAY_NODE_LISTED     (1u << 4)
+#define XRAY_NODE_DELETED    (1u << 5)
+
+#define XRAY_SCAN_MAX_NODES  4000000u
+
+typedef struct {
+    int32_t parent;
+    int32_t first_child;
+    int32_t next_sibling;
+    uint32_t name_off;
+    uint16_t name_len;
+    uint16_t flags;
+    uint64_t size_bytes;
+    uint32_t item_count;
+    uint32_t unreadable_count;
+    uint64_t mtime_secs;
+} ScanNode;
+
+typedef struct {
+    uint64_t dev;
+    uint64_t ino;
+} DevIno;
+
+typedef struct {
+    DevIno *slots;
+    size_t cap;
+    size_t len;
+} DevInoSet;
+
+static uint64_t devino_hash(uint64_t dev, uint64_t ino) {
+    uint64_t h = dev * 0x9e3779b97f4a7c15ULL ^ (ino * 0xbf58476d1ce4e5b9ULL);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+static void devino_set_free(DevInoSet *s) {
+    free(s->slots);
+    s->slots = NULL;
+    s->cap = 0;
+    s->len = 0;
+}
+
+static bool devino_set_grow(DevInoSet *s, size_t new_cap) {
+    DevIno *ns = (DevIno *)calloc(new_cap, sizeof(DevIno));
+    if (!ns) return false;
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < s->cap; i++) {
+        if (s->slots[i].ino == 0 && s->slots[i].dev == 0) continue;
+        size_t idx = (size_t)devino_hash(s->slots[i].dev, s->slots[i].ino) & mask;
+        while (ns[idx].ino != 0 || ns[idx].dev != 0) idx = (idx + 1) & mask;
+        ns[idx] = s->slots[i];
+    }
+    free(s->slots);
+    s->slots = ns;
+    s->cap = new_cap;
+    return true;
+}
+
+/* Returns true if newly inserted, false if already present (or OOM). */
+static bool devino_set_insert(DevInoSet *s, uint64_t dev, uint64_t ino) {
+    if (dev == 0 && ino == 0) ino = 1; /* avoid empty-sentinel collision */
+    if (s->cap == 0) {
+        if (!devino_set_grow(s, 4096)) return true;
+    } else if ((s->len + 1) * 10 >= s->cap * 7) {
+        if (!devino_set_grow(s, s->cap * 2)) return true;
+    }
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)devino_hash(dev, ino) & mask;
+    while (s->slots[idx].ino != 0 || s->slots[idx].dev != 0) {
+        if (s->slots[idx].dev == dev && s->slots[idx].ino == ino) return false;
+        idx = (idx + 1) & mask;
+    }
+    s->slots[idx].dev = dev;
+    s->slots[idx].ino = ino;
+    s->len++;
+    return true;
+}
+
+typedef struct {
+    int32_t *items;
+    size_t len;
+    size_t cap;
+} IdStack;
+
+static void id_stack_free(IdStack *st) {
+    free(st->items);
+    st->items = NULL;
+    st->len = 0;
+    st->cap = 0;
+}
+
+static bool id_stack_push(IdStack *st, int32_t id) {
+    if (st->len == st->cap) {
+        size_t ncap = st->cap ? st->cap * 2 : 1024;
+        int32_t *ni = (int32_t *)realloc(st->items, ncap * sizeof(int32_t));
+        if (!ni) return false;
+        st->items = ni;
+        st->cap = ncap;
+    }
+    st->items[st->len++] = id;
+    return true;
+}
+
+typedef struct {
+    char root_path[PATH_MAX];
+    size_t root_len;
+    bool root_is_slash;
+    dev_t root_dev;
+    bool has_alt_dev;
+    dev_t alt_dev;
+
+    uint64_t scan_id;
+    uint32_t state;
+    bool cancel;
+    bool has_thread;
+    pthread_t thread;
+
+    ScanNode *nodes;
+    size_t node_len;
+    size_t node_cap;
+
+    char *names;
+    size_t name_len;
+    size_t name_cap;
+
+    uint64_t scanned_bytes;
+    uint64_t scanned_items;
+    uint64_t unreadable_dirs;
+
+    IdStack work;
+    int32_t priority_id;
+
+    DevInoSet seen_dirs;
+    DevInoSet seen_files;
+} ScanCtx;
+
+static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_next_scan_id = 1;
+static ScanCtx g_scan;
+
+/* Copy a UTF-8 path slice into a clean absolute NUL-terminated buffer.
+ * Rejects empty paths, relative paths, embedded NULs, and '.' or '..' segments. */
+static bool copy_clean_path(const uint8_t *src, size_t len, char *dst, size_t cap) {
+    if (!src || len == 0 || len >= cap || src[0] != '/') return false;
+    for (size_t i = 0; i < len; i++) {
+        if (src[i] == '\0') return false;
+    }
+    size_t out = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (src[i] == '/') {
+            if (out == 0 || dst[out - 1] != '/') {
+                if (out + 1 >= cap) return false;
+                dst[out++] = '/';
+            }
+            i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < len && src[i] != '/') i++;
+        size_t seg_len = i - start;
+        if ((seg_len == 1 && src[start] == '.') ||
+            (seg_len == 2 && src[start] == '.' && src[start + 1] == '.')) {
+            return false;
+        }
+        if (out + seg_len >= cap) return false;
+        memcpy(dst + out, src + start, seg_len);
+        out += seg_len;
+    }
+    while (out > 1 && dst[out - 1] == '/') out--;
+    dst[out] = '\0';
+    return out > 0;
+}
+
+static bool out_append_esc(OutBuf *o, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '%') {
+            if (!out_append_mem(o, "%25", 3)) return false;
+        } else if (c == '\t') {
+            if (!out_append_mem(o, "%09", 3)) return false;
+        } else if (c == '\n') {
+            if (!out_append_mem(o, "%0A", 3)) return false;
+        } else if (c == '\r') {
+            if (!out_append_mem(o, "%0D", 3)) return false;
+        } else {
+            char ch = (char)c;
+            if (!out_append_mem(o, &ch, 1)) return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t file_disk_bytes(const struct stat *st) {
+    if (S_ISDIR(st->st_mode)) return 0;
+#if defined(__APPLE__) && defined(SF_DATALESS)
+    if ((st->st_flags & SF_DATALESS) != 0) return 0;
+#endif
+    uint64_t blk = (st->st_blocks > 0) ? ((uint64_t)st->st_blocks * 512ULL) : 0ULL;
+    if (blk > 0) return blk;
+    if (S_ISREG(st->st_mode) && st->st_size > 0 && st->st_size <= 4096) {
+        return (uint64_t)st->st_size;
+    }
+    return 0;
+}
+
+static bool scan_dev_allowed(const ScanCtx *ctx, dev_t dev) {
+    return dev == ctx->root_dev || (ctx->has_alt_dev && dev == ctx->alt_dev);
+}
+
+static bool scan_should_skip_path(const ScanCtx *ctx, const char *full_path) {
+    if (!ctx->root_is_slash) return false;
+#if defined(__APPLE__)
+    if (strcmp(full_path, "/System/Volumes") == 0 ||
+        strcmp(full_path, "/Volumes") == 0 ||
+        strcmp(full_path, "/dev") == 0 ||
+        strcmp(full_path, "/net") == 0) {
+        return true;
+    }
+#elif defined(__linux__)
+    if (strcmp(full_path, "/proc") == 0 ||
+        strcmp(full_path, "/sys") == 0 ||
+        strcmp(full_path, "/dev") == 0) {
+        return true;
+    }
+#else
+    (void)full_path;
+#endif
+    return false;
+}
+
+static int32_t scan_alloc_node_locked(ScanCtx *ctx, int32_t parent, const char *name, size_t nlen,
+                                      uint16_t flags, uint64_t size_bytes, uint64_t mtime_secs) {
+    if (ctx->node_len >= XRAY_SCAN_MAX_NODES) return -1;
+    if (nlen > 65535u) nlen = 65535u;
+    if (ctx->node_len == ctx->node_cap) {
+        size_t ncap = ctx->node_cap ? ctx->node_cap * 2 : 4096;
+        if (ncap > XRAY_SCAN_MAX_NODES) ncap = XRAY_SCAN_MAX_NODES;
+        ScanNode *nn = (ScanNode *)realloc(ctx->nodes, ncap * sizeof(ScanNode));
+        if (!nn) return -1;
+        ctx->nodes = nn;
+        ctx->node_cap = ncap;
+    }
+    if (ctx->name_len + nlen + 1 > ctx->name_cap) {
+        size_t ncap = ctx->name_cap ? ctx->name_cap * 2 : 65536;
+        while (ncap < ctx->name_len + nlen + 1) ncap *= 2;
+        if (ncap > 0xFFFFFFFFULL) return -1;
+        char *nb = (char *)realloc(ctx->names, ncap);
+        if (!nb) return -1;
+        ctx->names = nb;
+        ctx->name_cap = ncap;
+    }
+    uint32_t off = (uint32_t)ctx->name_len;
+    if (nlen > 0) memcpy(ctx->names + off, name, nlen);
+    ctx->names[off + nlen] = '\0';
+    ctx->name_len += nlen + 1;
+
+    int32_t id = (int32_t)ctx->node_len++;
+    ScanNode *nd = &ctx->nodes[id];
+    nd->parent = parent;
+    nd->first_child = -1;
+    nd->next_sibling = -1;
+    nd->name_off = off;
+    nd->name_len = (uint16_t)nlen;
+    nd->flags = flags;
+    nd->size_bytes = size_bytes;
+    nd->item_count = 0;
+    nd->unreadable_count = 0;
+    nd->mtime_secs = mtime_secs;
+
+    if (parent >= 0) {
+        nd->next_sibling = ctx->nodes[parent].first_child;
+        ctx->nodes[parent].first_child = id;
+    }
+    return id;
+}
+
+static bool scan_node_is_deleted_locked(const ScanCtx *ctx, int32_t id) {
+    while (id >= 0 && (size_t)id < ctx->node_len) {
+        if ((ctx->nodes[id].flags & XRAY_NODE_DELETED) != 0) return true;
+        id = ctx->nodes[id].parent;
+    }
+    return false;
+}
+
+/* Reconstruct full path of `id` into `out[cap]` while `g_scan_mu` is held. */
+static bool scan_build_path_locked(const ScanCtx *ctx, int32_t id, char *out, size_t cap) {
+    if (id < 0 || (size_t)id >= ctx->node_len) return false;
+    int32_t chain[512];
+    int depth = 0;
+    int32_t cur = id;
+    while (cur > 0 && depth < 512) {
+        chain[depth++] = cur;
+        cur = ctx->nodes[cur].parent;
+    }
+    if (cur != 0) return false;
+    size_t pos = 0;
+    if (ctx->root_len >= cap) return false;
+    memcpy(out, ctx->root_path, ctx->root_len);
+    pos = ctx->root_len;
+    for (int i = depth - 1; i >= 0; i--) {
+        const ScanNode *nd = &ctx->nodes[chain[i]];
+        bool need_slash = !(pos == 1 && out[0] == '/');
+        if (pos + (need_slash ? 1u : 0u) + nd->name_len >= cap) return false;
+        if (need_slash) out[pos++] = '/';
+        memcpy(out + pos, ctx->names + nd->name_off, nd->name_len);
+        pos += nd->name_len;
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static int32_t scan_find_node_locked(const ScanCtx *ctx, const char *path) {
+    if (ctx->node_len == 0) return -1;
+    if (strcmp(path, ctx->root_path) == 0) return 0;
+    const char *rel = NULL;
+    if (ctx->root_is_slash) {
+        if (path[0] != '/') return -1;
+        rel = path + 1;
+    } else {
+        if (strncmp(path, ctx->root_path, ctx->root_len) != 0) return -1;
+        if (path[ctx->root_len] != '/') return -1;
+        rel = path + ctx->root_len + 1;
+    }
+    int32_t cur = 0;
+    while (*rel) {
+        const char *slash = strchr(rel, '/');
+        size_t slen = slash ? (size_t)(slash - rel) : strlen(rel);
+        int32_t child = ctx->nodes[cur].first_child;
+        int32_t found = -1;
+        while (child >= 0) {
+            const ScanNode *cn = &ctx->nodes[child];
+            if ((cn->flags & XRAY_NODE_DELETED) == 0 &&
+                cn->name_len == slen &&
+                memcmp(ctx->names + cn->name_off, rel, slen) == 0) {
+                found = child;
+                break;
+            }
+            child = cn->next_sibling;
+        }
+        if (found < 0) return -1;
+        cur = found;
+        if (!slash) break;
+        rel = slash + 1;
+    }
+    return cur;
+}
+
+typedef struct {
+    char name[256];
+    size_t name_len;
+    uint16_t flags;
+    uint64_t size_bytes;
+    uint64_t mtime_secs;
+    bool is_dir;
+    bool descend;
+} LocalEntry;
+
+static void *scan_worker_main(void *arg) {
+    (void)arg;
+    LocalEntry *batch = NULL;
+    size_t batch_cap = 0;
+
+    for (;;) {
+        int32_t dir_id = -1;
+        char dir_path[PATH_MAX];
+        bool ok_path = false;
+
+        pthread_mutex_lock(&g_scan_mu);
+        if (g_scan.cancel) {
+            pthread_mutex_unlock(&g_scan_mu);
+            break;
+        }
+        /* Pick user-requested priority folder first, otherwise pop work stack. */
+        if (g_scan.priority_id >= 0) {
+            int32_t pid = g_scan.priority_id;
+            g_scan.priority_id = -1;
+            if ((size_t)pid < g_scan.node_len &&
+                (g_scan.nodes[pid].flags & (XRAY_NODE_LISTED | XRAY_NODE_DELETED)) == 0 &&
+                !scan_node_is_deleted_locked(&g_scan, pid)) {
+                dir_id = pid;
+            }
+        }
+        while (dir_id < 0 && g_scan.work.len > 0) {
+            int32_t cand = g_scan.work.items[--g_scan.work.len];
+            if (cand >= 0 && (size_t)cand < g_scan.node_len &&
+                (g_scan.nodes[cand].flags & (XRAY_NODE_LISTED | XRAY_NODE_DELETED)) == 0 &&
+                !scan_node_is_deleted_locked(&g_scan, cand)) {
+                dir_id = cand;
+            }
+        }
+        if (dir_id < 0) {
+            g_scan.state = XRAY_SCAN_DONE;
+            pthread_mutex_unlock(&g_scan_mu);
+            break;
+        }
+        g_scan.nodes[dir_id].flags |= XRAY_NODE_LISTED;
+        ok_path = scan_build_path_locked(&g_scan, dir_id, dir_path, sizeof(dir_path));
+        pthread_mutex_unlock(&g_scan_mu);
+
+        if (!ok_path) continue;
+
+        DIR *d = opendir(dir_path);
+        if (!d) {
+            int err = errno;
+            if (err == EACCES || err == EPERM) {
+                pthread_mutex_lock(&g_scan_mu);
+                if (!g_scan.cancel && !scan_node_is_deleted_locked(&g_scan, dir_id)) {
+                    g_scan.nodes[dir_id].flags |= XRAY_NODE_UNREADABLE;
+                    g_scan.unreadable_dirs++;
+                    int32_t p = g_scan.nodes[dir_id].parent;
+                    while (p >= 0) {
+                        g_scan.nodes[p].unreadable_count++;
+                        p = g_scan.nodes[p].parent;
+                    }
+                }
+                pthread_mutex_unlock(&g_scan_mu);
+            }
+            continue;
+        }
+
+        int dfd = dirfd(d);
+        size_t batch_len = 0;
+        size_t dir_len = strlen(dir_path);
+        bool cancelled = false;
+        size_t iter = 0;
+        struct dirent *ent = NULL;
+
+        while ((ent = readdir(d)) != NULL) {
+            if ((++iter & 63u) == 0) {
+                pthread_mutex_lock(&g_scan_mu);
+                cancelled = g_scan.cancel;
+                pthread_mutex_unlock(&g_scan_mu);
+                if (cancelled) break;
+            }
+            const char *nm = ent->d_name;
+            if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+            size_t nlen = strlen(nm);
+            if (nlen == 0 || nlen >= sizeof(batch[0].name)) continue;
+
+            struct stat st;
+            if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+
+            bool is_dir = S_ISDIR(st.st_mode);
+            bool is_link = S_ISLNK(st.st_mode);
+
+            /* Stay inside this volume's filesystem boundary (and macOS APFS Data firmlinks). */
+            if (!scan_dev_allowed(&g_scan, st.st_dev)) continue;
+
+            if (is_dir && g_scan.root_is_slash) {
+                char child_path[PATH_MAX];
+                int cn;
+                if (dir_len == 1 && dir_path[0] == '/') {
+                    cn = snprintf(child_path, sizeof(child_path), "/%s", nm);
+                } else {
+                    cn = snprintf(child_path, sizeof(child_path), "%s/%s", dir_path, nm);
+                }
+                if (cn > 0 && (size_t)cn < sizeof(child_path) &&
+                    scan_should_skip_path(&g_scan, child_path)) {
+                    continue;
+                }
+            }
+
+            bool descend = false;
+            uint64_t bytes = 0;
+            if (is_dir) {
+                /* Avoid bind-mount cycles and duplicate directory mounts. */
+                descend = devino_set_insert(&g_scan.seen_dirs, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+                if (!descend) continue;
+            } else {
+                bytes = file_disk_bytes(&st);
+                if (S_ISREG(st.st_mode) && st.st_nlink > 1 && bytes > 0) {
+                    if (!devino_set_insert(&g_scan.seen_files, (uint64_t)st.st_dev, (uint64_t)st.st_ino)) {
+                        bytes = 0; /* hardlink already counted elsewhere on this volume */
+                    }
+                }
+            }
+
+            uint16_t flags = 0;
+            if (is_dir) flags |= XRAY_NODE_DIR;
+            if (is_link) flags |= XRAY_NODE_SYMLINK;
+            if (nm[0] == '.') flags |= XRAY_NODE_HIDDEN;
+#if defined(__APPLE__) && defined(UF_HIDDEN)
+            if ((st.st_flags & UF_HIDDEN) != 0) flags |= XRAY_NODE_HIDDEN;
+#endif
+
+            if (batch_len == batch_cap) {
+                size_t ncap = batch_cap ? batch_cap * 2 : 256;
+                LocalEntry *nb = (LocalEntry *)realloc(batch, ncap * sizeof(LocalEntry));
+                if (!nb) break;
+                batch = nb;
+                batch_cap = ncap;
+            }
+            LocalEntry *e = &batch[batch_len++];
+            memcpy(e->name, nm, nlen + 1);
+            e->name_len = nlen;
+            e->flags = flags;
+            e->size_bytes = bytes;
+            e->mtime_secs = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ULL;
+            e->is_dir = is_dir;
+            e->descend = descend;
+        }
+        closedir(d);
+
+        if (cancelled) break;
+
+        pthread_mutex_lock(&g_scan_mu);
+        if (!g_scan.cancel && !scan_node_is_deleted_locked(&g_scan, dir_id)) {
+            uint64_t add_bytes = 0;
+            uint32_t add_items = 0;
+            for (size_t i = 0; i < batch_len; i++) {
+                const LocalEntry *e = &batch[i];
+                int32_t cid = scan_alloc_node_locked(&g_scan, dir_id, e->name, e->name_len,
+                                                     e->flags, e->size_bytes, e->mtime_secs);
+                if (cid < 0) break;
+                add_bytes += e->size_bytes;
+                add_items++;
+                if (e->is_dir && e->descend) {
+                    (void)id_stack_push(&g_scan.work, cid);
+                }
+            }
+            g_scan.scanned_bytes += add_bytes;
+            g_scan.scanned_items += add_items;
+            int32_t p = dir_id;
+            while (p >= 0) {
+                g_scan.nodes[p].size_bytes += add_bytes;
+                g_scan.nodes[p].item_count += add_items;
+                p = g_scan.nodes[p].parent;
+            }
+        }
+        pthread_mutex_unlock(&g_scan_mu);
+    }
+
+    free(batch);
+    return NULL;
+}
+
+static void scan_free_locked(ScanCtx *ctx) {
+    free(ctx->nodes);
+    free(ctx->names);
+    id_stack_free(&ctx->work);
+    devino_set_free(&ctx->seen_dirs);
+    devino_set_free(&ctx->seen_files);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->priority_id = -1;
+}
+
+void xray_sys_scan_cancel(void) {
+    pthread_t tid;
+    bool join_it = false;
+
+    pthread_mutex_lock(&g_scan_mu);
+    if (g_scan.has_thread) {
+        g_scan.cancel = true;
+        tid = g_scan.thread;
+        g_scan.has_thread = false;
+        join_it = true;
+    }
+    pthread_mutex_unlock(&g_scan_mu);
+
+    if (join_it) {
+        pthread_join(tid, NULL);
+    }
+
+    pthread_mutex_lock(&g_scan_mu);
+    scan_free_locked(&g_scan);
+    pthread_mutex_unlock(&g_scan_mu);
+}
+
+uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len) {
+    char clean[PATH_MAX];
+    if (!copy_clean_path(root_path, root_len, clean, sizeof(clean))) return 0;
+
+    struct stat root_st;
+    if (lstat(clean, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) return 0;
+
+    /* Stop and release any previous scan before starting a fresh one. */
+    xray_sys_scan_cancel();
+
+    pthread_mutex_lock(&g_scan_mu);
+    scan_free_locked(&g_scan);
+    snprintf(g_scan.root_path, sizeof(g_scan.root_path), "%s", clean);
+    g_scan.root_len = strlen(g_scan.root_path);
+    g_scan.root_is_slash = (strcmp(g_scan.root_path, "/") == 0);
+    g_scan.root_dev = root_st.st_dev;
+    g_scan.has_alt_dev = false;
+    g_scan.alt_dev = 0;
+
+#if defined(__APPLE__)
+    if (g_scan.root_is_slash) {
+        struct stat data_st;
+        if (lstat("/System/Volumes/Data", &data_st) == 0 && data_st.st_dev != root_st.st_dev) {
+            g_scan.has_alt_dev = true;
+            g_scan.alt_dev = data_st.st_dev;
+        }
+    }
+#endif
+
+    uint64_t id = g_next_scan_id++;
+    g_scan.scan_id = id;
+    g_scan.state = XRAY_SCAN_RUNNING;
+    g_scan.cancel = false;
+    g_scan.priority_id = -1;
+
+    (void)devino_set_insert(&g_scan.seen_dirs, (uint64_t)root_st.st_dev, (uint64_t)root_st.st_ino);
+    int32_t root_id = scan_alloc_node_locked(&g_scan, -1, "", 0, XRAY_NODE_DIR, 0,
+                                             root_st.st_mtime > 0 ? (uint64_t)root_st.st_mtime : 0ULL);
+    if (root_id < 0 || !id_stack_push(&g_scan.work, root_id)) {
+        scan_free_locked(&g_scan);
+        pthread_mutex_unlock(&g_scan_mu);
+        return 0;
+    }
+
+    if (pthread_create(&g_scan.thread, NULL, scan_worker_main, NULL) != 0) {
+        scan_free_locked(&g_scan);
+        pthread_mutex_unlock(&g_scan_mu);
+        return 0;
+    }
+    g_scan.has_thread = true;
+    pthread_mutex_unlock(&g_scan_mu);
+    return id;
+}
+
+typedef struct {
+    const char *name;
+    size_t name_len;
+    uint64_t size_bytes;
+    uint32_t item_count;
+    uint32_t unreadable_count;
+    uint16_t flags;
+    uint64_t mtime_secs;
+} ChildSnap;
+
+static int cmp_child_snap(const void *a, const void *b) {
+    const ChildSnap *ca = (const ChildSnap *)a;
+    const ChildSnap *cb = (const ChildSnap *)b;
+    if (ca->size_bytes != cb->size_bytes) {
+        return (cb->size_bytes > ca->size_bytes) ? 1 : -1;
+    }
+    size_t m = ca->name_len < cb->name_len ? ca->name_len : cb->name_len;
+    int r = memcmp(ca->name, cb->name, m);
+    if (r != 0) return r;
+    if (ca->name_len != cb->name_len) return (ca->name_len < cb->name_len) ? -1 : 1;
+    return 0;
+}
+
+int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
+                           XrayScanStatus *status_out, uint8_t *buf, size_t cap) {
+    if (status_out) memset(status_out, 0, sizeof(*status_out));
+    char clean[PATH_MAX];
+    if (!copy_clean_path(dir_path, dir_len, clean, sizeof(clean))) return 0;
+
+    OutBuf o;
+    out_init(&o, buf, cap);
+
+    pthread_mutex_lock(&g_scan_mu);
+    if (status_out) {
+        status_out->scan_id = g_scan.scan_id;
+        status_out->state = g_scan.state;
+        status_out->scanned_bytes = g_scan.scanned_bytes;
+        status_out->scanned_items = g_scan.scanned_items;
+        status_out->unreadable_dirs = g_scan.unreadable_dirs;
+    }
+
+    int32_t nid = scan_find_node_locked(&g_scan, clean);
+    if (nid < 0) {
+        pthread_mutex_unlock(&g_scan_mu);
+        return 0;
+    }
+
+    const ScanNode *dir_nd = &g_scan.nodes[nid];
+    if (status_out) {
+        status_out->dir_bytes = dir_nd->size_bytes;
+        status_out->dir_items = dir_nd->item_count;
+        status_out->dir_unreadable = dir_nd->unreadable_count +
+                                     ((dir_nd->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
+    }
+
+    /* If user opened an unlisted subfolder mid-scan, tell worker to list it next. */
+    if ((dir_nd->flags & XRAY_NODE_LISTED) == 0 && g_scan.state == XRAY_SCAN_RUNNING) {
+        g_scan.priority_id = nid;
+    }
+
+    size_t cnt = 0;
+    for (int32_t c = dir_nd->first_child; c >= 0; c = g_scan.nodes[c].next_sibling) {
+        if ((g_scan.nodes[c].flags & XRAY_NODE_DELETED) == 0) cnt++;
+    }
+    if (cnt == 0) {
+        pthread_mutex_unlock(&g_scan_mu);
+        return 0;
+    }
+
+    ChildSnap *snaps = (ChildSnap *)malloc(cnt * sizeof(ChildSnap));
+    if (!snaps) {
+        pthread_mutex_unlock(&g_scan_mu);
+        return -1;
+    }
+    size_t idx = 0;
+    for (int32_t c = dir_nd->first_child; c >= 0; c = g_scan.nodes[c].next_sibling) {
+        const ScanNode *cn = &g_scan.nodes[c];
+        if ((cn->flags & XRAY_NODE_DELETED) != 0) continue;
+        ChildSnap *s = &snaps[idx++];
+        s->name = g_scan.names + cn->name_off;
+        s->name_len = cn->name_len;
+        s->size_bytes = cn->size_bytes;
+        s->item_count = cn->item_count;
+        s->unreadable_count = cn->unreadable_count + ((cn->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
+        s->flags = cn->flags;
+        s->mtime_secs = cn->mtime_secs;
+    }
+    qsort(snaps, idx, sizeof(ChildSnap), cmp_child_snap);
+
+    size_t clean_len = strlen(clean);
+    bool clean_is_slash = (clean_len == 1 && clean[0] == '/');
+
+    for (size_t i = 0; i < idx; i++) {
+        const ChildSnap *s = &snaps[i];
+        int is_dir = (s->flags & XRAY_NODE_DIR) ? 1 : 0;
+        int is_hidden = (s->flags & XRAY_NODE_HIDDEN) ? 1 : 0;
+        int is_symlink = (s->flags & XRAY_NODE_SYMLINK) ? 1 : 0;
+        if (!out_append_esc(&o, s->name, s->name_len)) break;
+        if (!out_printf(&o, "\t%llu\t%u\t%u\t%d\t%d\t%d\t%llu\t",
+                        (unsigned long long)s->size_bytes,
+                        s->item_count,
+                        s->unreadable_count,
+                        is_dir,
+                        is_hidden,
+                        is_symlink,
+                        (unsigned long long)s->mtime_secs)) {
+            break;
+        }
+        if (!clean_is_slash) {
+            if (!out_append_esc(&o, clean, clean_len)) break;
+        }
+        if (!out_append_mem(&o, "/", 1)) break;
+        if (!out_append_esc(&o, s->name, s->name_len)) break;
+        if (!out_append_mem(&o, "\n", 1)) break;
+    }
+
+    free(snaps);
+    pthread_mutex_unlock(&g_scan_mu);
+    return out_finish(&o);
+}
+
+/* Remove a deleted path from the active in-memory scan tree and subtract its size from ancestors. */
+static void scan_remove_path_locked(const char *path) {
+    int32_t nid = scan_find_node_locked(&g_scan, path);
+    if (nid <= 0) return; /* never remove root node 0 */
+
+    ScanNode *nd = &g_scan.nodes[nid];
+    if ((nd->flags & XRAY_NODE_DELETED) != 0) return;
+    nd->flags |= XRAY_NODE_DELETED;
+
+    int32_t parent = nd->parent;
+    if (parent >= 0) {
+        int32_t *link = &g_scan.nodes[parent].first_child;
+        while (*link >= 0) {
+            if (*link == nid) {
+                *link = nd->next_sibling;
+                break;
+            }
+            link = &g_scan.nodes[*link].next_sibling;
+        }
+    }
+
+    uint64_t sub_bytes = nd->size_bytes;
+    uint32_t sub_items = nd->item_count + 1u;
+    uint32_t sub_unrd = nd->unreadable_count + ((nd->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
+
+    g_scan.scanned_bytes = (g_scan.scanned_bytes > sub_bytes) ? (g_scan.scanned_bytes - sub_bytes) : 0;
+    g_scan.scanned_items = (g_scan.scanned_items > sub_items) ? (g_scan.scanned_items - sub_items) : 0;
+    g_scan.unreadable_dirs = (g_scan.unreadable_dirs > sub_unrd) ? (g_scan.unreadable_dirs - sub_unrd) : 0;
+
+    int32_t p = parent;
+    while (p >= 0) {
+        ScanNode *pn = &g_scan.nodes[p];
+        pn->size_bytes = (pn->size_bytes > sub_bytes) ? (pn->size_bytes - sub_bytes) : 0;
+        pn->item_count = (pn->item_count > sub_items) ? (pn->item_count - sub_items) : 0;
+        pn->unreadable_count = (pn->unreadable_count > sub_unrd) ? (pn->unreadable_count - sub_unrd) : 0;
+        p = pn->parent;
+    }
+}
+
+static bool path_is_within(const char *path, const char *dir) {
+    size_t dlen = strlen(dir);
+    if (dlen == 0) return false;
+    if (strcmp(dir, "/") == 0) return path[0] == '/';
+    if (strncmp(path, dir, dlen) != 0) return false;
+    return path[dlen] == '\0' || path[dlen] == '/';
+}
+
+static bool is_protected_fs_path(const char *path, const char *mount_path) {
+    if (!path || path[0] != '/') return true;
+    if (strcmp(path, "/") == 0) return true;
+    if (mount_path && mount_path[0] == '/' && strcmp(path, mount_path) == 0) return true;
+
+    static const char *const k_protected[] = {
+        "/bin", "/sbin", "/usr", "/etc", "/var", "/dev", "/tmp", "/opt",
+#if defined(__APPLE__)
+        "/System", "/System/Volumes", "/Volumes", "/Users", "/Applications",
+        "/Library", "/private", "/cores",
+#elif defined(__linux__)
+        "/boot", "/efi", "/home", "/lib", "/lib64", "/proc", "/root",
+        "/run", "/sys", "/srv", "/mnt", "/media",
+#endif
+        NULL
+    };
+    for (int i = 0; k_protected[i]; i++) {
+        if (strcmp(path, k_protected[i]) == 0) return true;
+    }
+
+    const char *home_env = getenv("HOME");
+    if (home_env && home_env[0] == '/') {
+        char home_clean[PATH_MAX];
+        if (copy_clean_path((const uint8_t *)home_env, strlen(home_env), home_clean, sizeof(home_clean))) {
+            /* Refuse deleting $HOME itself or any ancestor directory containing $HOME. */
+            if (path_is_within(home_clean, path)) return true;
+        }
+    }
+    return false;
+}
+
+static bool mkdir_p_mode(const char *dir, mode_t mode) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof(tmp)) return false;
+    memcpy(tmp, dir, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+                struct stat st;
+                if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            }
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+        struct stat st;
+        if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    }
+    return true;
+}
+
+#if defined(__linux__)
+static bool trash_url_encode(const char *src, char *dst, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t out = 0;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.' || c == '~' || c == '/';
+        if (safe) {
+            if (out + 1 >= cap) return false;
+            dst[out++] = (char)c;
+        } else {
+            if (out + 3 >= cap) return false;
+            dst[out++] = '%';
+            dst[out++] = hex[c >> 4];
+            dst[out++] = hex[c & 0x0F];
+        }
+    }
+    dst[out] = '\0';
+    return true;
+}
+#endif
+
+static int32_t move_to_trash(const char *path, const char *mount_path) {
+    struct stat src_st;
+    if (lstat(path, &src_st) != 0) return errno ? errno : ENOENT;
+
+    const char *slash = strrchr(path, '/');
+    const char *base = (slash && slash[1] != '\0') ? (slash + 1) : path;
+
+#if defined(__APPLE__)
+    const char *home = getenv("HOME");
+    char home_trash[PATH_MAX] = "";
+    if (home && home[0] == '/') {
+        char home_clean[PATH_MAX];
+        if (copy_clean_path((const uint8_t *)home, strlen(home), home_clean, sizeof(home_clean))) {
+            int n = snprintf(home_trash, sizeof(home_trash), "%s/.Trash", home_clean);
+            if (n <= 0 || (size_t)n >= sizeof(home_trash)) home_trash[0] = '\0';
+        }
+    }
+    char vol_trash[PATH_MAX] = "";
+    char vol_trashes[PATH_MAX] = "";
+    if (mount_path && mount_path[0] == '/' && strcmp(mount_path, "/") != 0) {
+        int n1 = snprintf(vol_trashes, sizeof(vol_trashes), "%s/.Trashes", mount_path);
+        int n2 = snprintf(vol_trash, sizeof(vol_trash), "%s/.Trashes/%u", mount_path, (unsigned)geteuid());
+        if (n1 <= 0 || (size_t)n1 >= sizeof(vol_trashes)) vol_trashes[0] = '\0';
+        if (n2 <= 0 || (size_t)n2 >= sizeof(vol_trash)) vol_trash[0] = '\0';
+    }
+    if ((home_trash[0] && path_is_within(path, home_trash)) ||
+        (vol_trashes[0] && path_is_within(path, vol_trashes))) {
+        return XRAY_FS_ALREADY_IN_TRASH;
+    }
+
+    const char *chosen = NULL;
+    struct stat tst;
+    if (home_trash[0] && mkdir_p_mode(home_trash, 0700) &&
+        stat(home_trash, &tst) == 0 && tst.st_dev == src_st.st_dev) {
+        chosen = home_trash;
+    } else if (vol_trash[0] && mkdir_p_mode(vol_trash, 0700) &&
+               stat(vol_trash, &tst) == 0 && tst.st_dev == src_st.st_dev) {
+        chosen = vol_trash;
+    }
+    if (!chosen) return XRAY_FS_TRASH_UNAVAILABLE;
+
+    for (unsigned attempt = 0; attempt < 9999; attempt++) {
+        char dst[PATH_MAX];
+        int dn;
+        if (attempt == 0) {
+            dn = snprintf(dst, sizeof(dst), "%s/%s", chosen, base);
+        } else {
+            dn = snprintf(dst, sizeof(dst), "%s/%s %u", chosen, base, attempt + 1);
+        }
+        if (dn <= 0 || (size_t)dn >= sizeof(dst)) return ENAMETOOLONG;
+#if defined(RENAME_EXCL)
+        if (renamex_np(path, dst, RENAME_EXCL) == 0) return 0;
+        if (errno == EEXIST) continue;
+        if (errno == ENOTSUP || errno == EINVAL) {
+            struct stat ex;
+            if (lstat(dst, &ex) == 0) continue;
+            if (rename(path, dst) == 0) return 0;
+        }
+#else
+        struct stat ex;
+        if (lstat(dst, &ex) == 0) continue;
+        if (rename(path, dst) == 0) return 0;
+#endif
+        if (errno == EXDEV) return XRAY_FS_TRASH_UNAVAILABLE;
+        return errno ? errno : EPERM;
+    }
+    return EEXIST;
+
+#elif defined(__linux__)
+    char home_trash[PATH_MAX] = "";
+    const char *xdg_data = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (xdg_data && xdg_data[0] == '/') {
+        char xdg_clean[PATH_MAX];
+        if (copy_clean_path((const uint8_t *)xdg_data, strlen(xdg_data), xdg_clean, sizeof(xdg_clean))) {
+            int n = snprintf(home_trash, sizeof(home_trash), "%s/Trash", xdg_clean);
+            if (n <= 0 || (size_t)n >= sizeof(home_trash)) home_trash[0] = '\0';
+        }
+    } else if (home && home[0] == '/') {
+        char home_clean[PATH_MAX];
+        if (copy_clean_path((const uint8_t *)home, strlen(home), home_clean, sizeof(home_clean))) {
+            int n = snprintf(home_trash, sizeof(home_trash), "%s/.local/share/Trash", home_clean);
+            if (n <= 0 || (size_t)n >= sizeof(home_trash)) home_trash[0] = '\0';
+        }
+    }
+
+    char vol_trash[PATH_MAX] = "";
+    if (mount_path && mount_path[0] == '/' && strcmp(mount_path, "/") != 0) {
+        int n = snprintf(vol_trash, sizeof(vol_trash), "%s/.Trash-%u", mount_path, (unsigned)geteuid());
+        if (n <= 0 || (size_t)n >= sizeof(vol_trash)) vol_trash[0] = '\0';
+    }
+
+    if ((home_trash[0] && path_is_within(path, home_trash)) ||
+        (vol_trash[0] && path_is_within(path, vol_trash))) {
+        return XRAY_FS_ALREADY_IN_TRASH;
+    }
+
+    char trash_files[PATH_MAX] = "";
+    char trash_info[PATH_MAX] = "";
+    bool use_relative_path = false;
+    struct stat tst;
+
+    if (home_trash[0]) {
+        char hf[PATH_MAX], hi[PATH_MAX];
+        int nf = snprintf(hf, sizeof(hf), "%s/files", home_trash);
+        int ni = snprintf(hi, sizeof(hi), "%s/info", home_trash);
+        if (nf > 0 && (size_t)nf < sizeof(hf) && ni > 0 && (size_t)ni < sizeof(hi) &&
+            mkdir_p_mode(hf, 0700) && mkdir_p_mode(hi, 0700) &&
+            stat(hf, &tst) == 0 && tst.st_dev == src_st.st_dev) {
+            snprintf(trash_files, sizeof(trash_files), "%s", hf);
+            snprintf(trash_info, sizeof(trash_info), "%s", hi);
+        }
+    }
+    if (!trash_files[0] && vol_trash[0]) {
+        char vf[PATH_MAX], vi[PATH_MAX];
+        int nf = snprintf(vf, sizeof(vf), "%s/files", vol_trash);
+        int ni = snprintf(vi, sizeof(vi), "%s/info", vol_trash);
+        if (nf > 0 && (size_t)nf < sizeof(vf) && ni > 0 && (size_t)ni < sizeof(vi) &&
+            mkdir_p_mode(vf, 0700) && mkdir_p_mode(vi, 0700) &&
+            stat(vf, &tst) == 0 && tst.st_dev == src_st.st_dev) {
+            snprintf(trash_files, sizeof(trash_files), "%s", vf);
+            snprintf(trash_info, sizeof(trash_info), "%s", vi);
+            use_relative_path = true;
+        }
+    }
+    if (!trash_files[0]) return XRAY_FS_TRASH_UNAVAILABLE;
+
+    const char *record_path = path;
+    if (use_relative_path && mount_path && mount_path[0] == '/') {
+        size_t mlen = strlen(mount_path);
+        if (strncmp(path, mount_path, mlen) == 0 && path[mlen] == '/') {
+            record_path = path + mlen + 1;
+        }
+    }
+    char encoded_path[PATH_MAX * 3];
+    if (!trash_url_encode(record_path, encoded_path, sizeof(encoded_path))) return ENAMETOOLONG;
+
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char date_buf[32];
+    strftime(date_buf, sizeof(date_buf), "%Y-%m-%dT%H:%M:%S", &tm_now);
+
+    for (unsigned attempt = 0; attempt < 9999; attempt++) {
+        char cand[512];
+        int cn;
+        if (attempt == 0) {
+            cn = snprintf(cand, sizeof(cand), "%s", base);
+        } else {
+            cn = snprintf(cand, sizeof(cand), "%s.%u", base, attempt + 1);
+        }
+        if (cn <= 0 || (size_t)cn >= sizeof(cand)) return ENAMETOOLONG;
+
+        char info_dst[PATH_MAX];
+        char file_dst[PATH_MAX];
+        int in = snprintf(info_dst, sizeof(info_dst), "%s/%s.trashinfo", trash_info, cand);
+        int fn = snprintf(file_dst, sizeof(file_dst), "%s/%s", trash_files, cand);
+        if (in <= 0 || (size_t)in >= sizeof(info_dst) || fn <= 0 || (size_t)fn >= sizeof(file_dst)) {
+            return ENAMETOOLONG;
+        }
+
+        int ifd = open(info_dst, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (ifd < 0) {
+            if (errno == EEXIST) continue;
+            return errno ? errno : EPERM;
+        }
+        struct stat ex;
+        if (lstat(file_dst, &ex) == 0) {
+            close(ifd);
+            unlink(info_dst);
+            continue;
+        }
+
+        char info_body[PATH_MAX * 3 + 128];
+        int blen = snprintf(info_body, sizeof(info_body),
+                            "[Trash Info]\nPath=%s\nDeletionDate=%s\n",
+                            encoded_path, date_buf);
+        bool wrote_ok = false;
+        if (blen > 0 && (size_t)blen < sizeof(info_body)) {
+            ssize_t w = write(ifd, info_body, (size_t)blen);
+            wrote_ok = (w == (ssize_t)blen);
+        }
+        close(ifd);
+        if (!wrote_ok) {
+            unlink(info_dst);
+            return EIO;
+        }
+
+        int rc = -1;
+#if defined(RENAME_NOREPLACE)
+        rc = renameat2(AT_FDCWD, path, AT_FDCWD, file_dst, RENAME_NOREPLACE);
+        if (rc != 0 && (errno == ENOSYS || errno == EINVAL)) {
+            rc = rename(path, file_dst);
+        }
+#else
+        rc = rename(path, file_dst);
+#endif
+        if (rc == 0) return 0;
+        int err = errno ? errno : EPERM;
+        unlink(info_dst);
+        if (err == EEXIST) continue;
+        if (err == EXDEV) return XRAY_FS_TRASH_UNAVAILABLE;
+        return err;
+    }
+    return EEXIST;
+#endif
+}
+
+typedef struct {
+    char *path;
+    bool visited;
+} RmFrame;
+
+/* Iterative recursive deletion: at most 1 open DIR* at a time, never follows symlinks,
+ * never crosses filesystem boundaries. */
+static int32_t remove_permanent(const char *path) {
+    struct stat root_st;
+    if (lstat(path, &root_st) != 0) return errno ? errno : ENOENT;
+    if (!S_ISDIR(root_st.st_mode)) {
+        if (unlink(path) == 0) return 0;
+        return errno ? errno : EPERM;
+    }
+
+    dev_t start_dev = root_st.st_dev;
+    uid_t my_uid = geteuid();
+    RmFrame *stack = NULL;
+    size_t slen = 0;
+    size_t scap = 0;
+
+    char *first = strdup(path);
+    if (!first) return ENOMEM;
+    stack = (RmFrame *)malloc(64 * sizeof(RmFrame));
+    if (!stack) { free(first); return ENOMEM; }
+    scap = 64;
+    stack[slen++] = (RmFrame){ .path = first, .visited = false };
+
+    int first_err = 0;
+    uint64_t removed_any = 0;
+
+    while (slen > 0) {
+        RmFrame cur = stack[--slen];
+        if (cur.visited) {
+            if (rmdir(cur.path) == 0) {
+                removed_any++;
+            } else if (errno != ENOENT && first_err == 0) {
+                first_err = errno;
+            }
+            free(cur.path);
+            continue;
+        }
+
+        /* Push back as visited so it will be rmdir'd after all children are gone. */
+        if (slen == scap) {
+            size_t ncap = scap * 2;
+            RmFrame *ns = (RmFrame *)realloc(stack, ncap * sizeof(RmFrame));
+            if (!ns) {
+                if (first_err == 0) first_err = ENOMEM;
+                free(cur.path);
+                continue;
+            }
+            stack = ns;
+            scap = ncap;
+        }
+        char *cur_path = cur.path;
+        stack[slen++] = (RmFrame){ .path = cur_path, .visited = true };
+
+        DIR *d = opendir(cur_path);
+        if (!d && errno == EACCES) {
+            struct stat dst;
+            if (lstat(cur_path, &dst) == 0 && dst.st_uid == my_uid) {
+                (void)chmod(cur_path, (dst.st_mode & 07777) | 0700);
+                d = opendir(cur_path);
+            }
+        }
+        if (!d) {
+            if (errno != ENOENT && first_err == 0) first_err = errno;
+            continue;
+        }
+
+        int dfd = dirfd(d);
+        {
+            struct stat dst;
+            if (fstat(dfd, &dst) == 0 && dst.st_uid == my_uid && (dst.st_mode & 0700) != 0700) {
+                (void)fchmod(dfd, (dst.st_mode & 07777) | 0700);
+            }
+        }
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            const char *nm = ent->d_name;
+            if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+            struct stat st;
+            if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (errno != ENOENT && first_err == 0) first_err = errno;
+                continue;
+            }
+            if (S_ISDIR(st.st_mode)) {
+                if (st.st_dev != start_dev) {
+                    if (first_err == 0) first_err = EPERM;
+                    continue;
+                }
+                size_t clen = strlen(cur_path) + 1 + strlen(nm) + 1;
+                char *cp = (char *)malloc(clen);
+                if (!cp) {
+                    if (first_err == 0) first_err = ENOMEM;
+                    continue;
+                }
+                snprintf(cp, clen, "%s/%s", cur_path, nm);
+                if (slen == scap) {
+                    size_t ncap = scap * 2;
+                    RmFrame *ns = (RmFrame *)realloc(stack, ncap * sizeof(RmFrame));
+                    if (!ns) {
+                        free(cp);
+                        if (first_err == 0) first_err = ENOMEM;
+                        continue;
+                    }
+                    stack = ns;
+                    scap = ncap;
+                }
+                stack[slen++] = (RmFrame){ .path = cp, .visited = false };
+            } else {
+                if (unlinkat(dfd, nm, 0) == 0) {
+                    removed_any++;
+                } else {
+                    int err = errno;
+                    if (err == EACCES) {
+                        struct stat dst;
+                        if (lstat(cur_path, &dst) == 0 && dst.st_uid == my_uid) {
+                            (void)chmod(cur_path, (dst.st_mode & 07777) | 0700);
+                            if (unlinkat(dfd, nm, 0) == 0) {
+                                removed_any++;
+                                continue;
+                            }
+                            err = errno;
+                        }
+                    }
+                    if (err != ENOENT && first_err == 0) first_err = err;
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    free(stack);
+
+    struct stat chk;
+    if (lstat(path, &chk) != 0 && errno == ENOENT) return 0;
+    if (removed_any > 0) return XRAY_FS_PARTIAL;
+    return first_err ? first_err : EPERM;
+}
+
+int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
+                           const uint8_t *mount_path, size_t mount_len,
+                           uint32_t permanent) {
+    char clean[PATH_MAX];
+    if (!copy_clean_path(path, path_len, clean, sizeof(clean))) return EINVAL;
+
+    char clean_mount[PATH_MAX] = "";
+    if (mount_path && mount_len > 0) {
+        if (!copy_clean_path(mount_path, mount_len, clean_mount, sizeof(clean_mount))) {
+            clean_mount[0] = '\0';
+        }
+    }
+
+    if (is_protected_fs_path(clean, clean_mount)) return XRAY_FS_PROTECTED;
+
+    int32_t rc = permanent ? remove_permanent(clean) : move_to_trash(clean, clean_mount);
+    if (rc == 0) {
+        pthread_mutex_lock(&g_scan_mu);
+        scan_remove_path_locked(clean);
+        pthread_mutex_unlock(&g_scan_mu);
+    }
+    return rc;
+}
+
+int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len) {
+    char clean[PATH_MAX];
+    if (!copy_clean_path(path, path_len, clean, sizeof(clean))) return EINVAL;
+
+    struct stat st;
+    if (lstat(clean, &st) != 0) return errno ? errno : ENOENT;
+
+    char target[PATH_MAX];
+    snprintf(target, sizeof(target), "%s", clean);
+#if defined(__linux__)
+    /* xdg-open opens a directory in the file manager; for files, open their parent folder. */
+    if (!S_ISDIR(st.st_mode)) {
+        char *slash = strrchr(target, '/');
+        if (slash) {
+            if (slash == target) target[1] = '\0';
+            else *slash = '\0';
+        }
+    }
+#endif
+
+    /* Double-fork so the launched file manager never leaves a zombie process in xray. */
+    pid_t pid = fork();
+    if (pid < 0) return errno ? errno : EPERM;
+    if (pid == 0) {
+        pid_t grand = fork();
+        if (grand == 0) {
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDIN_FILENO);
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                if (null_fd > STDERR_FILENO) close(null_fd);
+            }
+#if defined(__APPLE__)
+            char *argv[] = { (char *)"open", (char *)"-R", target, NULL };
+            execvp("open", argv);
+#else
+            char *argv[] = { (char *)"xdg-open", target, NULL };
+            execvp("xdg-open", argv);
+#endif
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int wstatus = 0;
+    (void)waitpid(pid, &wstatus, 0);
+    return 0;
+}
+
+#else
+uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len) {
+    (void)root_path; (void)root_len; return 0;
+}
+void xray_sys_scan_cancel(void) {}
+int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
+                           XrayScanStatus *status_out, uint8_t *buf, size_t cap) {
+    (void)dir_path; (void)dir_len; (void)buf; (void)cap;
+    if (status_out) memset(status_out, 0, sizeof(*status_out));
+    return 0;
+}
+int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
+                           const uint8_t *mount_path, size_t mount_len,
+                           uint32_t permanent) {
+    (void)path; (void)path_len; (void)mount_path; (void)mount_len; (void)permanent;
+    return EPERM;
+}
+int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len) {
+    (void)path; (void)path_len; return EPERM;
+}
 #endif

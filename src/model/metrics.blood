@@ -218,6 +218,7 @@ pub struct Snapshot {
     pub hostname: str = ""
     pub cpu_brand: str = ""
     pub os_label: str = ""
+    pub os_kind: u32 = 0
     pub uptime_secs: u64 = 0
     pub load_1m_x100: u32 = 0
     pub load_5m_x100: u32 = 0
@@ -1038,6 +1039,7 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         hostname: raw.hostname.clone()
         cpu_brand: raw.cpu_brand.clone()
         os_label: raw.os_label.clone()
+        os_kind: raw.header.os_kind
         uptime_secs: raw.header.uptime_secs
         load_1m_x100: raw.header.load_1m_x100
         load_5m_x100: raw.header.load_5m_x100

@@ -1,0 +1,536 @@
+namespace xray.ui
+
+priv const MAX_VISIBLE_DISK_ROWS: u64 = 250
+priv const DISK_COL_ITEMS_W: f32 = 82.0
+priv const DISK_COL_SHARE_W: f32 = 132.0
+priv const DISK_COL_SIZE_W: f32 = 104.0
+priv const DISK_COL_CHEV_W: f32 = 24.0
+
+/// Keeps the start and filename visible when displaying a deep path in narrow spaces.
+pub fn truncate_path_middle(path: str, max_bytes: u64) -> str {
+    if path.len() <= max_bytes { return path.clone() }
+    if max_bytes <= 8 { return xray.model.truncate_text(path, max_bytes) }
+    let budget = max_bytes - 3
+    let head_n = budget / 3
+    let tail_n = budget - head_n
+    let head_cut = path.floor_char_boundary(head_n)
+    let tail_start_raw = path.len() - tail_n
+    let tail_start = path.floor_char_boundary(tail_start_raw)
+    let head: view str = path[0..head_cut]
+    let tail: view str = path[tail_start..path.len()]
+    "${head}…${tail}"
+}
+
+/// Summary line shown in the bottom action dock for the selected file or folder.
+pub fn fs_selection_detail(row: xray.model.FsRow, disk_mount: str, disk_readonly: bool) -> str {
+    if disk_readonly {
+        return "${xray.model.format_bytes(row.size_bytes)} · read-only volume, cannot remove items"
+    }
+    if xray.model.is_protected_delete_path(row.path, disk_mount) {
+        return "${xray.model.format_bytes(row.size_bytes)} · protected system path, cannot be removed"
+    }
+    let parts: Vec<str> = []
+    if row.is_symlink {
+        parts.push("Symbolic link")
+    } else if row.is_dir {
+        parts.push("Folder")
+        if row.item_count > 0 {
+            let noun = if row.item_count == 1 { "item" } else { "items" }
+            parts.push("${xray.model.format_count(row.item_count)} ${noun}")
+        }
+    } else {
+        parts.push("File")
+    }
+    parts.push(xray.model.format_bytes(row.size_bytes))
+    if row.is_hidden { parts.push("hidden") }
+    if row.unreadable_count > 0 {
+        let noun = if row.unreadable_count == 1 { "folder" } else { "folders" }
+        parts.push("${row.unreadable_count} protected ${noun} unreadable")
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(" · ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn disk_sort_label(base: str, key: xray.model.DiskSortKey, active: xray.model.DiskSortKey, desc: bool) -> str {
+    if key == active {
+        if desc { "${base} ↓" } else { "${base} ↑" }
+    } else {
+        base
+    }
+}
+
+priv fn draw_disk_sort_header(
+    dc: DiskCleanupState,
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    w: ui.Sizing,
+    right: bool,
+    col: xray.model.DiskSortKey,
+) {
+    let ink = if dc.sort_key == col { ink_primary() } else { ink_muted() }
+    let font = if right {
+        ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Right, letter_spacing: 0.7 }
+    } else {
+        font_micro_upper(10.0)
+    }
+    let txt_st = v.style(ui.Style { color: .Some(ink), font })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(bg_hover()), radius: 4.0 })
+    v.row(key, ui.Box { style: hit_st, w, h: .Hug, align: .Center }) { mut v =>
+        v.on_click(.DiskSetSort { key: col })
+        v.text_box("t", disk_sort_label(label, col, dc.sort_key, dc.sort_desc), .Fill, .Hug, txt_st)
+    }
+}
+
+priv fn draw_disk_volume_header(s: AppState, mut v: ui.View<Msg>) {
+    let dc = s.disk_cleanup
+    let card_st = card_style(mut v)
+    let back_st = pill_style(mut v, false)
+    let title_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(14.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    let scan_st = v.style(ui.Style { color: .Some(accent_ice()), font: font_num(11.5, ui.FACE_MEDIUM) })
+    let tag_st = tag_style(mut v, ink_muted())
+    let back_txt_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_ui(12.0, ui.FACE_MEDIUM) })
+
+    let disk_opt = find_active_disk(s)
+    let used_pct: f32 = if disk_opt is .Some(d) { d.used_pct } else { 0.0 }
+    let bar_col = if dc.disk_readonly { bar_secondary() } else { bar_usage_color(used_pct) }
+    let usage_lbl = if disk_opt is .Some(d) {
+        "${xray.model.format_bytes(d.used_bytes)} / ${xray.model.format_bytes(d.total_bytes)} · ${xray.model.format_bytes(d.avail_bytes)} free"
+    } else {
+        xray.model.format_bytes(dc.scanned_bytes)
+    }
+    let meta_lbl = if dc.disk_fstype.is_empty() {
+        xray.model.truncate_text(dc.disk_mount, 24)
+    } else {
+        xray.model.truncate_text("${dc.disk_mount} · ${dc.disk_fstype}", 26)
+    }
+
+    v.col("disk_vol_card", ui.Box { style: card_st, gap: 8.0 }) { mut v =>
+        v.row("vol_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("vol_left", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.row("btn_back", ui.Box { style: back_st, w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.on_click(.CloseDiskCleanup)
+                    icon_arrow_left(mut v, "back_ico", 12.0, ink_secondary())
+                    v.text("back_lbl", "Back", back_txt_st)
+                }
+                icon_disk(mut v, "vol_ico", 14.0, ink_icon())
+                v.text("vol_name", xray.model.truncate_text(dc.disk_label, 26), title_st)
+                v.text("vol_meta", meta_lbl, dim_st)
+                if dc.disk_readonly {
+                    v.text("vol_ro", "read-only", tag_st)
+                }
+            }
+            v.row("vol_right", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("vol_usage", usage_lbl, sub_st)
+                v.button_styled("btn_rescan", "Rescan", back_st, .DiskRescan)
+            }
+        }
+        draw_meter_fill(mut v, "vol_bar", 5.0, used_pct, bar_col)
+        if dc.scan_state == xray.sys.SCAN_RUNNING {
+            let skip_note = if dc.unreadable_dirs > 0 {
+                let noun = if dc.unreadable_dirs == 1 { "folder" } else { "folders" }
+                " · ${dc.unreadable_dirs} protected ${noun} skipped"
+            } else {
+                ""
+            }
+            let status = "Scanning… ${xray.model.format_bytes(dc.scanned_bytes)} across ${xray.model.format_count(dc.scanned_items)} items${skip_note}"
+            v.text("scan_live", status, scan_st)
+        } else if dc.unreadable_dirs > 0 {
+            let noun = if dc.unreadable_dirs == 1 { "folder" } else { "folders" }
+            let note = "Scanned ${xray.model.format_bytes(dc.scanned_bytes)} across ${xray.model.format_count(dc.scanned_items)} items · ${dc.unreadable_dirs} protected ${noun} skipped (needs root)"
+            v.text("scan_note", note, dim_st)
+        }
+    }
+}
+
+pub fn draw_disk_cleanup_view(s: AppState, mut v: ui.View<Msg>) {
+    let dc = s.disk_cleanup
+    draw_disk_volume_header(s, mut v)
+
+    let panel_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let name_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.5, ui.FACE_MEDIUM) })
+    let hidden_name_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_ui(12.5, ui.FACE_REGULAR) })
+    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.5, ui.FACE_REGULAR) })
+    let crumb_cur_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.5, ui.FACE_SEMIBOLD) })
+    let crumb_link_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(bg_hover())
+        color: .Some(ink_secondary())
+        hover_color: .Some(ink_primary())
+        font: font_ui(12.5, ui.FACE_REGULAR)
+        radius: 5.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    let up_btn_st = v.style(ui.Style {
+        bg: .Some(bg_elevated())
+        hover_bg: .Some(bg_hover())
+        pressed_bg: .Some(bg_pressed())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.xy(7.0, 5.0)
+    })
+    let search_wrap_st = v.style(ui.Style {
+        bg: .Some(bg_elevated())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(ink_primary())
+        font: font_ui(12.0, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(4.0, 5.0)
+    })
+    let hidden_pill_st = pill_style(mut v, dc.show_hidden)
+    let clear_st = pill_style(mut v, false)
+    let divider_st = v.style(ui.Style { bg: .Some(border_subtle()) })
+
+    let crumbs = xray.model.build_breadcrumbs(dc.disk_label, dc.disk_mount, dc.current_path)
+    let can_go_up = xray.model.parent_dir_path(dc.disk_mount, dc.current_path) is .Some(_)
+
+    v.col("disk_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 9.0 }) { mut v =>
+        // Breadcrumbs + filter + Hidden toggle
+        v.row("disk_toolbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("crumb_bar", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                if can_go_up {
+                    v.row("btn_up", ui.Box { style: up_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.on_click(.DiskNavigateUp)
+                        icon_arrow_up(mut v, "up_ico", 12.0, ink_secondary())
+                    }
+                }
+                for i in 0..crumbs.len() {
+                    let c = crumbs[i]
+                    if i > 0 {
+                        v.text("sep_${i}", "›", dim_st)
+                    }
+                    let lbl = xray.model.truncate_text(c.label, 16)
+                    if c.is_ellipsis {
+                        v.text("cr_${i}", "…", dim_st)
+                    } else if i + 1 == crumbs.len() {
+                        v.text("cr_${i}", lbl, crumb_cur_st)
+                    } else {
+                        v.button_styled("cr_${i}", lbl, crumb_link_st, .DiskNavigate { path: c.path.clone() })
+                    }
+                }
+            }
+            v.row("disk_controls", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.row("d_search_wrap", ui.Box { style: search_wrap_st, w: .Fixed(196.0), h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
+                    icon_search(mut v, "d_search_ico", 12.0, ink_muted())
+                    let fspec = ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed(28.0)
+                        style: field_st
+                    }
+                    v.field("d_search_box", "Filter files & folders", dc.query, fspec, { move txt => .DiskSetQuery { text: move txt } })
+                }
+                if !dc.query.is_empty() {
+                    v.button_styled("d_clear_q", "×", clear_st, .DiskClearQuery)
+                }
+                let hidden_lbl = if !dc.show_hidden && dc.hidden_count > 0 {
+                    "Hidden (${dc.hidden_count})"
+                } else {
+                    "Hidden"
+                }
+                v.button_styled("d_toggle_hid", hidden_lbl, hidden_pill_st, .DiskToggleHidden)
+            }
+        }
+
+        // Column headers
+        let share_head_st = v.style(ui.Style {
+            color: .Some(ink_muted())
+            font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Right, letter_spacing: 0.7 }
+        })
+        v.row("d_table_head", ui.Box { pad: ui.Insets.xy(10.0, 2.0), align: .Center, gap: 8.0 }) { mut v =>
+            draw_disk_sort_header(dc, mut v, "dth_name", "NAME", .Fill, false, .Name)
+            draw_disk_sort_header(dc, mut v, "dth_items", "ITEMS", .Fixed(DISK_COL_ITEMS_W), true, .Items)
+            v.text_box("dth_share", "SHARE", .Fixed(DISK_COL_SHARE_W), .Hug, share_head_st)
+            draw_disk_sort_header(dc, mut v, "dth_size", "SIZE", .Fixed(DISK_COL_SIZE_W), true, .Size)
+            v.spacer("dth_chev_sp", .Fixed(DISK_COL_CHEV_W), .Fixed(1.0))
+        }
+        v.rect("d_th_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+
+        // Row styles interned once outside the loop
+        let row_plain_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(bg_hover())
+            pressed_bg: .Some(bg_pressed())
+            radius: 7.0
+            pad: ui.Insets.xy(10.0, 7.0)
+        })
+        let row_sel_st = v.style(ui.Style {
+            bg: .Some(bg_selected())
+            hover_bg: .Some(bg_selected())
+            radius: 7.0
+            pad: ui.Insets.xy(10.0, 7.0)
+        })
+        let num_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num_right(12.0, ui.FACE_REGULAR) })
+        let pct_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num_right(11.5, ui.FACE_REGULAR) })
+        let size_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num_right(12.0, ui.FACE_MEDIUM) })
+        let size_dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num_right(12.0, ui.FACE_REGULAR) })
+        let tag_st = tag_style(mut v, ink_muted())
+        let open_hit_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(bg_pressed())
+            radius: 5.0
+            pad: ui.Insets.all(5.0)
+        })
+
+        let limit = if dc.rows.len() > MAX_VISIBLE_DISK_ROWS { MAX_VISIBLE_DISK_ROWS } else { dc.rows.len() }
+
+        v.scroll("disk_scroll", ui.Box.fill()) { mut v =>
+            v.col("disk_list", ui.Box { gap: 1.0 }) { mut v =>
+                if limit == 0 {
+                    let empty_msg = if dc.scan_state == xray.sys.SCAN_RUNNING {
+                        "Scanning this folder…"
+                    } else if !dc.query.is_empty() {
+                        "No matching files or folders"
+                    } else if !dc.show_hidden && dc.hidden_count > 0 {
+                        "Only hidden items here (${dc.hidden_count}) · click Hidden to show"
+                    } else {
+                        "This folder is empty"
+                    }
+                    v.col("d_empty", ui.Box { pad: ui.Insets.xy(16.0, 36.0), align: .Center }) { mut v =>
+                        v.text("d_empty_t", empty_msg, dim_st)
+                    }
+                }
+                for i in 0..limit {
+                    let row = dc.rows[i]
+                    let is_sel = if dc.selected_path is .Some(sp) { sp == row.path } else { false }
+                    let r_st = if is_sel { row_sel_st } else { row_plain_st }
+                    v.row_ix(i, ui.Box { style: r_st, align: .Center, gap: 8.0 }) { mut v =>
+                        v.on_click(.DiskSelectRow { path: row.path.clone() })
+                        v.row("nm_col", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            let ico_col = if row.is_hidden { ink_muted() } else if row.is_dir { ink_secondary() } else { ink_icon() }
+                            if row.is_symlink {
+                                icon_link(mut v, "ico", 13.0, ico_col)
+                            } else if row.is_dir {
+                                icon_folder(mut v, "ico", 13.0, ico_col)
+                            } else {
+                                icon_file(mut v, "ico", 13.0, ico_col)
+                            }
+                            v.text("nm", xray.model.truncate_text(row.name, 44), if row.is_hidden { hidden_name_st } else { name_st })
+                            if row.is_hidden && !row.name.starts_with(".") {
+                                v.text("hid", "hidden", tag_st)
+                            }
+                            if row.is_symlink {
+                                v.text("lnk", "link", tag_st)
+                            }
+                        }
+                        let items_lbl = if row.is_dir && row.item_count > 0 {
+                            xray.model.format_count(row.item_count)
+                        } else {
+                            ""
+                        }
+                        v.text_box("items", items_lbl, .Fixed(DISK_COL_ITEMS_W), .Hug, num_st)
+                        v.row("share_col", ui.Box { w: .Fixed(DISK_COL_SHARE_W), h: .Hug, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                            if row.size_bytes > 0 {
+                                let bar_col = if row.share_pct >= 50.0 { accent_ice() } else { bar_row_neutral() }
+                                draw_meter_bar(mut v, "sbar", 62.0, 4.0, row.share_pct, bar_col)
+                                v.text_box("spct", xray.model.format_pct(row.share_pct), .Fixed(54.0), .Hug, pct_st)
+                            } else {
+                                v.spacer("sbar_sp", .Fixed(62.0), .Fixed(1.0))
+                                v.spacer("spct_sp", .Fixed(54.0), .Fixed(1.0))
+                            }
+                        }
+                        let sz_lbl = xray.model.format_bytes(row.size_bytes)
+                        v.text_box("sz", sz_lbl, .Fixed(DISK_COL_SIZE_W), .Hug, if row.size_bytes == 0 { size_dim_st } else { size_st })
+                        if row.is_dir {
+                            v.row("open_hit", ui.Box { style: open_hit_st, w: .Fixed(DISK_COL_CHEV_W), h: .Hug, align: .Center, justify: .Center }) { mut v =>
+                                v.on_click(.DiskNavigate { path: row.path.clone() })
+                                icon_chevron(mut v, "open_chev", 11.0, false, ink_muted())
+                            }
+                        } else {
+                            v.spacer("open_sp", .Fixed(DISK_COL_CHEV_W), .Fixed(1.0))
+                        }
+                    }
+                }
+                if dc.rows.len() > limit {
+                    v.col("d_trunc", ui.Box { pad: ui.Insets.xy(12.0, 10.0), align: .Center }) { mut v =>
+                        v.text("d_trunc_t", "Showing the largest ${limit} of ${dc.rows.len()} items · filter to narrow", dim_st)
+                    }
+                }
+            }
+        }
+
+        // Bottom selection & action dock
+        v.rect("d_dock_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+        let sel_opt = find_selected_fs_row(s)
+        if sel_opt is .Some(sel) {
+            let pill_st = pill_style(mut v, false)
+            let del_st = danger_button_style(mut v)
+            let del_txt_st = v.style(ui.Style {
+                color: .Some(ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+                font: font_ui(12.0, ui.FACE_SEMIBOLD)
+            })
+            let can_delete = !dc.disk_readonly && !xray.model.is_protected_delete_path(sel.path, dc.disk_mount)
+            let reveal_lbl = if s.snap.os_kind == 2 { "Reveal in Finder" } else { "Show in Files" }
+            v.row("d_action_dock", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.row("d_sel_text", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("d_sel_name", xray.model.truncate_text(sel.name, 26), name_st)
+                    v.text_box("d_sel_det", fs_selection_detail(sel, dc.disk_mount, dc.disk_readonly), .Fill, .Hug, dim_st)
+                }
+                v.row("d_sel_btns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    if sel.is_dir {
+                        v.button_styled("btn_open_dir", "Open", pill_st, .DiskNavigate { path: sel.path.clone() })
+                    }
+                    v.button_styled("btn_reveal", reveal_lbl, pill_st, .DiskRevealSelected)
+                    if can_delete {
+                        v.row("btn_delete", ui.Box { style: del_st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(.DiskRequestDelete)
+                            icon_trash(mut v, "del_ico", 13.0, ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+                            v.text("del_lbl", "Delete", del_txt_st)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.row("d_action_hint", ui.Box { h: .Fixed(30.0), align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.text("d_hint_l", "Select an item to remove · click › or a selected folder to open", dim_st)
+                let right_note = if dc.dir_unreadable > 0 {
+                    let noun = if dc.dir_unreadable == 1 { "folder" } else { "folders" }
+                    "${dc.dir_unreadable} protected ${noun} unreadable"
+                } else if dc.total_count > 0 {
+                    let noun = if dc.total_count == 1 { "item" } else { "items" }
+                    "${xray.model.format_count(dc.total_count)} ${noun} · ${xray.model.format_bytes(dc.dir_bytes)}"
+                } else {
+                    ""
+                }
+                if !right_note.is_empty() {
+                    v.text("d_hint_r", right_note, dim_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_delete_modal(s: AppState, mut v: ui.View<Msg>) {
+    if s.pending_delete is .Some(pd) {
+        let scrim_st = v.style(ui.Style {
+            bg: .Some(bg_scrim())
+            overlay: true
+            blocks_input: true
+        })
+        let modal_st = v.style(ui.Style {
+            bg: .Some(bg_card())
+            border: .Some(accent_danger_solid().with_alpha(0.42))
+            border_w: 1.0
+            radius: 14.0
+            corners: .Squircle
+            pad: ui.Insets.all(22.0)
+            shadow_blur: 28.0
+            shadow_dy: 10.0
+            shadow_alpha: 0.65
+            overlay: true
+            blocks_input: true
+        })
+        let title_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(15.5, ui.FACE_SEMIBOLD) })
+        let badge_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0xD9465Au32, 0.14))
+            border: .Some(ui.Color.from_rgb(0xD9465Au32, 0.34))
+            border_w: 1.0
+            color: .Some(accent_danger_text())
+            font: font_micro_upper(10.0)
+            radius: 99.0
+            pad: ui.Insets.xy(8.0, 3.0)
+        })
+        let body_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_ui(12.5, ui.FACE_REGULAR) })
+        let stat_st = v.style(ui.Style {
+            bg: .Some(bg_elevated())
+            border: .Some(border_subtle())
+            border_w: 1.0
+            radius: 9.0
+            pad: ui.Insets.xy(13.0, 11.0)
+        })
+        let stat_txt_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_MEDIUM) })
+        let stat_sub_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+        let warn_st = v.style(ui.Style { color: .Some(accent_warn()), font: font_ui(11.5, ui.FACE_MEDIUM) })
+        let root_warn_st = v.style(ui.Style { color: .Some(accent_danger_text()), font: font_ui(11.5, ui.FACE_MEDIUM) })
+        let cancel_st = pill_style(mut v, false)
+        let trash_btn_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x7CB3D9u32, 0.14))
+            hover_bg: .Some(ui.Color.from_rgb(0x7CB3D9u32, 0.22))
+            pressed_bg: .Some(ui.Color.from_rgb(0x7CB3D9u32, 0.30))
+            border: .Some(border_selected())
+            border_w: 1.0
+            color: .Some(ink_primary())
+            font: font_ui(12.5, ui.FACE_MEDIUM)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 7.0)
+        })
+        let perm_btn_st = danger_solid_button_style(mut v)
+
+        let title = "Remove ${xray.model.truncate_text(pd.name, 28)}?"
+        let kind_word = if pd.is_symlink {
+            "symbolic link"
+        } else if pd.is_dir {
+            "folder and all of its contents"
+        } else {
+            "file"
+        }
+        let explain = if pd.trash_disabled {
+            "Permanently deletes this ${kind_word} immediately. This cannot be undone."
+        } else {
+            "Move this ${kind_word} to Trash to keep it recoverable, or delete permanently (cannot be undone)."
+        }
+        let size_desc = if pd.is_symlink {
+            "Symbolic link · target will not be affected"
+        } else if pd.is_dir {
+            let items = if pd.item_count > 0 {
+                let noun = if pd.item_count == 1 { "item" } else { "items" }
+                "${xray.model.format_count(pd.item_count)} ${noun} · "
+            } else {
+                ""
+            }
+            "Folder · ${items}~${xray.model.format_bytes(pd.size_bytes)}"
+        } else {
+            "File · ${xray.model.format_bytes(pd.size_bytes)}"
+        }
+
+        v.col("del_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("del_dialog", ui.Box { style: modal_st, w: .Fixed(480.0), h: .Hug, gap: 14.0 }) { mut v =>
+                v.row("dm_head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("dm_title_grp", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                        icon_trash(mut v, "dm_ico", 16.0, accent_danger())
+                        v.text("dm_title", title, title_st)
+                    }
+                    if pd.trash_disabled {
+                        v.text("dm_badge", "PERMANENT", badge_st)
+                    }
+                }
+                v.text_box("dm_desc", explain, .Fill, .Hug, body_st)
+                v.col("dm_stat", ui.Box { style: stat_st, gap: 5.0 }) { mut v =>
+                    v.text_box("dm_path", truncate_path_middle(pd.path, 58), .Fill, .Hug, stat_txt_st)
+                    v.text("dm_size", size_desc, stat_sub_st)
+                    if !pd.trash_note.is_empty() {
+                        v.text_box("dm_tnote", pd.trash_note, .Fill, .Hug, warn_st)
+                    }
+                    if s.snap.is_root {
+                        v.text_box("dm_root", "Running as root · system files are not protected", .Fill, .Hug, root_warn_st)
+                    }
+                }
+                v.row("dm_actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    v.button_styled("dm_cancel", "Cancel", cancel_st, .DiskCancelDelete)
+                    if !pd.trash_disabled {
+                        v.button_styled("dm_trash", "Move to Trash", trash_btn_st, .DiskConfirmDelete { permanent: false })
+                    }
+                    v.button_styled("dm_perm", "Delete permanently", perm_btn_st, .DiskConfirmDelete { permanent: true })
+                }
+            }
+        }
+    }
+}

@@ -266,6 +266,56 @@ pub enum SignalOutcome {
     Failed { code: i32 }
 }
 
+pub const SCAN_IDLE: u32 = 0
+pub const SCAN_RUNNING: u32 = 1
+pub const SCAN_DONE: u32 = 2
+pub const SCAN_ERROR: u32 = 3
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct RawScanStatus {
+    pub scan_id: u64 = 0
+    pub state: u32 = 0
+    pub pad: u32 = 0
+    pub scanned_bytes: u64 = 0
+    pub scanned_items: u64 = 0
+    pub unreadable_dirs: u64 = 0
+    pub dir_bytes: u64 = 0
+    pub dir_items: u64 = 0
+    pub dir_unreadable: u64 = 0
+}
+
+@derive(Eq)
+pub struct RawFsEntry {
+    pub name: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0
+    pub item_count: u64 = 0
+    pub unreadable_count: u64 = 0
+    pub is_dir: bool = false
+    pub is_hidden: bool = false
+    pub is_symlink: bool = false
+    pub mtime_secs: u64 = 0
+}
+
+pub struct RawScanPage {
+    pub status: RawScanStatus = RawScanStatus {}
+    pub entries: Vec<RawFsEntry> = []
+}
+
+@derive(Copy, Eq)
+pub enum DeleteOutcome {
+    Ok
+    Protected
+    TrashUnavailable
+    AlreadyInTrash
+    PermissionDenied
+    NotFound
+    ReadOnlyFs
+    Partial
+    Failed { code: i32 }
+}
+
 pub extern service XraySys {
     fn header(mut hdr: RawHeader, mut meta_buf: [u8]) -> i64 = "xray_sys_header"
     fn cores(mut buf: [u8]) -> i64 = "xray_sys_cores"
@@ -279,11 +329,21 @@ pub extern service XraySys {
     fn vitals(mut buf: [u8]) -> i64 = "xray_sys_vitals"
     fn ports(mut buf: [u8]) -> i64 = "xray_sys_ports"
     fn kill_pid(pid: i32) -> i32 = "xray_sys_kill"
+    fn scan_start(root_path: [u8]) -> u64 = "xray_sys_scan_start"
+    fn scan_cancel() = "xray_sys_scan_cancel"
+    fn scan_list(dir_path: [u8], mut status: RawScanStatus, mut buf: [u8]) -> i64 = "xray_sys_scan_list"
+    fn fs_delete(path: [u8], mount_path: [u8], permanent: u32) -> i32 = "xray_sys_fs_delete"
+    fn fs_reveal(path: [u8]) -> i32 = "xray_sys_fs_reveal"
 }
 
 pub service SystemProbe {
     fn sample() -> RawSample
     fn kill_pid(pid: i32) -> SignalOutcome
+    fn scan_start(root_path: str) -> u64
+    fn scan_cancel()
+    fn scan_list(dir_path: str) -> RawScanPage
+    fn fs_delete(path: str, mount_path: str, permanent: bool) -> DeleteOutcome
+    fn fs_reveal(path: str) -> SignalOutcome
 }
 
 pub fn decode_signal_errno(code: i32) -> SignalOutcome {
@@ -298,6 +358,83 @@ pub fn decode_signal_errno(code: i32) -> SignalOutcome {
     } else {
         .Failed { code }
     }
+}
+
+pub fn decode_delete_code(code: i32) -> DeleteOutcome {
+    if code == 0 {
+        .Ok
+    } else if code == -10 {
+        .Protected
+    } else if code == -11 {
+        .TrashUnavailable
+    } else if code == -12 {
+        .AlreadyInTrash
+    } else if code == -13 {
+        .Partial
+    } else if code == 1 || code == 13 {
+        .PermissionDenied
+    } else if code == 2 {
+        .NotFound
+    } else if code == 30 {
+        .ReadOnlyFs
+    } else {
+        .Failed { code }
+    }
+}
+
+/// Reverses the `%25` / `%09` / `%0A` / `%0D` escaping applied to TSV filenames and paths.
+pub fn unescape_tsv(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 37u8 && i + 2 < raw.len() {
+            let b1 = raw[i + 1]
+            let b2 = raw[i + 2]
+            if b1 == 50u8 && b2 == 53u8 {
+                out.push_byte(37u8)
+                i += 3
+                continue
+            } else if b1 == 48u8 && b2 == 57u8 {
+                out.push_byte(9u8)
+                i += 3
+                continue
+            } else if b1 == 48u8 && (b2 == 65u8 || b2 == 97u8) {
+                out.push_byte(10u8)
+                i += 3
+                continue
+            } else if b1 == 48u8 && (b2 == 68u8 || b2 == 100u8) {
+                out.push_byte(13u8)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_fs_entries(text: str) -> Vec<RawFsEntry> {
+    let out: Vec<RawFsEntry> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 9 { continue }
+        out.push(RawFsEntry {
+            name: unescape_tsv(cols[0])
+            size_bytes: parse_u64_or_zero(cols[1])
+            item_count: parse_u64_or_zero(cols[2])
+            unreadable_count: parse_u64_or_zero(cols[3])
+            is_dir: cols[4] == "1"
+            is_hidden: cols[5] == "1"
+            is_symlink: cols[6] == "1"
+            mtime_secs: parse_u64_or_zero(cols[7])
+            path: unescape_tsv(cols[8])
+        })
+    }
+    out
 }
 
 priv fn parse_u64_or_zero(s: str) -> u64 {
@@ -768,5 +905,43 @@ pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
 
     fn kill_pid(pid: i32) -> SignalOutcome {
         decode_signal_errno(XraySys.kill_pid(pid))
+    }
+
+    fn scan_start(root_path: str) -> u64 {
+        let b = std.bytes.of_str(root_path)
+        XraySys.scan_start(b.view_of())
+    }
+
+    fn scan_cancel() {
+        XraySys.scan_cancel()
+    }
+
+    fn scan_list(dir_path: str) -> RawScanPage {
+        let path_bytes = std.bytes.of_str(dir_path)
+        let status = RawScanStatus {}
+        let cap: u64 = 65536
+        while cap <= MAX_BUF_CAP {
+            let buf = Vec.filled<u8>(cap, 0u8)
+            let n = XraySys.scan_list(path_bytes.view_of(), mut status, mut buf.items.slice_mut(0, cap))
+            if n == OVERFLOW_CODE {
+                cap = cap * 2
+            } else {
+                let text = bytes_to_str(buf, n)
+                return RawScanPage { status, entries: parse_fs_entries(text) }
+            }
+        }
+        RawScanPage { status, entries: [] }
+    }
+
+    fn fs_delete(path: str, mount_path: str, permanent: bool) -> DeleteOutcome {
+        let p = std.bytes.of_str(path)
+        let m = std.bytes.of_str(mount_path)
+        let perm: u32 = if permanent { 1u32 } else { 0u32 }
+        decode_delete_code(XraySys.fs_delete(p.view_of(), m.view_of(), perm))
+    }
+
+    fn fs_reveal(path: str) -> SignalOutcome {
+        let p = std.bytes.of_str(path)
+        decode_signal_errno(XraySys.fs_reveal(p.view_of()))
     }
 }

@@ -84,8 +84,8 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
         color: .Some(ink_muted())
         font: font_num(11.5, ui.FACE_REGULAR)
     })
-    let tab_overview_st = pill_style(mut v, s.tab is .Overview)
-    let tab_hw_st = pill_style(mut v, s.tab is .Hardware)
+    let tab_overview_st = pill_style(mut v, !s.disk_cleanup.active && (s.tab is .Overview))
+    let tab_hw_st = pill_style(mut v, !s.disk_cleanup.active && (s.tab is .Hardware))
 
     let up = xray.model.format_uptime(s.snap.uptime_secs)
     let l1 = xray.model.format_load(s.snap.load_1m_x100)
@@ -149,7 +149,10 @@ priv fn draw_insights(s: AppState, mut v: ui.View<Msg>) {
                 v.text_box("detail", detail, .Fill, .Hug, detail_st)
                 if !it.focus_proc.is_empty() {
                     v.button_styled("act", "Show ${xray.model.truncate_text(it.focus_proc, 18)}", link_st, .FocusProcess { name: it.focus_proc.clone() })
-                } else if it.open_hardware {
+                }
+                if !it.focus_disk.is_empty() {
+                    v.button_styled("act_disk", "Clean up", link_st, .OpenDiskCleanup { mount: it.focus_disk.clone() })
+                } else if it.focus_proc.is_empty() && it.open_hardware {
                     v.button_styled("act", "Details", link_st, .SetTab { tab: .Hardware })
                 }
                 if i == 0 && s.show_all_insights {
@@ -204,8 +207,20 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
             v.text("mem_foot", swap_str, dim_st)
         }
 
-        v.col("disk_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
-            let has_root = !s.snap.disks.is_empty()
+        let disk_card_st = v.style(ui.Style {
+            bg: .Some(bg_card())
+            hover_bg: .Some(bg_elevated())
+            border: .Some(border_subtle())
+            border_w: 1.0
+            radius: 12.0
+            corners: .Squircle
+            pad: ui.Insets.xy(14.0, 12.0)
+        })
+        let has_root = !s.snap.disks.is_empty()
+        v.col("disk_card", ui.Box { style: if has_root { disk_card_st } else { card_st }, gap: 6.0 }) { mut v =>
+            if has_root {
+                v.on_click(.OpenDiskCleanup { mount: s.snap.disks[0].mount.clone() })
+            }
             let root_lbl = if has_root {
                 "${xray.model.truncate_text(s.snap.disks[0].mount, 16)} ${xray.model.format_pct_int(s.snap.disks[0].used_pct)}"
             } else {
@@ -216,9 +231,15 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
             let dmax = s.engine.disk_read_history.max_val(s.engine.disk_write_history.max_val(1024.0 * 1024.0))
             draw_dual_sparkline(mut v, "disk_spark", spark_w, 38.0, s.engine.disk_read_history.values, s.engine.disk_write_history.values, dmax, spark_primary(), spark_secondary())
             if has_root && s.snap.disks[0].eta_full_secs > 0 {
-                v.text("disk_foot", "Full in about ${xray.model.format_span(s.snap.disks[0].eta_full_secs)}", warn_st)
+                v.row("disk_foot_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    v.text("disk_foot", "Full in ~${xray.model.format_span(s.snap.disks[0].eta_full_secs)}", warn_st)
+                    v.text("disk_go", "Clean up ›", dim_st)
+                }
             } else if has_root {
-                v.text("disk_foot", "${xray.model.format_bytes(s.snap.disks[0].avail_bytes)} free", dim_st)
+                v.row("disk_foot_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    v.text("disk_foot", "${xray.model.format_bytes(s.snap.disks[0].avail_bytes)} free", dim_st)
+                    v.text("disk_go", "Clean up ›", dim_st)
+                }
             } else {
                 v.text("disk_foot", "No mounted volumes", dim_st)
             }
@@ -588,17 +609,22 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.col("main_col", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: MAIN_GAP }) { mut v =>
             draw_header(s, mut v)
             draw_toast(s, mut v)
-            match s.tab {
-                .Overview => {
-                    draw_insights(s, mut v)
-                    draw_metric_cards(s, mut v)
-                    draw_process_manager(s, mut v)
-                }
-                .Hardware => {
-                    draw_hardware_view(s, mut v)
+            if s.disk_cleanup.active {
+                draw_disk_cleanup_view(s, mut v)
+            } else {
+                match s.tab {
+                    .Overview => {
+                        draw_insights(s, mut v)
+                        draw_metric_cards(s, mut v)
+                        draw_process_manager(s, mut v)
+                    }
+                    .Hardware => {
+                        draw_hardware_view(s, mut v)
+                    }
                 }
             }
         }
         draw_confirm_modal(s, mut v)
+        draw_delete_modal(s, mut v)
     }
 }

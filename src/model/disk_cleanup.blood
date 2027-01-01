@@ -1,0 +1,221 @@
+namespace xray.model
+
+@derive(Copy, Eq)
+pub enum DiskSortKey {
+    Size
+    Name
+    Items
+}
+
+pub struct FsFilter {
+    pub query: str = ""
+    pub show_hidden: bool = true
+    pub sort_key: DiskSortKey = .Size
+    pub sort_desc: bool = true
+}
+
+pub struct FsRow {
+    pub name: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0
+    pub share_pct: f32 = 0.0
+    pub item_count: u64 = 0
+    pub unreadable_count: u64 = 0
+    pub is_dir: bool = false
+    pub is_hidden: bool = false
+    pub is_symlink: bool = false
+    pub mtime_secs: u64 = 0
+}
+
+pub struct FsListResult {
+    pub rows: Vec<FsRow> = []
+    pub total_count: u64 = 0
+    pub hidden_count: u64 = 0
+    pub hidden_bytes: u64 = 0
+}
+
+pub struct Breadcrumb {
+    pub label: str = ""
+    pub path: str = ""
+    pub is_ellipsis: bool = false
+}
+
+priv fn clean_path_trim(path: str) -> str {
+    if path.is_empty() { return "/" }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    let slice: view str = path[0..end]
+    "${slice}"
+}
+
+/// Parent directory of `current_path` bounded by `mount`, or `.None` when already at `mount`.
+pub fn parent_dir_path(mount: str, current_path: str) -> Option<str> {
+    let m = clean_path_trim(mount)
+    let cur = clean_path_trim(current_path)
+    if cur == m || cur == "/" { return .None }
+    if m != "/" && !cur.starts_with("${m}/") { return .None }
+    let i = cur.len()
+    while i > 0 {
+        i -= 1
+        if cur.byte(i) == 47u8 {
+            if i == 0 {
+                return .Some("/")
+            }
+            let prefix: view str = cur[0..i]
+            let parent = "${prefix}"
+            if m != "/" && parent.len() < m.len() {
+                return .Some(m)
+            }
+            return .Some(parent)
+        }
+    }
+    .None
+}
+
+/// Breadcrumb trail from a mounted volume down to `current_path`.
+/// Long trails keep the root and the trailing segments with a quiet ellipsis in between.
+pub fn build_breadcrumbs(disk_label: str, mount: str, current_path: str) -> Vec<Breadcrumb> {
+    let m = clean_path_trim(mount)
+    let cur = clean_path_trim(current_path)
+    let root_lbl = if disk_label.is_empty() { m.clone() } else { disk_label.clone() }
+    let all: Vec<Breadcrumb> = [Breadcrumb { label: root_lbl, path: m.clone() }]
+
+    let rel = ""
+    if m == "/" {
+        if cur.len() > 1 && cur.starts_with("/") {
+            let tail: view str = cur[1..cur.len()]
+            rel = "${tail}"
+        }
+    } else if cur.starts_with("${m}/") {
+        let start = m.len() + 1
+        let tail: view str = cur[start..cur.len()]
+        rel = "${tail}"
+    }
+
+    if !rel.is_empty() {
+        let parts = rel.split("/")
+        let acc = if m == "/" { "" } else { m.clone() }
+        for i in 0..parts.len() {
+            if parts[i].is_empty() { continue }
+            acc.push("/${parts[i]}")
+            all.push(Breadcrumb { label: parts[i].clone(), path: acc.clone() })
+        }
+    }
+
+    if all.len() <= 6 { return all }
+    let out: Vec<Breadcrumb> = [
+        all[0].clone()
+        Breadcrumb { label: "…", path: "", is_ellipsis: true }
+    ]
+    let start_tail = all.len() - 4
+    for i in start_tail..all.len() {
+        out.push(all[i].clone())
+    }
+    out
+}
+
+/// Mirrors the C protection guard so the UI disables Delete on volume roots and OS root directories.
+pub fn is_protected_delete_path(path: str, mount: str) -> bool {
+    let p = clean_path_trim(path)
+    let m = clean_path_trim(mount)
+    if p.is_empty() || p == "/" || p == m { return true }
+    match p {
+        "/bin" | "/sbin" | "/usr" | "/etc" | "/var" | "/dev" | "/tmp" | "/opt"
+        | "/System" | "/System/Volumes" | "/Volumes" | "/Users" | "/Applications"
+        | "/Library" | "/private" | "/cores"
+        | "/boot" | "/efi" | "/home" | "/lib" | "/lib64" | "/proc" | "/root"
+        | "/run" | "/sys" | "/srv" | "/mnt" | "/media" => true
+        _ => false
+    }
+}
+
+/// True when `path` already sits inside a standard macOS or Linux Trash directory.
+pub fn is_trash_path(path: str) -> bool {
+    let p = clean_path_trim(path)
+    if p.ends_with("/.Trash") || p.contains("/.Trash/") { return true }
+    if p.ends_with("/.Trashes") || p.contains("/.Trashes/") { return true }
+    if p.ends_with("/Trash") && p.contains("/.local/share/Trash") { return true }
+    if p.contains("/.local/share/Trash/") { return true }
+    if p.contains("/.Trash-") { return true }
+    false
+}
+
+priv fn cmp_fs_rows(a: FsRow, b: FsRow, key: DiskSortKey, desc: bool) -> Ordering {
+    let primary = match key {
+        .Size => a.size_bytes.cmp(b.size_bytes)
+        .Items => a.item_count.cmp(b.item_count)
+        .Name => {
+            let la = std.text.ascii_lower_str(a.name)
+            let lb = std.text.ascii_lower_str(b.name)
+            la.cmp(lb)
+        }
+    }
+    let ord: Ordering = if desc {
+        match primary {
+            .Less => .Greater
+            .Greater => .Less
+            .Equal => .Equal
+        }
+    } else {
+        primary
+    }
+    if !(ord is .Equal) { return ord }
+    let by_size = b.size_bytes.cmp(a.size_bytes)
+    if !(by_size is .Equal) { return by_size }
+    a.name.cmp(b.name)
+}
+
+/// Filters, computes folder share percentages, and sorts entries for the disk cleanup table.
+pub fn filter_and_sort_fs_entries(entries: Vec<xray.sys.RawFsEntry>, dir_bytes: u64, filter: FsFilter) -> FsListResult {
+    let q = std.text.ascii_lower_str(filter.query.trim())
+    let denom = dir_bytes
+    if denom == 0 {
+        for i in 0..entries.len() { denom += entries[i].size_bytes }
+    }
+
+    let rows: Vec<FsRow> = []
+    let hidden_count: u64 = 0
+    let hidden_bytes: u64 = 0
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_hidden {
+            hidden_count += 1
+            hidden_bytes += e.size_bytes
+            if !filter.show_hidden { continue }
+        }
+        if !q.is_empty() {
+            let low = std.text.ascii_lower_str(e.name)
+            if !low.contains(q) { continue }
+        }
+        let share: f32 = if denom > 0 {
+            let raw = (e.size_bytes.to_f64() * 100.0 / denom.to_f64()).to_f32()
+            if raw < 0.0 { 0.0 } else if raw > 100.0 { 100.0 } else { raw }
+        } else {
+            0.0
+        }
+        rows.push(FsRow {
+            name: e.name.clone()
+            path: e.path.clone()
+            size_bytes: e.size_bytes
+            share_pct: share
+            item_count: e.item_count
+            unreadable_count: e.unreadable_count
+            is_dir: e.is_dir
+            is_hidden: e.is_hidden
+            is_symlink: e.is_symlink
+            mtime_secs: e.mtime_secs
+        })
+    }
+
+    rows.sort_by { a, b => cmp_fs_rows(a, b, filter.sort_key, filter.sort_desc) }
+
+    FsListResult {
+        rows: move rows
+        total_count: entries.len()
+        hidden_count
+        hidden_bytes
+    }
+}

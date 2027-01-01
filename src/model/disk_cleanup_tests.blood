@@ -1,0 +1,76 @@
+namespace xray.model
+
+test "parent_dir_path walks upward and stops at the volume mount" {
+    assert parent_dir_path("/", "/") is .None
+    assert parent_dir_path("/", "/Users") is .Some(p) && p == "/"
+    assert parent_dir_path("/", "/Users/dev/.cache") is .Some(p) && p == "/Users/dev"
+    assert parent_dir_path("/Volumes/External", "/Volumes/External") is .None
+    assert parent_dir_path("/Volumes/External", "/Volumes/External/Movies") is .Some(p) && p == "/Volumes/External"
+    assert parent_dir_path("/Volumes/External", "/Volumes/External/Movies/2026") is .Some(p) && p == "/Volumes/External/Movies"
+}
+
+test "build_breadcrumbs handles root, external volumes, and collapses deep trails" {
+    let root_c = build_breadcrumbs("Macintosh HD", "/", "/")
+    assert root_c.len() == 1 && root_c[0].label == "Macintosh HD" && root_c[0].path == "/"
+
+    let mid_c = build_breadcrumbs("Macintosh HD", "/", "/Users/dev/.cache")
+    assert mid_c.len() == 4
+    assert mid_c[1].label == "Users" && mid_c[1].path == "/Users"
+    assert mid_c[2].label == "dev" && mid_c[2].path == "/Users/dev"
+    assert mid_c[3].label == ".cache" && mid_c[3].path == "/Users/dev/.cache"
+
+    let ext_c = build_breadcrumbs("External", "/Volumes/External", "/Volumes/External/Backups/2026")
+    assert ext_c.len() == 3
+    assert ext_c[0].label == "External" && ext_c[0].path == "/Volumes/External"
+    assert ext_c[2].label == "2026" && ext_c[2].path == "/Volumes/External/Backups/2026"
+
+    let deep_c = build_breadcrumbs("Root", "/", "/a/b/c/d/e/f/g")
+    assert deep_c.len() == 6
+    assert deep_c[0].label == "Root" && deep_c[1].is_ellipsis
+    assert deep_c[2].label == "d" && deep_c[5].label == "g" && deep_c[5].path == "/a/b/c/d/e/f/g"
+}
+
+test "filter_and_sort_fs_entries supports hidden toggle, search, share percentages, and sort keys" {
+    let entries: Vec<xray.sys.RawFsEntry> = [
+        xray.sys.RawFsEntry { name: "Videos", path: "/Videos", size_bytes: 500, item_count: 10, is_dir: true }
+        xray.sys.RawFsEntry { name: ".cache", path: "/.cache", size_bytes: 300, item_count: 900, is_dir: true, is_hidden: true }
+        xray.sys.RawFsEntry { name: "archive.tar", path: "/archive.tar", size_bytes: 200, is_dir: false }
+    ]
+
+    let all = filter_and_sort_fs_entries(entries, 1000, FsFilter { show_hidden: true, sort_key: .Size, sort_desc: true })
+    assert all.rows.len() == 3 && all.hidden_count == 1 && all.hidden_bytes == 300
+    assert all.rows[0].name == "Videos" && all.rows[0].share_pct == 50.0
+    assert all.rows[1].name == ".cache" && all.rows[1].share_pct == 30.0
+    assert all.rows[2].name == "archive.tar" && all.rows[2].share_pct == 20.0
+
+    let no_hid = filter_and_sort_fs_entries(entries, 1000, FsFilter { show_hidden: false, sort_key: .Size, sort_desc: true })
+    assert no_hid.rows.len() == 2 && no_hid.hidden_count == 1
+    assert no_hid.rows[0].name == "Videos" && no_hid.rows[1].name == "archive.tar"
+
+    let by_items = filter_and_sort_fs_entries(entries, 1000, FsFilter { show_hidden: true, sort_key: .Items, sort_desc: true })
+    assert by_items.rows[0].name == ".cache"
+
+    let by_name = filter_and_sort_fs_entries(entries, 1000, FsFilter { show_hidden: true, sort_key: .Name, sort_desc: false })
+    assert by_name.rows[0].name == ".cache" && by_name.rows[1].name == "archive.tar" && by_name.rows[2].name == "Videos"
+
+    let filtered = filter_and_sort_fs_entries(entries, 1000, FsFilter { query: "CACHE", show_hidden: true })
+    assert filtered.rows.len() == 1 && filtered.rows[0].name == ".cache"
+}
+
+test "protected path and trash path detectors behave safely" {
+    assert is_protected_delete_path("/", "/")
+    assert is_protected_delete_path("/usr", "/")
+    assert is_protected_delete_path("/System", "/")
+    assert is_protected_delete_path("/Users", "/")
+    assert is_protected_delete_path("/home", "/")
+    assert is_protected_delete_path("/Volumes/External", "/Volumes/External")
+    assert !is_protected_delete_path("/Users/dev/Downloads", "/")
+    assert !is_protected_delete_path("/home/dev/.cache/pip", "/")
+    assert !is_protected_delete_path("/Volumes/External/old_backup", "/Volumes/External")
+
+    assert is_trash_path("/Users/dev/.Trash/old.dmg")
+    assert is_trash_path("/Volumes/Ext/.Trashes/501/foo")
+    assert is_trash_path("/home/dev/.local/share/Trash/files/bar")
+    assert is_trash_path("/mnt/data/.Trash-1000/files/baz")
+    assert !is_trash_path("/Users/dev/Downloads/trash_report.pdf")
+}

@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -706,6 +708,271 @@ static void test_listening_ports(void) {
     close(any_fd);
 }
 
+static void write_dummy_file(const char *path, size_t bytes) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "failed to create test file %s", path);
+    if (!f) return;
+    uint8_t chunk[4096];
+    memset(chunk, 0xA5, sizeof(chunk));
+    size_t left = bytes;
+    while (left > 0) {
+        size_t n = left < sizeof(chunk) ? left : sizeof(chunk);
+        fwrite(chunk, 1, n, f);
+        left -= n;
+    }
+    fclose(f);
+}
+
+static char *scan_list_dynamic(const char *dir, XrayScanStatus *st_out, int64_t *len_out) {
+    size_t cap = 64; /* start small to exercise overflow retry */
+    while (cap <= 4ULL * 1024ULL * 1024ULL) {
+        uint8_t *buf = (uint8_t *)malloc(cap + 1);
+        if (!buf) {
+            *len_out = -1;
+            return NULL;
+        }
+        int64_t n = xray_sys_scan_list((const uint8_t *)dir, strlen(dir), st_out, buf, cap);
+        if (n == XRAY_SYS_OVERFLOW) {
+            free(buf);
+            cap *= 2;
+            continue;
+        }
+        if (n < 0) {
+            free(buf);
+            *len_out = n;
+            return NULL;
+        }
+        buf[n] = '\0';
+        *len_out = n;
+        return (char *)buf;
+    }
+    *len_out = XRAY_SYS_OVERFLOW;
+    return NULL;
+}
+
+static void test_disk_scan_and_delete(void) {
+    printf("[test] disk usage scanner, hidden files, trash & permanent delete...\n");
+
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || base_tmp[0] != '/') base_tmp = "/tmp";
+    char clean_tmp[384];
+    snprintf(clean_tmp, sizeof(clean_tmp), "%s", base_tmp);
+    size_t ct_len = strlen(clean_tmp);
+    while (ct_len > 1 && clean_tmp[ct_len - 1] == '/') clean_tmp[--ct_len] = '\0';
+
+    char root_tpl[512];
+    snprintf(root_tpl, sizeof(root_tpl), "%s/xray-disk-test-XXXXXX", clean_tmp);
+    char *root = mkdtemp(root_tpl);
+    CHECK(root != NULL, "mkdtemp failed in %s", base_tmp);
+    if (!root) return;
+
+    char p_big[768], p_hard[768], p_sym[768], p_sub[768], p_subfile[768];
+    char p_hdir[768], p_hfile[768], p_dot[768], p_esc[768], p_rodir[768], p_rofile[768];
+    char p_unrd[768], p_fakehome[768];
+    snprintf(p_big, sizeof(p_big), "%s/big.bin", root);
+    snprintf(p_hard, sizeof(p_hard), "%s/big_hardlink.bin", root);
+    snprintf(p_sym, sizeof(p_sym), "%s/big_symlink.bin", root);
+    snprintf(p_sub, sizeof(p_sub), "%s/sub", root);
+    snprintf(p_subfile, sizeof(p_subfile), "%s/sub/med.bin", root);
+    snprintf(p_hdir, sizeof(p_hdir), "%s/.hidden_cache", root);
+    snprintf(p_hfile, sizeof(p_hfile), "%s/.hidden_cache/.blob", root);
+    snprintf(p_dot, sizeof(p_dot), "%s/.dotfile", root);
+    snprintf(p_esc, sizeof(p_esc), "%s/100%% ready.txt", root);
+    snprintf(p_rodir, sizeof(p_rodir), "%s/readonly_mod", root);
+    snprintf(p_rofile, sizeof(p_rofile), "%s/readonly_mod/item.dat", root);
+    snprintf(p_unrd, sizeof(p_unrd), "%s/locked_dir", root);
+    snprintf(p_fakehome, sizeof(p_fakehome), "%s/fake_home", root);
+
+    CHECK(mkdir(p_sub, 0700) == 0, "mkdir sub failed");
+    CHECK(mkdir(p_hdir, 0700) == 0, "mkdir .hidden_cache failed");
+    CHECK(mkdir(p_rodir, 0700) == 0, "mkdir readonly_mod failed");
+    CHECK(mkdir(p_unrd, 0700) == 0, "mkdir locked_dir failed");
+    CHECK(mkdir(p_fakehome, 0700) == 0, "mkdir fake_home failed");
+
+    write_dummy_file(p_big, 128 * 1024);
+    CHECK(link(p_big, p_hard) == 0, "hardlink creation failed");
+    CHECK(symlink(p_big, p_sym) == 0, "symlink creation failed");
+    write_dummy_file(p_subfile, 64 * 1024);
+    write_dummy_file(p_hfile, 32 * 1024);
+    write_dummy_file(p_dot, 8 * 1024);
+    write_dummy_file(p_esc, 4 * 1024);
+    write_dummy_file(p_rofile, 16 * 1024);
+    CHECK(chmod(p_rodir, 0555) == 0, "chmod 0555 failed");
+
+    bool test_unreadable = (geteuid() != 0);
+    if (test_unreadable) {
+        CHECK(chmod(p_unrd, 0000) == 0, "chmod 0000 failed");
+    }
+
+    uint64_t sid = xray_sys_scan_start((const uint8_t *)root, strlen(root));
+    CHECK(sid > 0, "xray_sys_scan_start failed");
+
+    XrayScanStatus st;
+    memset(&st, 0, sizeof(st));
+    for (int tries = 0; tries < 200; tries++) {
+        uint8_t tiny[8];
+        (void)xray_sys_scan_list((const uint8_t *)root, strlen(root), &st, tiny, sizeof(tiny));
+        if (st.state == XRAY_SCAN_DONE) break;
+        usleep(5000);
+    }
+    CHECK(st.state == XRAY_SCAN_DONE, "scan did not finish in time (state=%u)", st.state);
+    CHECK(st.scan_id == sid, "scan_id mismatch");
+    if (test_unreadable) {
+        CHECK(st.unreadable_dirs == 1, "expected 1 unreadable dir, got %llu",
+              (unsigned long long)st.unreadable_dirs);
+    }
+
+    /* Tiny buffer must signal overflow on non-empty directory. */
+    uint8_t tiny4[4];
+    CHECK(xray_sys_scan_list((const uint8_t *)root, strlen(root), &st, tiny4, sizeof(tiny4)) == XRAY_SYS_OVERFLOW,
+          "scan_list(4B) must return XRAY_SYS_OVERFLOW");
+
+    int64_t list_len = 0;
+    char *listing = scan_list_dynamic(root, &st, &list_len);
+    CHECK(listing != NULL && list_len > 0, "scan_list_dynamic failed");
+    if (listing) {
+        CHECK(rows_have_cols(listing, 9, 9), "every scan_list row must have 9 columns");
+
+        /* Hardlink deduplication: total scanned must be well below double-counting big.bin (+128KB).
+         * Real files sum to 128 + 64 + 32 + 8 + 4 + 16 = 252 KB. Allow filesystem block rounding up to 340 KB. */
+        CHECK(st.dir_bytes >= 240ULL * 1024ULL && st.dir_bytes <= 360ULL * 1024ULL,
+              "unexpected scanned dir_bytes=%llu (hardlink or symlink double-counted?)",
+              (unsigned long long)st.dir_bytes);
+
+        char row[1024];
+        char *cols[12];
+        CHECK(find_row(listing, ".hidden_cache", row, sizeof(row)), "hidden folder missing");
+        if (find_row(listing, ".hidden_cache", row, sizeof(row)) && split_tabs(row, cols, 12) == 9) {
+            CHECK(strcmp(cols[4], "1") == 0, ".hidden_cache must be is_dir=1");
+            CHECK(strcmp(cols[5], "1") == 0, ".hidden_cache must be is_hidden=1");
+            CHECK(strtoull(cols[1], NULL, 10) >= 32ULL * 1024ULL, ".hidden_cache size too small");
+        }
+        CHECK(find_row(listing, ".dotfile", row, sizeof(row)), "hidden file missing");
+        if (find_row(listing, ".dotfile", row, sizeof(row)) && split_tabs(row, cols, 12) == 9) {
+            CHECK(strcmp(cols[4], "0") == 0 && strcmp(cols[5], "1") == 0, ".dotfile flags wrong");
+        }
+        CHECK(find_row(listing, "big_symlink.bin", row, sizeof(row)), "symlink entry missing");
+        if (find_row(listing, "big_symlink.bin", row, sizeof(row)) && split_tabs(row, cols, 12) == 9) {
+            CHECK(strcmp(cols[6], "1") == 0, "big_symlink.bin must have is_symlink=1");
+        }
+        /* Escaped percent sign in filename. */
+        CHECK(find_row(listing, "100%25 ready.txt", row, sizeof(row)), "escaped filename missing");
+        free(listing);
+    }
+
+    /* Drill down into hidden directory. */
+    int64_t hlen = 0;
+    char *hlist = scan_list_dynamic(p_hdir, &st, &hlen);
+    CHECK(hlist != NULL && hlen > 0, "drill down into .hidden_cache failed");
+    if (hlist) {
+        char row[1024];
+        CHECK(find_row(hlist, ".blob", row, sizeof(row)), "nested hidden file .blob missing");
+        free(hlist);
+    }
+
+    /* Safety guards must refuse root, mount point, relative/traversal paths, and $HOME. */
+    CHECK(xray_sys_fs_delete((const uint8_t *)"/", 1, (const uint8_t *)"/", 1, 1) == XRAY_FS_PROTECTED,
+          "deleting / must be protected");
+    CHECK(xray_sys_fs_delete((const uint8_t *)"/usr", 4, (const uint8_t *)"/", 1, 1) == XRAY_FS_PROTECTED,
+          "deleting /usr must be protected");
+    CHECK(xray_sys_fs_delete((const uint8_t *)root, strlen(root), (const uint8_t *)root, strlen(root), 1) == XRAY_FS_PROTECTED,
+          "deleting mount root must be protected");
+    CHECK(xray_sys_fs_delete((const uint8_t *)"../bad", 6, (const uint8_t *)"/", 1, 1) == EINVAL,
+          "relative path must return EINVAL");
+    CHECK(xray_sys_fs_delete((const uint8_t *)"/tmp/../etc", 11, (const uint8_t *)"/", 1, 1) == EINVAL,
+          "dotdot traversal must return EINVAL");
+
+    /* Permanent delete of symlink must NOT touch target file. */
+    CHECK(xray_sys_fs_delete((const uint8_t *)p_sym, strlen(p_sym), (const uint8_t *)root, strlen(root), 1) == 0,
+          "permanent delete of symlink failed");
+    struct stat chk;
+    CHECK(lstat(p_sym, &chk) != 0 && errno == ENOENT, "symlink still exists after delete");
+    CHECK(lstat(p_big, &chk) == 0, "symlink target was wrongly removed!");
+
+    /* Permanent delete of read-only directory (0555) must succeed and update tree sizes immediately. */
+    XrayScanStatus st_before, st_after;
+    int64_t lb_len = 0;
+    char *lb = scan_list_dynamic(root, &st_before, &lb_len);
+    free(lb);
+    CHECK(xray_sys_fs_delete((const uint8_t *)p_rodir, strlen(p_rodir), (const uint8_t *)root, strlen(root), 1) == 0,
+          "permanent delete of 0555 directory failed");
+    CHECK(lstat(p_rodir, &chk) != 0 && errno == ENOENT, "readonly_mod still exists");
+    int64_t la_len = 0;
+    char *la = scan_list_dynamic(root, &st_after, &la_len);
+    CHECK(la != NULL, "scan_list after delete failed");
+    if (la) {
+        char row[512];
+        CHECK(!find_row(la, "readonly_mod", row, sizeof(row)), "deleted folder still appears in scan_list");
+        CHECK(st_after.dir_bytes < st_before.dir_bytes, "parent dir_bytes did not shrink after delete");
+        free(la);
+    }
+
+    /* Move to Trash inside isolated fake HOME / XDG_DATA_HOME on the same filesystem. */
+    const char *old_home = getenv("HOME");
+    char saved_home[PATH_MAX] = "";
+    if (old_home) snprintf(saved_home, sizeof(saved_home), "%s", old_home);
+#if defined(__linux__)
+    const char *old_xdg = getenv("XDG_DATA_HOME");
+    char saved_xdg[PATH_MAX] = "";
+    if (old_xdg) snprintf(saved_xdg, sizeof(saved_xdg), "%s", old_xdg);
+    setenv("XDG_DATA_HOME", p_fakehome, 1);
+#endif
+    setenv("HOME", p_fakehome, 1);
+
+    /* Deleting fake HOME itself must now be blocked. */
+    CHECK(xray_sys_fs_delete((const uint8_t *)p_fakehome, strlen(p_fakehome), (const uint8_t *)root, strlen(root), 1) == XRAY_FS_PROTECTED,
+          "deleting $HOME must be protected");
+
+    /* Move .dotfile to Trash. */
+    int32_t trc = xray_sys_fs_delete((const uint8_t *)p_dot, strlen(p_dot), (const uint8_t *)root, strlen(root), 0);
+    CHECK(trc == 0, "move to Trash failed with %d", trc);
+    CHECK(lstat(p_dot, &chk) != 0 && errno == ENOENT, ".dotfile still at source after Trash");
+
+#if defined(__linux__)
+    char trashed_file[768], trashed_info[768];
+    snprintf(trashed_file, sizeof(trashed_file), "%s/Trash/files/.dotfile", p_fakehome);
+    snprintf(trashed_info, sizeof(trashed_info), "%s/Trash/info/.dotfile.trashinfo", p_fakehome);
+    CHECK(lstat(trashed_file, &chk) == 0, "trashed file missing in XDG Trash/files");
+    CHECK(lstat(trashed_info, &chk) == 0, "trashinfo missing in XDG Trash/info");
+    /* Trashing something already inside Trash must report XRAY_FS_ALREADY_IN_TRASH. */
+    CHECK(xray_sys_fs_delete((const uint8_t *)trashed_file, strlen(trashed_file), (const uint8_t *)root, strlen(root), 0) == XRAY_FS_ALREADY_IN_TRASH,
+          "trashing an item inside Trash must return XRAY_FS_ALREADY_IN_TRASH");
+    /* Collision handling: create another .dotfile and trash it too. */
+    write_dummy_file(p_dot, 4096);
+    CHECK(xray_sys_fs_delete((const uint8_t *)p_dot, strlen(p_dot), (const uint8_t *)root, strlen(root), 0) == 0,
+          "second trash of same name failed");
+    char trashed_file2[768];
+    snprintf(trashed_file2, sizeof(trashed_file2), "%s/Trash/files/.dotfile.2", p_fakehome);
+    CHECK(lstat(trashed_file2, &chk) == 0, "collision-renamed trashed file .dotfile.2 missing");
+#elif defined(__APPLE__)
+    char trashed_file[768];
+    snprintf(trashed_file, sizeof(trashed_file), "%s/.Trash/.dotfile", p_fakehome);
+    CHECK(lstat(trashed_file, &chk) == 0, "trashed file missing in ~/.Trash");
+    CHECK(xray_sys_fs_delete((const uint8_t *)trashed_file, strlen(trashed_file), (const uint8_t *)root, strlen(root), 0) == XRAY_FS_ALREADY_IN_TRASH,
+          "trashing an item inside ~/.Trash must return XRAY_FS_ALREADY_IN_TRASH");
+    write_dummy_file(p_dot, 4096);
+    CHECK(xray_sys_fs_delete((const uint8_t *)p_dot, strlen(p_dot), (const uint8_t *)root, strlen(root), 0) == 0,
+          "second trash of same name failed");
+    char trashed_file2[768];
+    snprintf(trashed_file2, sizeof(trashed_file2), "%s/.Trash/.dotfile 2", p_fakehome);
+    CHECK(lstat(trashed_file2, &chk) == 0, "collision-renamed trashed file '.dotfile 2' missing");
+#endif
+
+    /* Restore env vars before cleanup. */
+    if (saved_home[0]) setenv("HOME", saved_home, 1);
+    else unsetenv("HOME");
+#if defined(__linux__)
+    if (saved_xdg[0]) setenv("XDG_DATA_HOME", saved_xdg, 1);
+    else unsetenv("XDG_DATA_HOME");
+#endif
+
+    xray_sys_scan_cancel();
+    if (test_unreadable) (void)chmod(p_unrd, 0700);
+    /* Clean up our entire scratch dir via permanent delete (passing "/" as mount so root isn't mount). */
+    CHECK(xray_sys_fs_delete((const uint8_t *)root, strlen(root), (const uint8_t *)"/", 1, 1) == 0,
+          "cleanup delete of test scratch dir failed");
+}
+
 int main(void) {
     test_overflow_signaling();
     test_procs_against_ps();
@@ -717,6 +984,7 @@ int main(void) {
     test_vitals_drives_sensors();
     test_listening_ports();
     test_kill_guards();
+    test_disk_scan_and_delete();
 
     if (g_failures > 0) {
         fprintf(stderr, "\nFAILED: %d assertion(s) failed\n", g_failures);

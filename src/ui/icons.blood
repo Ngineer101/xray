@@ -216,3 +216,84 @@ pub fn icon_chevron<Msg>(mut v: ui.View<Msg>, key: str, size: f32, expanded: boo
         }
     })
 }
+
+/// Folder outline icon for the disk cleanup explorer
+pub fn icon_folder<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+        c.line(pt(3.0 * s, 6.0 * s), pt(9.5 * s, 6.0 * s), st)
+        c.line(pt(9.5 * s, 6.0 * s), pt(11.5 * s, 8.5 * s), st)
+        c.line(pt(11.5 * s, 8.5 * s), pt(21.0 * s, 8.5 * s), st)
+        c.line(pt(21.0 * s, 8.5 * s), pt(21.0 * s, 19.0 * s), st)
+        c.line(pt(21.0 * s, 19.0 * s), pt(3.0 * s, 19.0 * s), st)
+        c.line(pt(3.0 * s, 19.0 * s), pt(3.0 * s, 6.0 * s), st)
+    })
+}
+
+/// File document outline icon for the disk cleanup explorer
+pub fn icon_file<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink }
+        c.line(pt(5.5 * s, 3.5 * s), pt(14.0 * s, 3.5 * s), st)
+        c.line(pt(14.0 * s, 3.5 * s), pt(18.5 * s, 8.0 * s), st)
+        c.line(pt(18.5 * s, 8.0 * s), pt(18.5 * s, 20.5 * s), st)
+        c.line(pt(18.5 * s, 20.5 * s), pt(5.5 * s, 20.5 * s), st)
+        c.line(pt(5.5 * s, 20.5 * s), pt(5.5 * s, 3.5 * s), st)
+        c.line(pt(14.0 * s, 3.5 * s), pt(14.0 * s, 8.0 * s), st)
+        c.line(pt(14.0 * s, 8.0 * s), pt(18.5 * s, 8.0 * s), st)
+    })
+}
+
+/// Symlink arrow outline icon
+pub fn icon_link<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+        c.line(pt(7.0 * s, 17.0 * s), pt(17.0 * s, 7.0 * s), st)
+        c.line(pt(10.0 * s, 7.0 * s), pt(17.0 * s, 7.0 * s), st)
+        c.line(pt(17.0 * s, 7.0 * s), pt(17.0 * s, 14.0 * s), st)
+        c.line(pt(5.0 * s, 11.0 * s), pt(5.0 * s, 19.0 * s), st)
+        c.line(pt(5.0 * s, 19.0 * s), pt(13.0 * s, 19.0 * s), st)
+    })
+}
+
+/// Trash bin outline icon for file removal actions and modal
+pub fn icon_trash<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+        c.line(pt(4.0 * s, 6.5 * s), pt(20.0 * s, 6.5 * s), st)
+        c.line(pt(9.0 * s, 6.5 * s), pt(9.0 * s, 4.0 * s), st)
+        c.line(pt(9.0 * s, 4.0 * s), pt(15.0 * s, 4.0 * s), st)
+        c.line(pt(15.0 * s, 4.0 * s), pt(15.0 * s, 6.5 * s), st)
+        c.line(pt(6.0 * s, 6.5 * s), pt(7.0 * s, 20.0 * s), st)
+        c.line(pt(7.0 * s, 20.0 * s), pt(17.0 * s, 20.0 * s), st)
+        c.line(pt(17.0 * s, 20.0 * s), pt(18.0 * s, 6.5 * s), st)
+        c.line(pt(10.0 * s, 10.5 * s), pt(10.0 * s, 16.5 * s), st)
+        c.line(pt(14.0 * s, 10.5 * s), pt(14.0 * s, 16.5 * s), st)
+    })
+}
+
+/// Left arrow icon for Back navigation
+pub fn icon_arrow_left<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.7, ink }
+        c.line(pt(19.0 * s, 12.0 * s), pt(5.5 * s, 12.0 * s), st)
+        c.line(pt(11.0 * s, 6.5 * s), pt(5.5 * s, 12.0 * s), st)
+        c.line(pt(11.0 * s, 17.5 * s), pt(5.5 * s, 12.0 * s), st)
+    })
+}
+
+/// Up arrow icon for parent directory navigation
+pub fn icon_arrow_up<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        let s = size / 24.0
+        let st = ui.canvas.StrokeStyle { width: 1.7, ink }
+        c.line(pt(12.0 * s, 19.0 * s), pt(12.0 * s, 5.5 * s), st)
+        c.line(pt(6.5 * s, 11.0 * s), pt(12.0 * s, 5.5 * s), st)
+        c.line(pt(17.5 * s, 11.0 * s), pt(12.0 * s, 5.5 * s), st)
+    })
+}

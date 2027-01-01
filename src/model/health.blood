@@ -121,6 +121,8 @@ pub struct Insight {
     pub detail: str = ""
     /// App to jump to in the process list, or "".
     pub focus_proc: str = ""
+    /// Mounted disk to open in the Disk Cleanup explorer, or "".
+    pub focus_disk: str = ""
     /// True when the Hardware tab holds the supporting detail.
     pub open_hardware: bool = false
     priv order: u64 = 0
@@ -219,6 +221,12 @@ priv fn note(mut out: Vec<Insight>, key: str, severity: Severity, title: str, de
         open_hardware
         order
     })
+}
+
+priv fn push_insight(mut out: Vec<Insight>, move item: Insight) {
+    let order = out.len()
+    item.order = order
+    out.push(move item)
 }
 
 priv fn memory_insights(snap: Snapshot, apps: Vec<AppTotal>, mut out: Vec<Insight>) {
@@ -345,15 +353,44 @@ priv fn storage_insights(snap: Snapshot, apps: Vec<AppTotal>, mut out: Vec<Insig
             let focus = if writer is .Some(w) { w.name.clone() } else { "" }
             let sev: Severity = if d.eta_full_secs < 900 { .Critical } else { .Warn }
             let detail = "Filling at ${format_rate(d.fill_bps)} with ${format_bytes(d.avail_bytes)} left.${who}"
-            note(mut out, "disk-eta:${d.mount}", sev, "${name} will be full in about ${format_span(d.eta_full_secs)}", detail, focus, false)
+            push_insight(mut out, Insight {
+                key: "disk-eta:${d.mount}"
+                severity: sev
+                title: "${name} will be full in about ${format_span(d.eta_full_secs)}"
+                detail: move detail
+                focus_proc: move focus
+                focus_disk: d.mount.clone()
+                open_hardware: true
+            })
         } else if d.used_pct >= 95.0 || (d.total_bytes >= 8 * GIB && d.avail_bytes < GIB) {
-            note(mut out, "disk-crit:${d.mount}", .Critical, "${name} is almost full", room, "", true)
+            push_insight(mut out, Insight {
+                key: "disk-crit:${d.mount}"
+                severity: .Critical
+                title: "${name} is almost full"
+                detail: room.clone()
+                focus_disk: d.mount.clone()
+                open_hardware: true
+            })
         } else if d.used_pct >= 90.0 {
-            note(mut out, "disk-warn:${d.mount}", .Warn, "${name} is ${format_pct_int(d.used_pct)} full", room, "", true)
+            push_insight(mut out, Insight {
+                key: "disk-warn:${d.mount}"
+                severity: .Warn
+                title: "${name} is ${format_pct_int(d.used_pct)} full"
+                detail: room.clone()
+                focus_disk: d.mount.clone()
+                open_hardware: true
+            })
         }
         if d.inode_pct >= 90.0 {
             let detail = "${format_pct_int(d.inode_pct)} of its file slots (inodes) are taken. Creating files will fail even though space remains."
-            note(mut out, "inode:${d.mount}", .Warn, "${name} is running out of file slots", detail, "", true)
+            push_insight(mut out, Insight {
+                key: "inode:${d.mount}"
+                severity: .Warn
+                title: "${name} is running out of file slots"
+                detail: move detail
+                focus_disk: d.mount.clone()
+                open_hardware: true
+            })
         }
     }
 

@@ -66,6 +66,52 @@ int64_t xray_sys_vitals(uint8_t *buf, size_t cap);
 int64_t xray_sys_ports(uint8_t *buf, size_t cap);
 int32_t xray_sys_kill(int32_t pid);
 
+/* Disk cleanup status / error codes (negative values; 0 = ok, positive = errno). */
+#define XRAY_FS_PROTECTED (-10)
+#define XRAY_FS_TRASH_UNAVAILABLE (-11)
+#define XRAY_FS_ALREADY_IN_TRASH (-12)
+#define XRAY_FS_PARTIAL (-13)
+
+#define XRAY_SCAN_IDLE 0u
+#define XRAY_SCAN_RUNNING 1u
+#define XRAY_SCAN_DONE 2u
+#define XRAY_SCAN_ERROR 3u
+
+typedef struct XrayScanStatus {
+    uint64_t scan_id;          /* Monotonic id of the active scan (0 = none) */
+    uint32_t state;            /* XRAY_SCAN_* */
+    uint32_t _pad;
+    uint64_t scanned_bytes;    /* Total allocated bytes scanned so far in root */
+    uint64_t scanned_items;    /* Total files + dirs visited so far */
+    uint64_t unreadable_dirs;  /* Directories skipped due to EACCES/EPERM */
+    uint64_t dir_bytes;        /* Total bytes of the currently queried directory */
+    uint64_t dir_items;        /* Total items under the currently queried directory */
+    uint64_t dir_unreadable;   /* Unreadable dirs under the currently queried directory */
+} XrayScanStatus;
+
+/* Start an asynchronous disk usage scan rooted at `root_path` (cancels any prior scan).
+ * Returns the new scan_id (>0), or 0 on invalid/unreadable root. */
+uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len);
+
+/* Cancel any active scan and release its in-memory tree. */
+void xray_sys_scan_cancel(void);
+
+/* Query scan status and direct children of `dir_path`, sorted largest-first.
+ * Each line: name\tsize_bytes\titem_count\tunreadable_count\tis_dir\tis_hidden\tis_symlink\tmtime_secs\tfull_path\n
+ * Returns bytes written, or XRAY_SYS_OVERFLOW (-2) when `buf` is too small. */
+int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
+                           XrayScanStatus *status_out, uint8_t *buf, size_t cap);
+
+/* Remove a file or directory (permanent=0 moves to OS Trash; permanent=1 deletes permanently).
+ * Also updates the active scan tree immediately on success.
+ * Returns 0 on success, negative XRAY_FS_* code, or positive errno. */
+int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
+                           const uint8_t *mount_path, size_t mount_len,
+                           uint32_t permanent);
+
+/* Reveal a file or directory in Finder (macOS) or the desktop file manager (Linux). */
+int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len);
+
 #ifdef __cplusplus
 }
 #endif

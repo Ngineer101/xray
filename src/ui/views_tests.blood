@@ -118,6 +118,83 @@ priv layer FakeProbe: xray.sys.SystemProbe {
     fn kill_pid(pid: i32) -> xray.sys.SignalOutcome {
         if pid == 2005 { .PermissionDenied } else { .Ok }
     }
+
+    fn scan_start(_root_path: str) -> u64 {
+        1u64
+    }
+
+    fn scan_cancel() {}
+
+    fn scan_list(dir_path: str) -> xray.sys.RawScanPage {
+        let base_st = xray.sys.RawScanStatus {
+            scan_id: 1u64
+            state: xray.sys.SCAN_DONE
+            scanned_bytes: 400_000_000_000
+            scanned_items: 184_320
+            unreadable_dirs: 6
+            dir_bytes: 400_000_000_000
+            dir_items: 184_320
+            dir_unreadable: 6
+        }
+        if dir_path == "/Users" {
+            return xray.sys.RawScanPage {
+                status: xray.sys.RawScanStatus {
+                    scan_id: 1u64
+                    state: xray.sys.SCAN_DONE
+                    scanned_bytes: 400_000_000_000
+                    scanned_items: 184_320
+                    unreadable_dirs: 6
+                    dir_bytes: 280_000_000_000
+                    dir_items: 120_000
+                    dir_unreadable: 2
+                }
+                entries: [
+                    xray.sys.RawFsEntry { name: "dev", path: "/Users/dev", size_bytes: 280_000_000_000, item_count: 119_999, unreadable_count: 2, is_dir: true }
+                ]
+            }
+        }
+        if dir_path == "/Users/dev" {
+            return xray.sys.RawScanPage {
+                status: xray.sys.RawScanStatus {
+                    scan_id: 1u64
+                    state: xray.sys.SCAN_DONE
+                    scanned_bytes: 400_000_000_000
+                    scanned_items: 184_320
+                    unreadable_dirs: 6
+                    dir_bytes: 280_000_000_000
+                    dir_items: 119_999
+                    dir_unreadable: 2
+                }
+                entries: [
+                    xray.sys.RawFsEntry { name: "node_modules", path: "/Users/dev/node_modules", size_bytes: 120_000_000_000, item_count: 85_000, is_dir: true }
+                    xray.sys.RawFsEntry { name: ".cache", path: "/Users/dev/.cache", size_bytes: 90_000_000_000, item_count: 24_000, is_dir: true, is_hidden: true }
+                    xray.sys.RawFsEntry { name: "Library", path: "/Users/dev/Library", size_bytes: 50_000_000_000, item_count: 10_000, unreadable_count: 2, is_dir: true, is_hidden: true }
+                    xray.sys.RawFsEntry { name: "installer.dmg", path: "/Users/dev/installer.dmg", size_bytes: 15_000_000_000, is_dir: false }
+                    xray.sys.RawFsEntry { name: ".Trash", path: "/Users/dev/.Trash", size_bytes: 5_000_000_000, item_count: 42, is_dir: true, is_hidden: true }
+                    xray.sys.RawFsEntry { name: "latest_link", path: "/Users/dev/latest_link", size_bytes: 0, is_symlink: true }
+                ]
+            }
+        }
+        xray.sys.RawScanPage {
+            status: base_st
+            entries: [
+                xray.sys.RawFsEntry { name: "Users", path: "/Users", size_bytes: 280_000_000_000, item_count: 120_000, unreadable_count: 2, is_dir: true }
+                xray.sys.RawFsEntry { name: "Applications", path: "/Applications", size_bytes: 90_000_000_000, item_count: 50_000, is_dir: true }
+                xray.sys.RawFsEntry { name: ".Spotlight-V100", path: "/.Spotlight-V100", size_bytes: 30_000_000_000, item_count: 14_320, unreadable_count: 4, is_dir: true, is_hidden: true }
+            ]
+        }
+    }
+
+    fn fs_delete(path: str, _mount_path: str, permanent: bool) -> xray.sys.DeleteOutcome {
+        if path == "/Users" { return .Protected }
+        if path == "/Users/dev/installer.dmg" && !permanent { return .TrashUnavailable }
+        if path == "/Users/dev/Library" { return .PermissionDenied }
+        .Ok
+    }
+
+    fn fs_reveal(_path: str) -> xray.sys.SignalOutcome {
+        .Ok
+    }
 }
 
 priv fn step_draw(s: AppState, mut v: ui.View<Msg>) {
@@ -405,14 +482,27 @@ test "every screen lays out without overflow or overlap at the default and minim
     provide { FakeProbe } {
         let sizes: [f32; 4] = [1140.0, 760.0, 880.0, 580.0]
         for k in 0..2u64 {
-            // 0 overview, 1 overview with findings opened, 2 hardware summary, 3 all readings
-            for screen in 0..4u64 {
+            // 0 overview, 1 overview with findings opened, 2 hardware summary, 3 all readings,
+            // 4 disk cleanup root, 5 disk cleanup nested with selection, 6 delete confirmation modal
+            for screen in 0..7u64 {
                 let s = init_state()
                 let cmds = ui.Cmds.new<Msg>()
                 if screen == 1 { handle_msg(mut s, .ToggleAllInsights, mut cmds) }
-                if screen >= 2 { handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds) }
+                if screen == 2 || screen == 3 { handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds) }
                 if screen == 3 { handle_msg(mut s, .ToggleAllReadings, mut cmds) }
-                handle_msg(mut s, .SelectRow { row_key: "g:chrome" }, mut cmds)
+                if screen >= 4 {
+                    handle_msg(mut s, .OpenDiskCleanup { mount: "/" }, mut cmds)
+                }
+                if screen >= 5 {
+                    handle_msg(mut s, .DiskNavigate { path: "/Users/dev" }, mut cmds)
+                    handle_msg(mut s, .DiskSelectRow { path: "/Users/dev/node_modules" }, mut cmds)
+                }
+                if screen == 6 {
+                    handle_msg(mut s, .DiskRequestDelete, mut cmds)
+                }
+                if screen < 4 {
+                    handle_msg(mut s, .SelectRow { row_key: "g:chrome" }, mut cmds)
+                }
                 let w = ui.Scene.open<Msg>(8192, sizes[k * 2], sizes[k * 2 + 1])
                 let shell = ui.FakeShell {}
                 let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
@@ -424,6 +514,76 @@ test "every screen lays out without overflow or overlap at the default and minim
                 assert report == ""
             }
         }
+    }
+}
+
+test "disk cleanup drills down, toggles hidden files, handles trash fallback, and guards protected paths" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+        handle_msg(mut s, .OpenDiskCleanup { mount: "/" }, mut cmds)
+        assert s.disk_cleanup.active && s.disk_cleanup.current_path == "/"
+        assert s.disk_cleanup.show_hidden && s.disk_cleanup.rows.len() == 3
+
+        // Protected top-level folder /Users can be selected and drilled into, never deleted.
+        handle_msg(mut s, .DiskSelectRow { path: "/Users" }, mut cmds)
+        assert s.disk_cleanup.selected_path is .Some(sp) && sp == "/Users"
+        handle_msg(mut s, .DiskRequestDelete, mut cmds)
+        assert s.pending_delete is .None
+
+        // Clicking an already-selected folder drills directly into it.
+        handle_msg(mut s, .DiskSelectRow { path: "/Users" }, mut cmds)
+        assert s.disk_cleanup.current_path == "/Users" && s.disk_cleanup.selected_path is .None
+        handle_msg(mut s, .DiskNavigate { path: "/Users/dev" }, mut cmds)
+        assert s.disk_cleanup.rows.len() == 6
+
+        // Hiding dotfiles & hidden folders leaves only non-hidden items.
+        handle_msg(mut s, .DiskToggleHidden, mut cmds)
+        assert !s.disk_cleanup.show_hidden && s.disk_cleanup.rows.len() == 3 && s.disk_cleanup.hidden_count == 3
+        handle_msg(mut s, .DiskToggleHidden, mut cmds)
+        assert s.disk_cleanup.rows.len() == 6
+
+        // Selecting a folder inside Trash hides Move to Trash and allows only permanent deletion.
+        handle_msg(mut s, .DiskSelectRow { path: "/Users/dev/.Trash" }, mut cmds)
+        handle_msg(mut s, .DiskRequestDelete, mut cmds)
+        assert s.pending_delete is .Some(pd) && pd.trash_disabled
+        handle_msg(mut s, .DiskCancelDelete, mut cmds)
+        assert s.pending_delete is .None
+
+        // When Trash is unavailable on a volume, clicking Move to Trash keeps the dialog open with only Delete permanently.
+        handle_msg(mut s, .DiskSelectRow { path: "/Users/dev/installer.dmg" }, mut cmds)
+        handle_msg(mut s, .DiskRequestDelete, mut cmds)
+        assert s.pending_delete is .Some(pd2) && !pd2.trash_disabled
+        handle_msg(mut s, .DiskConfirmDelete { permanent: false }, mut cmds)
+        assert s.pending_delete is .Some(pd3) && pd3.trash_disabled && !pd3.trash_note.is_empty()
+        handle_msg(mut s, .DiskConfirmDelete { permanent: true }, mut cmds)
+        assert s.pending_delete is .None && s.toast is .Some(t) && !t.is_error
+
+        // Deleting a normal folder moves it to Trash cleanly.
+        handle_msg(mut s, .DiskSelectRow { path: "/Users/dev/node_modules" }, mut cmds)
+        handle_msg(mut s, .DiskRequestDelete, mut cmds)
+        handle_msg(mut s, .DiskConfirmDelete { permanent: false }, mut cmds)
+        assert s.toast is .Some(t2) && !t2.is_error && t2.message.contains("Trash")
+
+        // Escape walks up folders and then closes back to Hardware.
+        handle_msg(mut s, .ClearSelection, mut cmds)
+        assert s.disk_cleanup.current_path == "/Users"
+        handle_msg(mut s, .ClearSelection, mut cmds)
+        assert s.disk_cleanup.current_path == "/"
+        handle_msg(mut s, .ClearSelection, mut cmds)
+        assert !s.disk_cleanup.active && s.tab is .Hardware
+
+        // Read-only disk can be inspected, but Delete never opens.
+        handle_msg(mut s, .OpenDiskCleanup { mount: "/Library/Developer/CoreSimulator/Volumes/iOS_23F77" }, mut cmds)
+        assert s.disk_cleanup.active && s.disk_cleanup.disk_readonly
+        handle_msg(mut s, .DiskSelectRow { path: "/Users/dev/node_modules" }, mut cmds)
+        handle_msg(mut s, .DiskRequestDelete, mut cmds)
+        assert s.pending_delete is .None
+
+        assert truncate_path_middle("/short/path", 30) == "/short/path"
+        let mid = truncate_path_middle("/Users/developer/Library/Developer/Xcode/DerivedData/MyVeryLongApp/Build", 36)
+        assert mid.contains("…") && mid.ends_with("Build")
     }
 }
 

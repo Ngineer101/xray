@@ -106,3 +106,31 @@ test "parse_vitals sets a capability flag only for what the OS actually reported
     let none = parse_vitals("")
     assert !none.has_psi && !none.has_mem_makeup && !none.has_oom
 }
+
+test "parse_fs_entries decodes rows, unescapes special bytes, and decode_delete_code maps errors" {
+    assert unescape_tsv("plain.txt") == "plain.txt"
+    assert unescape_tsv("100%2520ok%09tab%0Aline") == "100%20ok\ttab\nline"
+    let raw = ".cache\t104857600\t420\t2\t1\t1\t0\t1700000000\t/Users/dev/.cache\n100%25.iso\t536870912\t0\t0\t0\t0\t1\t1700000001\t/Users/dev/100%25.iso\nbroken\trow\n"
+    let entries = parse_fs_entries(raw)
+    assert entries.len() == 2
+    assert entries[0].name == ".cache" && entries[0].size_bytes == 104_857_600
+    assert entries[0].item_count == 420 && entries[0].unreadable_count == 2
+    assert entries[0].is_dir && entries[0].is_hidden && !entries[0].is_symlink
+    assert entries[0].path == "/Users/dev/.cache"
+    assert entries[1].name == "100%.iso" && entries[1].path == "/Users/dev/100%.iso"
+    assert !entries[1].is_dir && !entries[1].is_hidden && entries[1].is_symlink
+
+    assert decode_delete_code(0) is .Ok
+    assert decode_delete_code(-10) is .Protected
+    assert decode_delete_code(-11) is .TrashUnavailable
+    assert decode_delete_code(-12) is .AlreadyInTrash
+    assert decode_delete_code(-13) is .Partial
+    assert decode_delete_code(13) is .PermissionDenied
+    assert decode_delete_code(2) is .NotFound
+    assert decode_delete_code(30) is .ReadOnlyFs
+    assert decode_delete_code(99) is .Failed { code: 99 }
+
+    provide { XraySys, SystemProbe.Live } {
+        assert SystemProbe.fs_delete("/", "/", true) is .Protected
+    }
+}

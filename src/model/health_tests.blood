@@ -166,6 +166,12 @@ test "findings name the cause and sort the most severe first" {
     assert mem.key == "mem:crit" && mem.focus_proc == "hog" && mem.detail.contains("hog holds 20.0 GB")
     assert has_key(found, "disk-crit:/")
     assert has_key(found, "inode:/")
+    let disk_crit_linked = for i in 0..found.len() {
+        if found[i].key == "disk-crit:/" { break found[i].focus_disk == "/" }
+    } else {
+        false
+    }
+    assert disk_crit_linked
     assert has_key(found, "temp:warn")
     assert has_key(found, "bat-health")
     // A full read-only image is how it is meant to be.
