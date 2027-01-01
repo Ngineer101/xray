@@ -485,11 +485,24 @@ static void test_disks_and_nets(void) {
 }
 
 static void test_kill_guards(void) {
-    printf("[test] kill safety guards...\n");
+    printf("[test] kill & signal safety guards...\n");
     CHECK(xray_sys_kill(0) == EINVAL, "kill(0) must return EINVAL");
     CHECK(xray_sys_kill(1) == EINVAL, "kill(1) must return EINVAL");
     CHECK(xray_sys_kill(-1) == EINVAL, "kill(-1) must return EINVAL");
     CHECK(xray_sys_kill((int32_t)getpid()) == EPERM, "kill(self) must return EPERM");
+    CHECK(xray_sys_signal(1, XRAY_SIG_TERM) == EINVAL, "signal(1, TERM) must return EINVAL");
+    CHECK(xray_sys_signal(1, XRAY_SIG_STOP) == EINVAL, "signal(1, STOP) must return EINVAL");
+    CHECK(xray_sys_signal((int32_t)getpid(), XRAY_SIG_TERM) == EPERM, "signal(self, TERM) must return EPERM");
+    CHECK(xray_sys_signal((int32_t)getpid(), XRAY_SIG_STOP) == EPERM, "signal(self, STOP) must return EPERM");
+    CHECK(xray_sys_signal(999999, 99) == EINVAL, "signal(..., invalid kind) must return EINVAL");
+    CHECK(xray_sys_notify((const uint8_t *)"", 0, (const uint8_t *)"body", 4) == EINVAL,
+          "notify with empty title must return EINVAL");
+    CHECK(xray_sys_open_url((const uint8_t *)"https://example.com", 19) == EINVAL,
+          "open_url must reject non-localhost URLs");
+    CHECK(xray_sys_open_url((const uint8_t *)"file:///etc/passwd", 18) == EINVAL,
+          "open_url must reject file:// URLs");
+    CHECK(xray_sys_open_url((const uint8_t *)"http://localhost:3000;id", 24) == EINVAL,
+          "open_url must reject shell metacharacters");
 }
 
 /* Copies the tab-separated row whose first column is `first` into `out`; false if absent. */
@@ -634,7 +647,7 @@ static void test_vitals_drives_sensors(void) {
     char *drives = read_dynamic(xray_sys_drives, 256, &len);
     CHECK(drives != NULL, "xray_sys_drives failed (%lld)", (long long)len);
     if (drives) {
-        CHECK(rows_have_cols(drives, 12, 12), "every drive row must have 12 columns");
+        CHECK(rows_have_cols(drives, 14, 14), "every drive row must have 14 columns");
         free(drives);
     }
 
@@ -706,6 +719,40 @@ static void test_listening_ports(void) {
     }
     close(local_fd);
     close(any_fd);
+}
+
+static void test_proc_detail(void) {
+    printf("[test] on-demand process inspector detail...\n");
+    int listen_port = 0;
+    int listen_fd = open_listener(INADDR_LOOPBACK, &listen_port);
+
+    size_t cap = 16384;
+    uint8_t *buf = (uint8_t *)malloc(cap + 1);
+    CHECK(buf != NULL, "malloc failed");
+    if (buf) {
+        int64_t n = xray_sys_proc_detail((int32_t)getpid(), buf, cap);
+        CHECK(n > 0, "xray_sys_proc_detail(self) returned %lld", (long long)n);
+        if (n > 0) {
+            buf[n] = '\0';
+            char row[1024];
+            CHECK(find_row((const char *)buf, "exe", row, sizeof(row)), "proc_detail missing exe");
+            CHECK(find_row((const char *)buf, "cwd", row, sizeof(row)), "proc_detail missing cwd");
+            CHECK(find_row((const char *)buf, "open_fds", row, sizeof(row)), "proc_detail missing open_fds");
+            if (listen_fd >= 0 && listen_port > 0) {
+                char port_needle[32];
+                snprintf(port_needle, sizeof(port_needle), ":%d\t", listen_port);
+                CHECK(strstr((const char *)buf, port_needle) != NULL,
+                      "proc_detail missing live listening socket :%d", listen_port);
+            }
+        }
+        /* Tiny buffer must signal overflow on a valid process. */
+        uint8_t tiny[4];
+        CHECK(xray_sys_proc_detail((int32_t)getpid(), tiny, sizeof(tiny)) == XRAY_SYS_OVERFLOW,
+              "xray_sys_proc_detail(4B) must return XRAY_SYS_OVERFLOW");
+        CHECK(xray_sys_proc_detail(0, buf, cap) == 0, "xray_sys_proc_detail(0) must return 0");
+        free(buf);
+    }
+    if (listen_fd >= 0) close(listen_fd);
 }
 
 static void write_dummy_file(const char *path, size_t bytes) {
@@ -998,6 +1045,18 @@ static void test_disk_scan_and_delete(void) {
     CHECK(lstat(trashed_file2, &chk) == 0, "collision-renamed trashed file '.dotfile 2' missing");
 #endif
 
+    /* Release idle completed scan trees and confirm reopening reloads cleanly from disk cache. */
+    xray_sys_scan_release_idle();
+    uint64_t sid_reload = xray_sys_scan_start((const uint8_t *)root, strlen(root), 0);
+    CHECK(sid_reload > 0, "scan_start reload from disk cache after release_idle failed");
+    {
+        XrayScanStatus rst;
+        int64_t rlen = 0;
+        char *rlist = scan_list_dynamic(root, &rst, &rlen);
+        CHECK(rlist != NULL && rst.state == XRAY_SCAN_DONE, "reloaded scan must be DONE from disk cache");
+        free(rlist);
+    }
+
     /* Restore env vars before cleanup. */
     if (saved_home[0]) setenv("HOME", saved_home, 1);
     else unsetenv("HOME");
@@ -1060,6 +1119,97 @@ static void test_disk_scan_and_delete(void) {
 #endif
 }
 
+static void test_reclaimable_and_ghost_files(void) {
+    printf("[test] safe-to-reclaim scanner & ghost deleted-but-open files...\n");
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || base_tmp[0] != '/') base_tmp = "/tmp";
+    char clean_tmp[384];
+    snprintf(clean_tmp, sizeof(clean_tmp), "%s", base_tmp);
+    size_t ct_len = strlen(clean_tmp);
+    while (ct_len > 1 && clean_tmp[ct_len - 1] == '/') clean_tmp[--ct_len] = '\0';
+
+    /* 1. Ghost file: open a 2 MiB temp file, unlink it while open, verify detection. */
+    char ghost_path[512];
+    snprintf(ghost_path, sizeof(ghost_path), "%s/xray-ghost-%d.bin", clean_tmp, (int)getpid());
+    FILE *gf = fopen(ghost_path, "wb+");
+    CHECK(gf != NULL, "failed to create ghost test file");
+    if (gf) {
+        uint8_t chunk[4096];
+        memset(chunk, 0x5A, sizeof(chunk));
+        for (int i = 0; i < 512; i++) fwrite(chunk, 1, sizeof(chunk), gf);
+        fflush(gf);
+        CHECK(unlink(ghost_path) == 0, "failed to unlink ghost test file");
+
+        int64_t glen = 0;
+        char *gtxt = read_dynamic(xray_sys_ghost_files, 256, &glen);
+        CHECK(gtxt != NULL && glen > 0, "xray_sys_ghost_files did not detect unlinked 2 MiB file");
+        if (gtxt) {
+            char self_pid[32];
+            snprintf(self_pid, sizeof(self_pid), "%d", (int)getpid());
+            char row[256];
+            char *cols[6];
+            CHECK(find_row(gtxt, self_pid, row, sizeof(row)), "own PID missing from ghost_files");
+            if (find_row(gtxt, self_pid, row, sizeof(row)) && split_tabs(row, cols, 6) == 4) {
+                uint64_t gb = strtoull(cols[2], NULL, 10);
+                CHECK(gb >= 1536ULL * 1024ULL, "ghost bytes %llu < 1.5 MiB", (unsigned long long)gb);
+            }
+            free(gtxt);
+        }
+        fclose(gf);
+    }
+
+    /* 2. Safe-to-reclaim scanner: Rust project target/ + .cache/ inside scratch root. */
+    char root_tpl[512];
+    snprintf(root_tpl, sizeof(root_tpl), "%s/xray-reclaim-XXXXXX", clean_tmp);
+    char *root = mkdtemp(root_tpl);
+    CHECK(root != NULL, "mkdtemp for reclaim test failed");
+    if (!root) return;
+
+    char p_proj[768], p_cargo[768], p_target[768], p_tbin[768];
+    char p_cache[768], p_cbin[768], p_nested[768], p_nbin[768];
+    snprintf(p_proj, sizeof(p_proj), "%s/mycrate", root);
+    snprintf(p_cargo, sizeof(p_cargo), "%s/mycrate/Cargo.toml", root);
+    snprintf(p_target, sizeof(p_target), "%s/mycrate/target", root);
+    snprintf(p_tbin, sizeof(p_tbin), "%s/mycrate/target/build.rlib", root);
+    snprintf(p_cache, sizeof(p_cache), "%s/.cache", root);
+    snprintf(p_cbin, sizeof(p_cbin), "%s/.cache/blob.dat", root);
+    snprintf(p_nested, sizeof(p_nested), "%s/.cache/.cache", root);
+    snprintf(p_nbin, sizeof(p_nbin), "%s/.cache/.cache/inner.dat", root);
+
+    CHECK(mkdir(p_proj, 0700) == 0, "mkdir mycrate failed");
+    CHECK(mkdir(p_target, 0700) == 0, "mkdir target failed");
+    CHECK(mkdir(p_cache, 0700) == 0, "mkdir .cache failed");
+    CHECK(mkdir(p_nested, 0700) == 0, "mkdir nested .cache failed");
+    write_dummy_file(p_cargo, 128);
+    write_dummy_file(p_tbin, 384 * 1024);
+    write_dummy_file(p_cbin, 320 * 1024);
+    write_dummy_file(p_nbin, 320 * 1024);
+
+    uint64_t sid = xray_sys_scan_start((const uint8_t *)root, strlen(root), 1);
+    CHECK(sid > 0, "reclaim scan_start failed");
+    XrayScanStatus st;
+    memset(&st, 0, sizeof(st));
+    for (int tries = 0; tries < 200; tries++) {
+        uint8_t tiny[8];
+        (void)xray_sys_scan_list((const uint8_t *)root, strlen(root), &st, tiny, sizeof(tiny));
+        if (st.state == XRAY_SCAN_DONE) break;
+        usleep(5000);
+    }
+    CHECK(st.state == XRAY_SCAN_DONE, "reclaim scan did not finish");
+
+    uint8_t rbuf[8192];
+    int64_t rn = xray_sys_scan_reclaimable((const uint8_t *)root, strlen(root), rbuf, sizeof(rbuf) - 1);
+    CHECK(rn > 0, "xray_sys_scan_reclaimable returned %lld", (long long)rn);
+    if (rn > 0) {
+        rbuf[rn] = '\0';
+        CHECK(strstr((const char *)rbuf, "Rust build artifacts\t") != NULL, "missing Rust target/");
+        CHECK(strstr((const char *)rbuf, "User app caches\t") != NULL, "missing .cache");
+        CHECK(strstr((const char *)rbuf, "/.cache/.cache") == NULL, "nested duplicate .cache should not be listed");
+    }
+    xray_sys_scan_cancel();
+    (void)xray_sys_fs_delete((const uint8_t *)root, strlen(root), (const uint8_t *)"/", 1, 1);
+}
+
 int main(void) {
     test_overflow_signaling();
     test_procs_against_ps();
@@ -1071,7 +1221,9 @@ int main(void) {
     test_vitals_drives_sensors();
     test_listening_ports();
     test_kill_guards();
+    test_proc_detail();
     test_disk_scan_and_delete();
+    test_reclaimable_and_ghost_files();
 
     if (g_failures > 0) {
         fprintf(stderr, "\nFAILED: %d assertion(s) failed\n", g_failures);

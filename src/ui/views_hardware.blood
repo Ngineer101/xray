@@ -377,6 +377,11 @@ priv fn draw_storage_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
                         if d.temp_c_x10 > 0 {
                             v.text("temp", xray.model.format_temp(d.temp_c_x10), if d.temp_c_x10 >= 700 { st.tag_warn } else { st.tag })
                         }
+                        if d.smart_warn {
+                            v.text("smart", "SMART warning", st.tag_warn)
+                        } else if d.wear_pct > 0 {
+                            v.text("wear", "wear ${d.wear_pct}%", if d.wear_pct >= 80 { st.tag_warn } else { st.tag })
+                        }
                     }
                     v.text("rw", "R ${xray.model.format_rate(d.read_bps)} · W ${xray.model.format_rate(d.write_bps)}", st.sub)
                 }
@@ -554,6 +559,10 @@ priv fn draw_power_card(s: AppState, mut v: ui.View<Msg>, st: HwStyles) {
                 if !health.is_empty() {
                     v.text("bhealth", health, if b.health_x10 > 0 && b.health_x10 < 800 { st.val_warn } else { st.sub })
                 }
+                if b.state == 2 && !s.snap.battery_top_app.is_empty() {
+                    let drain_txt = "Top draw · ${xray.model.truncate_text(s.snap.battery_top_app, 22)} (${xray.model.format_pct_int_wide(s.snap.battery_top_cpu)} CPU)"
+                    v.text("bdrain", drain_txt, if b.power_mw >= 18_000 { st.val_warn } else { st.dim })
+                }
             }
         } else if s.snap.powers.is_empty() {
             v.text("no_bat", "Desktop / AC power (no battery detected)", st.dim)
@@ -709,6 +718,8 @@ pub fn cpu_wait_note(snap: xray.model.Snapshot) -> str {
 /// Why a physical drive deserves a line in the summary, or "" when it is cool and idle.
 pub fn drive_note(d: xray.model.DriveView) -> str {
     let parts: Vec<str> = []
+    if d.smart_warn { parts.push("SMART warning") }
+    if d.wear_pct >= 80 { parts.push("wear ${d.wear_pct}%") }
     if d.temp_c_x10 >= 700 { parts.push("${(d.temp_c_x10 + 5) / 10}°C") }
     if d.has_busy && d.busy_pct >= 50.0 { parts.push("busy ${xray.model.format_pct_int(d.busy_pct)}") }
     join_parts(parts)
@@ -999,6 +1010,10 @@ priv fn draw_calm_power(s: AppState, mut v: ui.View<Msg>, st: CalmStyles) {
                     }
                 }
                 draw_meter_fill(mut v, "b", 5.0, bpct, if bpct < 20.0 { accent_danger() } else { bar_primary() })
+                if b.state == 2 && !snap.battery_top_app.is_empty() {
+                    let drain_txt = "Top draw · ${xray.model.truncate_text(snap.battery_top_app, 22)} (${xray.model.format_pct_int_wide(snap.battery_top_cpu)} CPU)"
+                    v.text("bdrain", drain_txt, if b.power_mw >= 18_000 { st.warn } else { st.dim })
+                }
             }
         }
         let picks = summary_thermals(snap.thermals)

@@ -402,6 +402,29 @@ priv fn storage_insights(snap: Snapshot, apps: Vec<AppTotal>, mut out: Vec<Insig
         let detail = "Everything stalled ${format_pct(pr.io_full)} of the last 10 seconds waiting on disk.${who}"
         note(mut out, "io", .Warn, "Storage is the bottleneck", detail, focus, false)
     }
+
+    // Deleted files still held open by a running process (phantom disk usage).
+    for i in 0..snap.ghost_files.len() {
+        let g = snap.ghost_files[i]
+        if g.bytes < 256 * MIB { continue }
+        let sev: Severity = if g.bytes >= 4 * GIB { .Critical } else { .Warn }
+        let noun = plural(g.count.to_u64(), "deleted file is", "deleted files are")
+        let detail = "${g.count} ${noun} still held open by PID ${g.pid}. Restart or close ${g.name} to reclaim the space."
+        note(mut out, "ghost:${g.pid}", sev, "${g.name} holds ${format_bytes(g.bytes)} of deleted files", detail, g.name, false)
+    }
+
+    // Physical SSD / drive SMART warnings & high flash wear.
+    for i in 0..snap.drives.len() {
+        let d = snap.drives[i]
+        let title_lbl = if d.model.is_empty() { d.name.clone() } else { d.model.clone() }
+        if d.smart_warn {
+            let detail = "The drive reported a failing SMART health status. Back up important data as soon as possible."
+            note(mut out, "drive-smart:${d.name}", .Critical, "${title_lbl} reports a SMART hardware warning", detail, "", true)
+        } else if d.wear_pct >= 90 {
+            let detail = "Flash endurance is at ${d.wear_pct}% of its rated limit. Keep backups current."
+            note(mut out, "drive-wear:${d.name}", .Warn, "${title_lbl} SSD wear is at ${d.wear_pct}%", detail, "", true)
+        }
+    }
 }
 
 priv fn battery_insights(snap: Snapshot, mut out: Vec<Insight>) {
@@ -412,6 +435,13 @@ priv fn battery_insights(snap: Snapshot, mut out: Vec<Insight>) {
         let left = format_mins(b.mins_left)
         let detail = if left.is_empty() { "Plug in soon." } else { "About ${left} at the current draw." }
         note(mut out, "bat-low", .Warn, "Battery at ${pct}%", detail, "", true)
+    }
+    if b.state == 2 && b.power_mw >= 18_000 && !snap.battery_top_app.is_empty() && snap.battery_top_cpu >= 25.0 {
+        let left = format_mins(b.mins_left)
+        let left_tail = if left.is_empty() { "" } else { " About ${left} remaining at this rate." }
+        let sev: Severity = if b.power_mw >= 28_000 { .Warn } else { .Info }
+        let detail = "${snap.battery_top_app} is using ${format_pct_int_wide(snap.battery_top_cpu)} CPU while unplugged.${left_tail}"
+        note(mut out, "bat-drain:${snap.battery_top_app}", sev, "Battery draining fast (${format_watts(b.power_mw.to_u64())}): ${snap.battery_top_app}", detail, snap.battery_top_app, false)
     }
     if b.health_x10 > 0 && b.health_x10 < 800 {
         let cycles = if b.cycles > 0 { "After ${b.cycles} charge cycles it" } else { "It" }

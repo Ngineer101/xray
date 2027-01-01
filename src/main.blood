@@ -1,35 +1,62 @@
 namespace xray
 
+@derive(Copy, Eq)
+pub enum WinId {
+    Main
+    Hud
+}
+
 pub fn main() -> u8 {
     provide { xray.sys.XraySys, xray.sys.SystemProbe.Live, ui.WindowHost } {
         let state = xray.ui.init_state()
-        let r = ui.app.Runner.open<ui.app.Main, xray.ui.Msg>()
+        let r = ui.app.Runner.open<WinId, xray.ui.Msg>()
         defer r.close()
         defer xray.sys.SystemProbe.scan_cancel()
         let opened = false
         while r.next(
             mut state,
             { s, mut sh =>
-                sh.window_with(ui.app.MAIN, "xray — Resource Monitor", ui.app.WindowSpec {
+                sh.window_with(WinId.Main, "xray — Resource Monitor", ui.app.WindowSpec {
                     kind: .Standard {
                         initial_size: ui.Size { w: 1140.0, h: 760.0 }
                         min: .Some(ui.Size { w: 880.0, h: 580.0 })
+                        visible: !s.hud_mode
                     }
                     theme: .Dark
-                    capacity: 8192u64
+                    capacity: 512u64
                 })
-                sh.every("sample", std.time.millis(xray.ui.REFRESH_MS), .Tick)
+                sh.on_change({ info => .WindowChanged { focused: info.focused, height: info.h } })
+                if s.hud_mode {
+                    sh.window_with(WinId.Hud, "xray HUD", ui.app.WindowSpec {
+                        kind: .FloatingPanel {
+                            size: ui.Size { w: 430.0, h: 42.0 }
+                            min: .Some(ui.Size { w: 320.0, h: 38.0 })
+                            focus: ui.PanelFocus.NonActivating
+                            close: ui.app.ClosePolicy.Hide
+                            visible: true
+                        }
+                        theme: .Dark
+                        capacity: 64u64
+                    })
+                    sh.on_close(.ToggleHud)
+                }
+                sh.every("sample", std.time.millis(xray.ui.refresh_ms(s)), .Tick)
                 if xray.ui.disk_scan_active(s) {
                     sh.every("disk_scan", std.time.millis(xray.ui.DISK_SCAN_POLL_MS), .DiskScanPoll)
                 }
             },
-            { _wid, s, mut v => xray.ui.draw_app(s, mut v) },
+            { wid, s, mut v =>
+                match wid {
+                    .Main => xray.ui.draw_app(s, mut v)
+                    .Hud => xray.ui.draw_hud(s, mut v)
+                }
+            },
             { mut s, move msg, mut cmds => xray.ui.handle_msg(mut s, move msg, mut cmds) },
         ) {
-            if !opened && r.is_open(ui.app.MAIN) {
+            if !opened && r.is_open(WinId.Main) {
                 opened = true
             }
         }
-        if !opened && r.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+        if !opened && r.has_open_error(WinId.Main) { 2u8 } else { 0u8 }
     }
 }

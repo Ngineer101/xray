@@ -36,6 +36,9 @@
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <linux/wireless.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sysinfo.h>
@@ -66,6 +69,13 @@
 #include <sys/time.h>
 #include <sys/utsname.h>
 #endif
+
+/* Return freed C heap arenas to the OS after dropping large scan trees. */
+static void xray_malloc_trim(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+}
 
 /* ---- Buffer writer helper ---- */
 
@@ -212,12 +222,24 @@ static const char *lookup_uid_name(uid_t uid, char fallback[32]) {
 
 /* ---- Shared POSIX signal helper ---- */
 
-int32_t xray_sys_kill(int32_t pid) {
+int32_t xray_sys_signal(int32_t pid, int32_t sig_kind) {
     /* Never signal init/launchd (1), kernel (0), or negative process groups. */
     if (pid <= 1) return EINVAL;
     if (pid == (int32_t)getpid()) return EPERM;
-    if (kill((pid_t)pid, SIGKILL) == 0) return 0;
+    int sig = 0;
+    switch (sig_kind) {
+        case XRAY_SIG_KILL: sig = SIGKILL; break;
+        case XRAY_SIG_TERM: sig = SIGTERM; break;
+        case XRAY_SIG_STOP: sig = SIGSTOP; break;
+        case XRAY_SIG_CONT: sig = SIGCONT; break;
+        default: return EINVAL;
+    }
+    if (kill((pid_t)pid, sig) == 0) return 0;
     return errno ? errno : EPERM;
+}
+
+int32_t xray_sys_kill(int32_t pid) {
+    return xray_sys_signal(pid, XRAY_SIG_KILL);
 }
 
 /* ============================================================================
@@ -448,23 +470,29 @@ static uint32_t linux_count_procs(void) {
 }
 
 static void linux_read_cpu_brand(char *out, size_t cap) {
-    out[0] = '\0';
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "model name", 10) == 0 || strncmp(line, "Model", 5) == 0) {
-            char *colon = strchr(line, ':');
-            if (colon) {
-                colon++;
-                while (*colon == ' ' || *colon == '\t') colon++;
-                trim_trailing_ws(colon);
-                snprintf(out, cap, "%s", colon);
-                break;
+    static bool cached = false;
+    static char brand_cache[128] = "";
+    if (!cached) {
+        cached = true;
+        FILE *f = fopen("/proc/cpuinfo", "r");
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, "model name", 10) == 0 || strncmp(line, "Model", 5) == 0) {
+                    char *colon = strchr(line, ':');
+                    if (colon) {
+                        colon++;
+                        while (*colon == ' ' || *colon == '\t') colon++;
+                        trim_trailing_ws(colon);
+                        snprintf(brand_cache, sizeof(brand_cache), "%s", colon);
+                        break;
+                    }
+                }
             }
+            fclose(f);
         }
     }
-    fclose(f);
+    snprintf(out, cap, "%s", brand_cache);
 }
 
 int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_cap) {
@@ -860,11 +888,9 @@ int64_t xray_sys_nets(uint8_t *buf, size_t cap) {
 }
 
 static bool linux_probe_nvml(OutBuf *o) {
-    /* Best-effort NVIDIA NVML via dlopen so zero link dependency on CUDA/NVML. */
-    void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) return false;
+    /* Best-effort NVIDIA NVML via dlopen cached once so zero link dependency and no
+     * repeated dlopen/nvmlInit/dlclose churn every 5 seconds. */
     typedef int (*fn_init)(void);
-    typedef int (*fn_shutdown)(void);
     typedef int (*fn_count)(unsigned int *);
     typedef int (*fn_get_handle)(unsigned int, void **);
     typedef int (*fn_get_name)(void *, char *, unsigned int);
@@ -874,41 +900,60 @@ static bool linux_probe_nvml(OutBuf *o) {
     typedef int (*fn_get_mem)(void *, NvmlMem *);
     typedef int (*fn_get_temp)(void *, unsigned int, unsigned int *);
 
-    fn_init init_fn = (fn_init)dlsym(lib, "nvmlInit_v2");
-    fn_shutdown shut_fn = (fn_shutdown)dlsym(lib, "nvmlShutdown");
-    fn_count count_fn = (fn_count)dlsym(lib, "nvmlDeviceGetCount_v2");
-    fn_get_handle handle_fn = (fn_get_handle)dlsym(lib, "nvmlDeviceGetHandleByIndex_v2");
-    fn_get_name name_fn = (fn_get_name)dlsym(lib, "nvmlDeviceGetName");
-    fn_get_util util_fn = (fn_get_util)dlsym(lib, "nvmlDeviceGetUtilizationRates");
-    fn_get_mem mem_fn = (fn_get_mem)dlsym(lib, "nvmlDeviceGetMemoryInfo");
-    fn_get_temp temp_fn = (fn_get_temp)dlsym(lib, "nvmlDeviceGetTemperature");
+    static int nvml_state = 0; /* 0=unprobed, 1=ready, -1=unavailable */
+    static void *nvml_lib = NULL;
+    static fn_count count_fn = NULL;
+    static fn_get_handle handle_fn = NULL;
+    static fn_get_name name_fn = NULL;
+    static fn_get_util util_fn = NULL;
+    static fn_get_mem mem_fn = NULL;
+    static fn_get_temp temp_fn = NULL;
+
+    if (nvml_state < 0) return false;
+    if (nvml_state == 0) {
+        nvml_lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!nvml_lib) {
+            nvml_state = -1;
+            return false;
+        }
+        fn_init init_fn = (fn_init)dlsym(nvml_lib, "nvmlInit_v2");
+        count_fn = (fn_count)dlsym(nvml_lib, "nvmlDeviceGetCount_v2");
+        handle_fn = (fn_get_handle)dlsym(nvml_lib, "nvmlDeviceGetHandleByIndex_v2");
+        name_fn = (fn_get_name)dlsym(nvml_lib, "nvmlDeviceGetName");
+        util_fn = (fn_get_util)dlsym(nvml_lib, "nvmlDeviceGetUtilizationRates");
+        mem_fn = (fn_get_mem)dlsym(nvml_lib, "nvmlDeviceGetMemoryInfo");
+        temp_fn = (fn_get_temp)dlsym(nvml_lib, "nvmlDeviceGetTemperature");
+        if (!init_fn || !count_fn || !handle_fn || init_fn() != 0) {
+            dlclose(nvml_lib);
+            nvml_lib = NULL;
+            nvml_state = -1;
+            return false;
+        }
+        nvml_state = 1;
+    }
 
     bool added = false;
-    if (init_fn && shut_fn && count_fn && handle_fn && init_fn() == 0) {
-        unsigned int n = 0;
-        if (count_fn(&n) == 0) {
-            for (unsigned int i = 0; i < n && i < 8; i++) {
-                void *dev = NULL;
-                if (handle_fn(i, &dev) != 0 || !dev) continue;
-                char name[96] = "NVIDIA GPU";
-                if (name_fn) name_fn(dev, name, sizeof(name));
-                NvmlUtil u = {0, 0};
-                if (util_fn) util_fn(dev, &u);
-                NvmlMem m = {0, 0, 0};
-                if (mem_fn) mem_fn(dev, &m);
-                unsigned int temp_c = 0;
-                if (temp_fn) temp_fn(dev, 0, &temp_c);
-                if (!out_append_clean(o, name, 80)) break;
-                if (!out_printf(o, "\t%u\t%llu\t%llu\t%u\n",
-                                u.gpu, (unsigned long long)m.used, (unsigned long long)m.total, temp_c * 10u)) {
-                    break;
-                }
-                added = true;
+    unsigned int n = 0;
+    if (count_fn(&n) == 0) {
+        for (unsigned int i = 0; i < n && i < 8; i++) {
+            void *dev = NULL;
+            if (handle_fn(i, &dev) != 0 || !dev) continue;
+            char name[96] = "NVIDIA GPU";
+            if (name_fn) name_fn(dev, name, sizeof(name));
+            NvmlUtil u = {0, 0};
+            if (util_fn) util_fn(dev, &u);
+            NvmlMem m = {0, 0, 0};
+            if (mem_fn) mem_fn(dev, &m);
+            unsigned int temp_c = 0;
+            if (temp_fn) temp_fn(dev, 0, &temp_c);
+            if (!out_append_clean(o, name, 80)) break;
+            if (!out_printf(o, "\t%u\t%llu\t%llu\t%u\n",
+                            u.gpu, (unsigned long long)m.used, (unsigned long long)m.total, temp_c * 10u)) {
+                break;
             }
+            added = true;
         }
-        shut_fn();
     }
-    dlclose(lib);
     return added;
 }
 
@@ -1182,8 +1227,364 @@ int64_t xray_sys_procs(uint8_t *buf, size_t cap) {
     return out_finish(&o);
 }
 
+static const char *linux_tcp_state_name(unsigned int st) {
+    switch (st) {
+        case 0x01: return "ESTABLISHED";
+        case 0x02: return "SYN_SENT";
+        case 0x03: return "SYN_RECV";
+        case 0x04: return "FIN_WAIT1";
+        case 0x05: return "FIN_WAIT2";
+        case 0x06: return "TIME_WAIT";
+        case 0x07: return "CLOSE";
+        case 0x08: return "CLOSE_WAIT";
+        case 0x09: return "LAST_ACK";
+        case 0x0A: return "LISTEN";
+        case 0x0B: return "CLOSING";
+        default: return "OTHER";
+    }
+}
+
+static bool linux_format_hex_addr(const char *hex, bool v6, unsigned int port, char *out, size_t cap) {
+    if (!v6) {
+        unsigned int addr = 0;
+        if (sscanf(hex, "%x", &addr) != 1) return false;
+        struct in_addr in;
+        in.s_addr = (in_addr_t)addr;
+        char ip[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &in, ip, sizeof(ip))) return false;
+        snprintf(out, cap, "%s:%u", ip, port);
+        return true;
+    }
+    if (strlen(hex) < 32) return false;
+    struct in6_addr in6;
+    for (int i = 0; i < 4; i++) {
+        unsigned int w = 0;
+        if (sscanf(hex + i * 8, "%8x", &w) != 1) return false;
+        memcpy(&in6.s6_addr[i * 4], &w, 4);
+    }
+    char ip6[INET6_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET6, &in6, ip6, sizeof(ip6))) return false;
+    snprintf(out, cap, "[%s]:%u", ip6, port);
+    return true;
+}
+
+static bool linux_is_interesting_open_file(const char *path) {
+    if (!path || path[0] != '/') return false;
+    if (strncmp(path, "/dev/", 5) == 0 || strncmp(path, "/proc/", 6) == 0 || strncmp(path, "/sys/", 5) == 0) {
+        return false;
+    }
+    if (strstr(path, ".so") != NULL || strstr(path, "/fontconfig/") != NULL) return false;
+    return true;
+}
+
+static bool linux_read_parent_step(int pid, int *ppid_out, char *name_out, size_t name_cap) {
+    char spath[64];
+    char sbuf[1024];
+    snprintf(spath, sizeof(spath), "/proc/%d/stat", pid);
+    if (!read_small_file(spath, sbuf, sizeof(sbuf))) return false;
+    char *lp = strchr(sbuf, '(');
+    char *rp = strrchr(sbuf, ')');
+    if (!lp || !rp || rp <= lp) return false;
+    size_t nlen = (size_t)(rp - lp - 1);
+    if (nlen >= name_cap) nlen = name_cap - 1;
+    memcpy(name_out, lp + 1, nlen);
+    name_out[nlen] = '\0';
+    char st_ch = 'S';
+    int ppid = 0;
+    if (sscanf(rp + 2, "%c %d", &st_ch, &ppid) < 2) return false;
+    *ppid_out = ppid;
+    return true;
+}
+
+int64_t xray_sys_proc_detail(int32_t pid, uint8_t *buf, size_t cap) {
+    if (pid <= 0) return 0;
+    OutBuf o;
+    out_init(&o, buf, cap);
+
+    char pbuf[128];
+    char linkbuf[PATH_MAX];
+
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/exe", (int)pid);
+    ssize_t n = readlink(pbuf, linkbuf, sizeof(linkbuf) - 1);
+    if (n > 0) {
+        linkbuf[n] = '\0';
+        if (!out_append_mem(&o, "exe\t", 4) || !out_append_clean(&o, linkbuf, 400) || !out_append_mem(&o, "\n", 1)) {
+            return out_finish(&o);
+        }
+    }
+
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/cwd", (int)pid);
+    n = readlink(pbuf, linkbuf, sizeof(linkbuf) - 1);
+    if (n > 0) {
+        linkbuf[n] = '\0';
+        if (!out_append_mem(&o, "cwd\t", 4) || !out_append_clean(&o, linkbuf, 400) || !out_append_mem(&o, "\n", 1)) {
+            return out_finish(&o);
+        }
+    }
+
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/cmdline", (int)pid);
+    FILE *cf = fopen(pbuf, "r");
+    if (cf) {
+        char cmd[512];
+        size_t rn = fread(cmd, 1, sizeof(cmd) - 1, cf);
+        fclose(cf);
+        if (rn > 0) {
+            for (size_t i = 0; i < rn; i++) {
+                if (cmd[i] == '\0') cmd[i] = ' ';
+            }
+            cmd[rn] = '\0';
+            trim_trailing_ws(cmd);
+            if (cmd[0] != '\0') {
+                if (!out_append_mem(&o, "cmdline\t", 8) || !out_append_clean(&o, cmd, 500) || !out_append_mem(&o, "\n", 1)) {
+                    return out_finish(&o);
+                }
+            }
+        }
+    }
+
+    /* Parent chain (root -> ... -> parent -> self). */
+    char chain_names[8][64];
+    int chain_n = 0;
+    int cur = (int)pid;
+    for (int hop = 0; hop < 8 && cur > 0; hop++) {
+        int ppid = 0;
+        char nm[64] = "";
+        if (!linux_read_parent_step(cur, &ppid, nm, sizeof(nm))) break;
+        snprintf(chain_names[chain_n++], sizeof(chain_names[0]), "%s", nm);
+        if (ppid <= 0 || ppid == cur) break;
+        cur = ppid;
+    }
+    if (chain_n > 1) {
+        if (!out_append_mem(&o, "ancestors\t", 10)) return out_finish(&o);
+        for (int i = chain_n - 1; i >= 0; i--) {
+            if (i < chain_n - 1 && !out_append_mem(&o, " -> ", 4)) return out_finish(&o);
+            if (!out_append_clean(&o, chain_names[i], 48)) return out_finish(&o);
+        }
+        if (!out_append_mem(&o, "\n", 1)) return out_finish(&o);
+    }
+
+    /* Open FDs: count total, collect socket inodes and notable open files. */
+    uint64_t sock_inos[64];
+    int sock_n = 0;
+    char open_files[10][384];
+    uint64_t open_sizes[10];
+    int file_n = 0;
+    uint64_t fd_count = 0;
+
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/fd", (int)pid);
+    DIR *fd_dir = opendir(pbuf);
+    if (fd_dir) {
+        struct dirent *fe;
+        while ((fe = readdir(fd_dir)) != NULL && fd_count < 4096) {
+            if (fe->d_name[0] == '.') continue;
+            fd_count++;
+            char fpath[256];
+            snprintf(fpath, sizeof(fpath), "/proc/%d/fd/%s", (int)pid, fe->d_name);
+            ssize_t ln = readlink(fpath, linkbuf, sizeof(linkbuf) - 1);
+            if (ln <= 0) continue;
+            linkbuf[ln] = '\0';
+            if (strncmp(linkbuf, "socket:[", 8) == 0) {
+                if (sock_n < 64) {
+                    sock_inos[sock_n++] = strtoull(linkbuf + 8, NULL, 10);
+                }
+            } else if (file_n < 10 && linux_is_interesting_open_file(linkbuf)) {
+                bool dup = false;
+                for (int k = 0; k < file_n; k++) {
+                    if (strcmp(open_files[k], linkbuf) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    struct stat fst;
+                    uint64_t sz = 0;
+                    if (stat(fpath, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0) {
+                        sz = (uint64_t)fst.st_size;
+                    }
+                    snprintf(open_files[file_n], sizeof(open_files[0]), "%s", linkbuf);
+                    open_sizes[file_n] = sz;
+                    file_n++;
+                }
+            }
+        }
+        closedir(fd_dir);
+    }
+
+    if (fd_count > 0) {
+        if (!kv_u64(&o, "open_fds", fd_count)) return out_finish(&o);
+    }
+
+    /* Match socket inodes against /proc/net/tcp and /proc/net/tcp6. */
+    if (sock_n > 0) {
+        static const char *const k_net[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+        int emitted = 0;
+        for (int t = 0; t < 2 && emitted < 24; t++) {
+            FILE *nf = fopen(k_net[t], "r");
+            if (!nf) continue;
+            char line[512];
+            int row = 0;
+            while (fgets(line, sizeof(line), nf) && emitted < 24) {
+                row++;
+                if (row == 1) continue;
+                char lhex[64], rhex[64];
+                unsigned int lport = 0, rport = 0, state = 0;
+                unsigned long long ino = 0;
+                int got = sscanf(line, " %*u: %63[^:]:%x %63[^:]:%x %x %*s %*s %*s %*u %*u %llu",
+                                 lhex, &lport, rhex, &rport, &state, &ino);
+                if (got < 6 || ino == 0) continue;
+                bool hit = false;
+                for (int s = 0; s < sock_n; s++) {
+                    if (sock_inos[s] == (uint64_t)ino) { hit = true; break; }
+                }
+                if (!hit) continue;
+                char lstr[96], rstr[96];
+                if (!linux_format_hex_addr(lhex, t == 1, lport, lstr, sizeof(lstr))) continue;
+                if (!linux_format_hex_addr(rhex, t == 1, rport, rstr, sizeof(rstr))) continue;
+                if (!out_printf(&o, "conn\t%s\t%s\t%s\t%s\n",
+                                t == 1 ? "tcp6" : "tcp", lstr, rstr, linux_tcp_state_name(state))) {
+                    break;
+                }
+                emitted++;
+            }
+            fclose(nf);
+        }
+    }
+
+    for (int i = 0; i < file_n; i++) {
+        if (!out_printf(&o, "file\t%llu\t", (unsigned long long)open_sizes[i])) break;
+        if (!out_append_clean(&o, open_files[i], 360)) break;
+        if (!out_append_mem(&o, "\n", 1)) break;
+    }
+
+    return out_finish(&o);
+}
+
+typedef struct {
+    int32_t pid;
+    char name[64];
+    uint64_t bytes;
+    uint32_t count;
+} GhostProcRow;
+
+static int cmp_ghost_proc_row(const void *a, const void *b) {
+    const GhostProcRow *ga = (const GhostProcRow *)a;
+    const GhostProcRow *gb = (const GhostProcRow *)b;
+    if (ga->bytes != gb->bytes) return (gb->bytes > ga->bytes) ? 1 : -1;
+    return (ga->pid < gb->pid) ? -1 : (ga->pid > gb->pid ? 1 : 0);
+}
+
+static bool linux_is_pseudo_deleted_target(const char *path) {
+    return strncmp(path, "/memfd:", 7) == 0 ||
+           strncmp(path, "/dev/shm/", 9) == 0 ||
+           strncmp(path, "/SYSV", 5) == 0 ||
+           strncmp(path, "/drm", 4) == 0 ||
+           strncmp(path, "anon_inode:", 11) == 0;
+}
+
+int64_t xray_sys_ghost_files(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+    DIR *proc_dir = opendir("/proc");
+    if (!proc_dir) return 0;
+
+    GhostProcRow rows[32];
+    int row_n = 0;
+    struct dirent *pe;
+    while ((pe = readdir(proc_dir)) != NULL) {
+        if (pe->d_name[0] < '1' || pe->d_name[0] > '9') continue;
+        char *endp = NULL;
+        long pid_l = strtol(pe->d_name, &endp, 10);
+        if (!endp || *endp != '\0' || pid_l <= 1) continue;
+
+        char fd_dir_path[128];
+        snprintf(fd_dir_path, sizeof(fd_dir_path), "/proc/%ld/fd", pid_l);
+        DIR *fdd = opendir(fd_dir_path);
+        if (!fdd) continue;
+
+        uint64_t seen_dev[64];
+        uint64_t seen_ino[64];
+        int seen_n = 0;
+        uint64_t total_bytes = 0;
+        uint32_t file_cnt = 0;
+        int checked = 0;
+
+        struct dirent *fe;
+        while ((fe = readdir(fdd)) != NULL && checked < 2048) {
+            if (fe->d_name[0] == '.') continue;
+            checked++;
+            char fpath[256];
+            snprintf(fpath, sizeof(fpath), "/proc/%ld/fd/%s", pid_l, fe->d_name);
+            char linkbuf[PATH_MAX];
+            ssize_t ln = readlink(fpath, linkbuf, sizeof(linkbuf) - 1);
+            if (ln <= 10) continue;
+            linkbuf[ln] = '\0';
+            if (memcmp(linkbuf + ln - 10, " (deleted)", 10) != 0) continue;
+            if (linux_is_pseudo_deleted_target(linkbuf)) continue;
+
+            struct stat fst;
+            if (stat(fpath, &fst) != 0) continue;
+            if (!S_ISREG(fst.st_mode) || fst.st_nlink != 0 || fst.st_size <= 0) continue;
+
+            bool dup = false;
+            for (int k = 0; k < seen_n; k++) {
+                if (seen_dev[k] == (uint64_t)fst.st_dev && seen_ino[k] == (uint64_t)fst.st_ino) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (seen_n < 64) {
+                seen_dev[seen_n] = (uint64_t)fst.st_dev;
+                seen_ino[seen_n] = (uint64_t)fst.st_ino;
+                seen_n++;
+            }
+            uint64_t b = (fst.st_blocks > 0) ? ((uint64_t)fst.st_blocks * 512ULL) : (uint64_t)fst.st_size;
+            total_bytes += b;
+            file_cnt++;
+        }
+        closedir(fdd);
+
+        if (total_bytes < (1ULL * 1024ULL * 1024ULL) || file_cnt == 0) continue;
+
+        char nm[64] = "";
+        char comm_path[128];
+        snprintf(comm_path, sizeof(comm_path), "/proc/%ld/comm", pid_l);
+        if (read_small_file(comm_path, nm, sizeof(nm)) > 0) {
+            trim_trailing_ws(nm);
+        }
+        if (nm[0] == '\0') snprintf(nm, sizeof(nm), "pid-%ld", pid_l);
+
+        if (row_n < 32) {
+            rows[row_n].pid = (int32_t)pid_l;
+            snprintf(rows[row_n].name, sizeof(rows[row_n].name), "%s", nm);
+            rows[row_n].bytes = total_bytes;
+            rows[row_n].count = file_cnt;
+            row_n++;
+        } else {
+            int min_i = 0;
+            for (int i = 1; i < row_n; i++) {
+                if (rows[i].bytes < rows[min_i].bytes) min_i = i;
+            }
+            if (total_bytes > rows[min_i].bytes) {
+                rows[min_i].pid = (int32_t)pid_l;
+                snprintf(rows[min_i].name, sizeof(rows[min_i].name), "%s", nm);
+                rows[min_i].bytes = total_bytes;
+                rows[min_i].count = file_cnt;
+            }
+        }
+    }
+    closedir(proc_dir);
+
+    if (row_n == 0) return 0;
+    qsort(rows, (size_t)row_n, sizeof(GhostProcRow), cmp_ghost_proc_row);
+    int limit = row_n < 8 ? row_n : 8;
+    for (int i = 0; i < limit; i++) {
+        if (!out_printf(&o, "%d\t", (int)rows[i].pid)) break;
+        if (!out_append_clean(&o, rows[i].name, 60)) break;
+        if (!out_printf(&o, "\t%llu\t%u\n", (unsigned long long)rows[i].bytes, rows[i].count)) break;
+    }
+    return out_finish(&o);
+}
+
 /* Rows: name, model, kind, size bytes, read bytes, write bytes, read ops, write ops,
-   read ms, write ms, busy ms, temp C x10. */
+   read ms, write ms, busy ms, temp C x10, wear pct (0=unknown), smart_warn (0/1). */
 int64_t xray_sys_drives(uint8_t *buf, size_t cap) {
     OutBuf o;
     out_init(&o, buf, cap);
@@ -1238,14 +1639,43 @@ int64_t xray_sys_drives(uint8_t *buf, size_t cap) {
             closedir(hd);
         }
 
+        /* Best-effort unprivileged SSD wear & health attributes from sysfs. */
+        uint32_t wear_pct = 0;
+        uint32_t smart_warn = 0;
+        uint64_t pu = 0;
+        snprintf(path, sizeof(path), "/sys/block/%s/device/percentage_used", dev);
+        if (read_u64_file(path, &pu) && pu <= 255) {
+            wear_pct = (uint32_t)pu;
+        } else {
+            snprintf(path, sizeof(path), "/sys/block/%s/device/device/percentage_used", dev);
+            if (read_u64_file(path, &pu) && pu <= 255) wear_pct = (uint32_t)pu;
+        }
+        if (wear_pct == 0) {
+            char lt[64] = "";
+            snprintf(path, sizeof(path), "/sys/block/%s/device/life_time", dev);
+            if (read_small_file(path, lt, sizeof(lt))) {
+                unsigned int a = 0, b = 0;
+                if (sscanf(lt, "%x %x", &a, &b) >= 1) {
+                    unsigned int mx = a > b ? a : b;
+                    if (mx >= 1 && mx <= 11) wear_pct = (mx - 1u) * 10u;
+                }
+            }
+        }
+        char eol[32] = "";
+        snprintf(path, sizeof(path), "/sys/block/%s/device/pre_eol_info", dev);
+        if (read_small_file(path, eol, sizeof(eol))) {
+            unsigned int ev = 0;
+            if (sscanf(eol, "%x", &ev) == 1 && ev >= 2) smart_warn = 1;
+        }
+
         if (!out_append_clean(&o, dev, 32)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, model[0] ? model : dev, 64)) break;
-        if (!out_printf(&o, "\t%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%u\n", kind,
+        if (!out_printf(&o, "\t%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%u\t%u\t%u\n", kind,
                         (unsigned long long)(sectors * 512ULL),
                         (unsigned long long)(rd_sectors * 512ULL),
                         (unsigned long long)(wr_sectors * 512ULL),
-                        rd_ios, wr_ios, rd_ticks, wr_ticks, io_ticks, temp_x10)) {
+                        rd_ios, wr_ios, rd_ticks, wr_ticks, io_ticks, temp_x10, wear_pct, smart_warn)) {
             break;
         }
     }
@@ -2666,6 +3096,22 @@ int64_t xray_sys_drives(uint8_t *buf, size_t cap) {
             }
             CFRelease(dc);
         }
+
+        uint32_t smart_warn = 0;
+        CFTypeRef sm = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, CFSTR("SMART Status"),
+                                                       kCFAllocatorDefault,
+                                                       kIORegistryIterateRecursively | kIORegistryIterateParents);
+        if (sm) {
+            if (CFGetTypeID(sm) == CFStringGetTypeID()) {
+                char sbuf[64] = "";
+                if (CFStringGetCString((CFStringRef)sm, sbuf, sizeof(sbuf), kCFStringEncodingUTF8)) {
+                    if (strstr(sbuf, "Fail") != NULL || strstr(sbuf, "FAIL") != NULL) {
+                        smart_warn = 1;
+                    }
+                }
+            }
+            CFRelease(sm);
+        }
         IOObjectRelease(entry);
 
         /* Mounted disk images are files, not drives. */
@@ -2674,14 +3120,15 @@ int64_t xray_sys_drives(uint8_t *buf, size_t cap) {
         if (!out_append_clean(&o, name, 32)) break;
         if (!out_append_mem(&o, "\t", 1)) break;
         if (!out_append_clean(&o, model[0] ? model : name, 64)) break;
-        if (!out_printf(&o, "\t%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t0\t0\n", kind,
+        if (!out_printf(&o, "\t%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t0\t0\t0\t%u\n", kind,
                         (unsigned long long)size_bytes,
                         (unsigned long long)(rd_bytes > 0 ? rd_bytes : 0),
                         (unsigned long long)(wr_bytes > 0 ? wr_bytes : 0),
                         (unsigned long long)(rd_ops > 0 ? rd_ops : 0),
                         (unsigned long long)(wr_ops > 0 ? wr_ops : 0),
                         (unsigned long long)(rd_ns > 0 ? rd_ns / 1000000 : 0),
-                        (unsigned long long)(wr_ns > 0 ? wr_ns / 1000000 : 0))) {
+                        (unsigned long long)(wr_ns > 0 ? wr_ns / 1000000 : 0),
+                        smart_warn)) {
             break;
         }
     }
@@ -2914,6 +3361,317 @@ int64_t xray_sys_ports(uint8_t *buf, size_t cap) {
     return out_finish(&o);
 }
 
+static const char *mac_tcp_state_name(int st) {
+    switch (st) {
+        case TSI_S_ESTABLISHED: return "ESTABLISHED";
+        case TSI_S_SYN_SENT: return "SYN_SENT";
+        case TSI_S_SYN_RECEIVED: return "SYN_RECV";
+        case TSI_S_FIN_WAIT_1: return "FIN_WAIT1";
+        case TSI_S_FIN_WAIT_2: return "FIN_WAIT2";
+        case TSI_S_TIME_WAIT: return "TIME_WAIT";
+        case TSI_S_CLOSED: return "CLOSE";
+#ifdef TSI_S__CLOSE_WAIT
+        case TSI_S__CLOSE_WAIT: return "CLOSE_WAIT";
+#elif defined(TSI_S_CLOSE_WAIT)
+        case TSI_S_CLOSE_WAIT: return "CLOSE_WAIT";
+#endif
+        case TSI_S_LAST_ACK: return "LAST_ACK";
+        case TSI_S_LISTEN: return "LISTEN";
+        case TSI_S_CLOSING: return "CLOSING";
+        default: return "OTHER";
+    }
+}
+
+static bool mac_read_proc_cmdline(pid_t pid, char *out, size_t cap) {
+    out[0] = '\0';
+    int argmax = 0;
+    size_t sz = sizeof(argmax);
+    int mib_max[2] = { CTL_KERN, KERN_ARGMAX };
+    if (sysctl(mib_max, 2, &argmax, &sz, NULL, 0) != 0 || argmax <= 0) argmax = 8192;
+    if (argmax > 32768) argmax = 32768;
+    char *raw = (char *)malloc((size_t)argmax);
+    if (!raw) return false;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
+    size_t rsz = (size_t)argmax;
+    if (sysctl(mib, 3, raw, &rsz, NULL, 0) != 0 || rsz < sizeof(int)) {
+        free(raw);
+        return false;
+    }
+    int argc = 0;
+    memcpy(&argc, raw, sizeof(argc));
+    size_t pos = sizeof(int);
+    /* Skip exec_path and trailing NUL padding before argv[0]. */
+    while (pos < rsz && raw[pos] != '\0') pos++;
+    while (pos < rsz && raw[pos] == '\0') pos++;
+    size_t w = 0;
+    int seen = 0;
+    while (pos < rsz && seen < argc && w + 2 < cap) {
+        size_t start = pos;
+        while (pos < rsz && raw[pos] != '\0') pos++;
+        size_t len = pos - start;
+        if (len > 0) {
+            if (seen > 0 && w + 1 < cap) out[w++] = ' ';
+            size_t take = (w + len < cap - 1) ? len : (cap - 1 - w);
+            memcpy(out + w, raw + start, take);
+            w += take;
+        }
+        seen++;
+        pos++;
+    }
+    out[w] = '\0';
+    free(raw);
+    return w > 0;
+}
+
+int64_t xray_sys_proc_detail(int32_t pid, uint8_t *buf, size_t cap) {
+    if (pid <= 0) return 0;
+    OutBuf o;
+    out_init(&o, buf, cap);
+
+    char exe[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath((int)pid, exe, sizeof(exe)) > 0 && exe[0] != '\0') {
+        if (!out_append_mem(&o, "exe\t", 4) || !out_append_clean(&o, exe, 400) || !out_append_mem(&o, "\n", 1)) {
+            return out_finish(&o);
+        }
+    }
+
+    struct proc_vnodepathinfo vpi;
+    memset(&vpi, 0, sizeof(vpi));
+    if (proc_pidinfo((int)pid, PROC_PIDVNODEPATHINFO, 0, &vpi, (int)sizeof(vpi)) == (int)sizeof(vpi)) {
+        if (vpi.pvi_cdir.vip_path[0] != '\0') {
+            if (!out_append_mem(&o, "cwd\t", 4) || !out_append_clean(&o, vpi.pvi_cdir.vip_path, 400) || !out_append_mem(&o, "\n", 1)) {
+                return out_finish(&o);
+            }
+        }
+    }
+
+    char cmd[512];
+    if (mac_read_proc_cmdline((pid_t)pid, cmd, sizeof(cmd))) {
+        if (!out_append_mem(&o, "cmdline\t", 8) || !out_append_clean(&o, cmd, 500) || !out_append_mem(&o, "\n", 1)) {
+            return out_finish(&o);
+        }
+    }
+
+    /* Parent chain (root -> ... -> self). */
+    char chain_names[8][64];
+    int chain_n = 0;
+    int cur = (int)pid;
+    for (int hop = 0; hop < 8 && cur > 0; hop++) {
+        struct proc_bsdinfo bi;
+        memset(&bi, 0, sizeof(bi));
+        if (proc_pidinfo(cur, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi)) != (int)sizeof(bi)) break;
+        const char *nm = bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm;
+        snprintf(chain_names[chain_n++], sizeof(chain_names[0]), "%s", nm);
+        if ((int)bi.pbi_ppid <= 0 || (int)bi.pbi_ppid == cur) break;
+        cur = (int)bi.pbi_ppid;
+    }
+    if (chain_n > 1) {
+        if (!out_append_mem(&o, "ancestors\t", 10)) return out_finish(&o);
+        for (int i = chain_n - 1; i >= 0; i--) {
+            if (i < chain_n - 1 && !out_append_mem(&o, " -> ", 4)) return out_finish(&o);
+            if (!out_append_clean(&o, chain_names[i], 48)) return out_finish(&o);
+        }
+        if (!out_append_mem(&o, "\n", 1)) return out_finish(&o);
+    }
+
+    enum { MAX_FDS = 2048 };
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc(MAX_FDS * sizeof(struct proc_fdinfo));
+    if (!fds) return out_finish(&o);
+    int bytes = proc_pidinfo((int)pid, PROC_PIDLISTFDS, 0, fds, (int)(MAX_FDS * sizeof(struct proc_fdinfo)));
+    if (bytes > 0) {
+        int nfd = bytes / (int)sizeof(struct proc_fdinfo);
+        if (!kv_u64(&o, "open_fds", (uint64_t)nfd)) {
+            free(fds);
+            return out_finish(&o);
+        }
+        int conns = 0;
+        char open_files[10][384];
+        uint64_t open_sizes[10];
+        int file_n = 0;
+
+        for (int f = 0; f < nfd; f++) {
+            if (fds[f].proc_fdtype == PROX_FDTYPE_SOCKET && conns < 24) {
+                struct socket_fdinfo si;
+                if (proc_pidfdinfo((int)pid, fds[f].proc_fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si)) != (int)sizeof(si)) {
+                    continue;
+                }
+                if (si.psi.soi_kind != SOCKINFO_TCP) continue;
+                int fam = si.psi.soi_family;
+                if (fam != AF_INET && fam != AF_INET6) continue;
+                unsigned int lp = (unsigned int)ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+                unsigned int rp = (unsigned int)ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_fport);
+                char lip[INET6_ADDRSTRLEN] = "", rip[INET6_ADDRSTRLEN] = "";
+                char lstr[96], rstr[96];
+                if (fam == AF_INET) {
+                    if (!inet_ntop(AF_INET, &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4, lip, sizeof(lip))) continue;
+                    if (!inet_ntop(AF_INET, &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_faddr.ina_46.i46a_addr4, rip, sizeof(rip))) continue;
+                    snprintf(lstr, sizeof(lstr), "%s:%u", lip, lp);
+                    snprintf(rstr, sizeof(rstr), "%s:%u", rip, rp);
+                } else {
+                    if (!inet_ntop(AF_INET6, &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_6, lip, sizeof(lip))) continue;
+                    if (!inet_ntop(AF_INET6, &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_faddr.ina_6, rip, sizeof(rip))) continue;
+                    snprintf(lstr, sizeof(lstr), "[%s]:%u", lip, lp);
+                    snprintf(rstr, sizeof(rstr), "[%s]:%u", rip, rp);
+                }
+                if (!out_printf(&o, "conn\t%s\t%s\t%s\t%s\n",
+                                fam == AF_INET6 ? "tcp6" : "tcp",
+                                lstr, rstr,
+                                mac_tcp_state_name(si.psi.soi_proto.pri_tcp.tcpsi_state))) {
+                    break;
+                }
+                conns++;
+            } else if (fds[f].proc_fdtype == PROX_FDTYPE_VNODE && file_n < 10) {
+                struct vnode_fdinfowithpath fvi;
+                if (proc_pidfdinfo((int)pid, fds[f].proc_fd, PROC_PIDFDVNODEPATHINFO, &fvi, (int)sizeof(fvi)) != (int)sizeof(fvi)) {
+                    continue;
+                }
+                const char *vp = fvi.pvip.vip_path;
+                if (vp[0] != '/' || strncmp(vp, "/dev/", 5) == 0 || strstr(vp, ".dylib") != NULL) continue;
+                if (!S_ISREG(fvi.pvip.vip_vi.vi_stat.vst_mode)) continue;
+                bool dup = false;
+                for (int k = 0; k < file_n; k++) {
+                    if (strcmp(open_files[k], vp) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    snprintf(open_files[file_n], sizeof(open_files[0]), "%s", vp);
+                    open_sizes[file_n] = (fvi.pvip.vip_vi.vi_stat.vst_size > 0) ? (uint64_t)fvi.pvip.vip_vi.vi_stat.vst_size : 0ULL;
+                    file_n++;
+                }
+            }
+        }
+        for (int i = 0; i < file_n; i++) {
+            if (!out_printf(&o, "file\t%llu\t", (unsigned long long)open_sizes[i])) break;
+            if (!out_append_clean(&o, open_files[i], 360)) break;
+            if (!out_append_mem(&o, "\n", 1)) break;
+        }
+    }
+    free(fds);
+    return out_finish(&o);
+}
+
+typedef struct {
+    int32_t pid;
+    char name[64];
+    uint64_t bytes;
+    uint32_t count;
+} MacGhostRow;
+
+static int cmp_mac_ghost_row(const void *a, const void *b) {
+    const MacGhostRow *ga = (const MacGhostRow *)a;
+    const MacGhostRow *gb = (const MacGhostRow *)b;
+    if (ga->bytes != gb->bytes) return (gb->bytes > ga->bytes) ? 1 : -1;
+    return (ga->pid < gb->pid) ? -1 : (ga->pid > gb->pid ? 1 : 0);
+}
+
+int64_t xray_sys_ghost_files(uint8_t *buf, size_t cap) {
+    OutBuf o;
+    out_init(&o, buf, cap);
+
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) return 0;
+    size_t pid_cap = (size_t)n + 64;
+    pid_t *pids = (pid_t *)malloc(pid_cap * sizeof(pid_t));
+    if (!pids) return 0;
+    n = proc_listallpids(pids, (int)(pid_cap * sizeof(pid_t)));
+    if (n <= 0) {
+        free(pids);
+        return 0;
+    }
+    if ((size_t)n > pid_cap) n = (int)pid_cap;
+    int npids = n;
+
+    size_t fd_cap = 1024;
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc(fd_cap * sizeof(struct proc_fdinfo));
+    if (!fds) {
+        free(pids);
+        return 0;
+    }
+
+    MacGhostRow rows[32];
+    int row_n = 0;
+
+    for (int pi = 0; pi < npids; pi++) {
+        pid_t pid = pids[pi];
+        if (pid <= 1) continue;
+        int fd_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)(fd_cap * sizeof(struct proc_fdinfo)));
+        if (fd_bytes <= 0) continue;
+        int nfds = fd_bytes / (int)sizeof(struct proc_fdinfo);
+        if (nfds > 1024) nfds = 1024;
+
+        uint64_t seen_dev[64];
+        uint64_t seen_ino[64];
+        int seen_n = 0;
+        uint64_t total_bytes = 0;
+        uint32_t file_cnt = 0;
+
+        for (int i = 0; i < nfds; i++) {
+            if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
+            struct vnode_fdinfowithpath fvi;
+            int r = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &fvi, (int)sizeof(fvi));
+            if (r != (int)sizeof(fvi)) continue;
+            if (!S_ISREG(fvi.pvip.vip_vi.vi_stat.vst_mode)) continue;
+            if (fvi.pvip.vip_vi.vi_stat.vst_nlink != 0) continue;
+            if (fvi.pvip.vip_vi.vi_stat.vst_size <= 0) continue;
+
+            uint64_t dev = (uint64_t)fvi.pvip.vip_vi.vi_stat.vst_dev;
+            uint64_t ino = (uint64_t)fvi.pvip.vip_vi.vi_stat.vst_ino;
+            bool dup = false;
+            for (int k = 0; k < seen_n; k++) {
+                if (seen_dev[k] == dev && seen_ino[k] == ino) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (seen_n < 64) {
+                seen_dev[seen_n] = dev;
+                seen_ino[seen_n] = ino;
+                seen_n++;
+            }
+            uint64_t b = (fvi.pvip.vip_vi.vi_stat.vst_blocks > 0)
+                             ? ((uint64_t)fvi.pvip.vip_vi.vi_stat.vst_blocks * 512ULL)
+                             : (uint64_t)fvi.pvip.vip_vi.vi_stat.vst_size;
+            total_bytes += b;
+            file_cnt++;
+        }
+
+        if (total_bytes < (1ULL * 1024ULL * 1024ULL) || file_cnt == 0) continue;
+
+        char nm[64] = "";
+        (void)proc_name((int)pid, nm, (uint32_t)sizeof(nm));
+        if (nm[0] == '\0') snprintf(nm, sizeof(nm), "pid-%d", (int)pid);
+
+        if (row_n < 32) {
+            rows[row_n].pid = (int32_t)pid;
+            snprintf(rows[row_n].name, sizeof(rows[row_n].name), "%s", nm);
+            rows[row_n].bytes = total_bytes;
+            rows[row_n].count = file_cnt;
+            row_n++;
+        } else {
+            int min_i = 0;
+            for (int i = 1; i < row_n; i++) {
+                if (rows[i].bytes < rows[min_i].bytes) min_i = i;
+            }
+            if (total_bytes > rows[min_i].bytes) {
+                rows[min_i].pid = (int32_t)pid;
+                snprintf(rows[min_i].name, sizeof(rows[min_i].name), "%s", nm);
+                rows[min_i].bytes = total_bytes;
+                rows[min_i].count = file_cnt;
+            }
+        }
+    }
+
+    free(fds);
+    free(pids);
+    if (row_n == 0) return 0;
+
+    qsort(rows, (size_t)row_n, sizeof(MacGhostRow), cmp_mac_ghost_row);
+    int limit = row_n < 8 ? row_n : 8;
+    for (int i = 0; i < limit; i++) {
+        if (!out_printf(&o, "%d\t", (int)rows[i].pid)) break;
+        if (!out_append_clean(&o, rows[i].name, 60)) break;
+        if (!out_printf(&o, "\t%llu\t%u\n", (unsigned long long)rows[i].bytes, rows[i].count)) break;
+    }
+    return out_finish(&o);
+}
+
 #else
 /* Unsupported OS stub */
 int64_t xray_sys_header(XraySystemHeader *hdr, uint8_t *meta_buf, size_t meta_cap) {
@@ -2931,6 +3689,8 @@ int64_t xray_sys_drives(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return
 int64_t xray_sys_sensors(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 int64_t xray_sys_vitals(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 int64_t xray_sys_ports(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+int64_t xray_sys_proc_detail(int32_t pid, uint8_t *buf, size_t cap) { (void)pid; (void)buf; (void)cap; return 0; }
+int64_t xray_sys_ghost_files(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 #endif
 
 /* ============================================================================
@@ -2950,24 +3710,25 @@ int64_t xray_sys_ports(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 
 #define XRAY_NODE_DELETED    (1u << 5)
 
 #define XRAY_SCAN_MAX_NODES    2000000u
-#define XRAY_SCAN_CACHE_SLOTS  8
+#define XRAY_SCAN_CACHE_SLOTS  2
 #define XRAY_SCAN_MAX_WORKERS  6
 #define XRAY_CACHE_MAGIC       0x5852415953434E31ULL /* "XRAYSCN1" */
-#define XRAY_CACHE_VERSION     1u
+#define XRAY_CACHE_VERSION     2u
 
-/* Compact directory-only tree node (~40 bytes). Direct files are read live per folder. */
+/* Compact directory-only tree node (40 bytes, zero padding). Direct files are read live per folder. */
 typedef struct {
+    uint64_t size_bytes;
     int32_t parent;
     int32_t first_child;
     int32_t next_sibling;
     uint32_t name_off;
-    uint16_t name_len;
-    uint16_t flags;
-    uint64_t size_bytes;
     uint32_t item_count;
     uint32_t unreadable_count;
-    uint64_t mtime_secs;
+    uint32_t mtime_secs;
+    uint16_t name_len;
+    uint16_t flags;
 } ScanNode;
+_Static_assert(sizeof(ScanNode) == 40, "ScanNode should stay 40 bytes");
 
 typedef struct {
     uint64_t magic;
@@ -3421,7 +4182,7 @@ static int32_t scan_alloc_node_locked(ScanCtx *ctx, int32_t parent, const char *
     nd->size_bytes = size_bytes;
     nd->item_count = 0;
     nd->unreadable_count = 0;
-    nd->mtime_secs = mtime_secs;
+    nd->mtime_secs = (mtime_secs > UINT32_MAX) ? UINT32_MAX : (uint32_t)mtime_secs;
 
     if (parent >= 0) {
         nd->next_sibling = ctx->nodes[parent].first_child;
@@ -3572,7 +4333,8 @@ static bool read_all_fd(int fd, void *buf, size_t len) {
     return true;
 }
 
-/* Persist a completed directory tree atomically to the user's private cache folder. */
+/* Persist a completed directory tree atomically to the user's private cache folder
+ * without allocating a second in-memory copy of the node/name arrays. */
 static void slot_save_cache(ScanCtx *ctx) {
     char cdir[PATH_MAX], cfile[PATH_MAX];
     if (!scan_cache_file_path(ctx->root_path, cdir, sizeof(cdir), cfile, sizeof(cfile))) return;
@@ -3582,50 +4344,33 @@ static void slot_save_cache(ScanCtx *ctx) {
     int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", cfile, (int)getpid());
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
 
-    pthread_mutex_lock(&ctx->mu);
-    if (ctx->state != XRAY_SCAN_DONE || ctx->node_len == 0 || ctx->name_len == 0) {
-        pthread_mutex_unlock(&ctx->mu);
-        return;
-    }
-    ScanCacheHeader hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = XRAY_CACHE_MAGIC;
-    hdr.version = XRAY_CACHE_VERSION;
-    hdr.root_len = (uint32_t)ctx->root_len;
-    hdr.completed_at = ctx->completed_at;
-    hdr.scanned_bytes = ctx->scanned_bytes;
-    hdr.scanned_items = ctx->scanned_items;
-    hdr.unreadable_dirs = ctx->unreadable_dirs;
-    hdr.node_len = ctx->node_len;
-    hdr.name_len = ctx->name_len;
+    int fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0) return;
 
-    size_t nodes_sz = ctx->node_len * sizeof(ScanNode);
-    ScanNode *nodes_copy = (ScanNode *)malloc(nodes_sz);
-    char *names_copy = (char *)malloc(ctx->name_len);
-    if (nodes_copy && names_copy) {
-        memcpy(nodes_copy, ctx->nodes, nodes_sz);
-        memcpy(names_copy, ctx->names, ctx->name_len);
+    bool ok = false;
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->state == XRAY_SCAN_DONE && ctx->node_len > 0 && ctx->name_len > 0) {
+        ScanCacheHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = XRAY_CACHE_MAGIC;
+        hdr.version = XRAY_CACHE_VERSION;
+        hdr.root_len = (uint32_t)ctx->root_len;
+        hdr.completed_at = ctx->completed_at;
+        hdr.scanned_bytes = ctx->scanned_bytes;
+        hdr.scanned_items = ctx->scanned_items;
+        hdr.unreadable_dirs = ctx->unreadable_dirs;
+        hdr.node_len = ctx->node_len;
+        hdr.name_len = ctx->name_len;
+
+        size_t nodes_sz = ctx->node_len * sizeof(ScanNode);
+        ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
+             write_all_fd(fd, ctx->root_path, hdr.root_len) &&
+             write_all_fd(fd, ctx->nodes, nodes_sz) &&
+             write_all_fd(fd, ctx->names, hdr.name_len);
     }
     pthread_mutex_unlock(&ctx->mu);
 
-    if (!nodes_copy || !names_copy) {
-        free(nodes_copy);
-        free(names_copy);
-        return;
-    }
-
-    int fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
-    bool ok = false;
-    if (fd >= 0) {
-        ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
-             write_all_fd(fd, ctx->root_path, hdr.root_len) &&
-             write_all_fd(fd, nodes_copy, nodes_sz) &&
-             write_all_fd(fd, names_copy, hdr.name_len);
-        close(fd);
-    }
-    free(nodes_copy);
-    free(names_copy);
-
+    close(fd);
     if (ok) {
         if (rename(tmp, cfile) != 0) unlink(tmp);
     } else {
@@ -3769,11 +4514,38 @@ static void *scan_worker_main(void *arg) {
                     time_t now = time(NULL);
                     ctx->completed_at = (now > 0) ? (uint64_t)now : 0ULL;
                     should_save_cache = !__atomic_load_n(&ctx->cancel, __ATOMIC_ACQUIRE);
+
+                    /* Release temporary scan scratch tables immediately once walking ends. */
+                    id_stack_free(&ctx->work);
+                    devino_set_free(&ctx->seen_dirs);
+                    pthread_mutex_lock(&ctx->dev_mu);
+                    devino_set_free(&ctx->seen_files);
+                    pthread_mutex_unlock(&ctx->dev_mu);
+
+                    /* Shrink nodes and names buffers to exact length to drop 2x doubling slack. */
+                    if (ctx->node_len > 0 && ctx->node_cap > ctx->node_len) {
+                        ScanNode *shrunk = (ScanNode *)realloc(ctx->nodes, ctx->node_len * sizeof(ScanNode));
+                        if (shrunk) {
+                            ctx->nodes = shrunk;
+                            ctx->node_cap = ctx->node_len;
+                        }
+                    }
+                    if (ctx->name_len > 0 && ctx->name_cap > ctx->name_len) {
+                        char *shrunk = (char *)realloc(ctx->names, ctx->name_len);
+                        if (shrunk) {
+                            ctx->names = shrunk;
+                            ctx->name_cap = ctx->name_len;
+                        }
+                    }
+
                     pthread_cond_broadcast(&ctx->work_cv);
                 }
                 pthread_mutex_unlock(&ctx->mu);
                 free(dir_batch);
-                if (should_save_cache) slot_save_cache(ctx);
+                if (should_save_cache) {
+                    slot_save_cache(ctx);
+                    xray_malloc_trim();
+                }
                 return NULL;
             }
             pthread_cond_wait(&ctx->work_cv, &ctx->mu);
@@ -3973,6 +4745,32 @@ void xray_sys_scan_cancel(void) {
     for (int i = 0; i < n; i++) {
         slot_destroy(to_free[i]);
     }
+    if (n > 0) xray_malloc_trim();
+}
+
+void xray_sys_scan_release_idle(void) {
+    ScanCtx *to_free[XRAY_SCAN_CACHE_SLOTS];
+    int n = 0;
+
+    pthread_mutex_lock(&g_cache_mu);
+    g_active_slot = NULL;
+    for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+        ScanCtx *ctx = g_slots[i];
+        if (!ctx) continue;
+        pthread_mutex_lock(&ctx->mu);
+        bool done = (ctx->state != XRAY_SCAN_RUNNING);
+        pthread_mutex_unlock(&ctx->mu);
+        if (done) {
+            to_free[n++] = ctx;
+            g_slots[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+
+    for (int i = 0; i < n; i++) {
+        slot_destroy(to_free[i]);
+    }
+    if (n > 0) xray_malloc_trim();
 }
 
 static int pick_worker_count(void) {
@@ -4301,6 +5099,278 @@ int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
     }
 
     free(snaps);
+    return out_finish(&o);
+}
+
+typedef struct {
+    const char *label;
+    const char *category;
+    uint64_t size_bytes;
+    uint32_t item_count;
+    bool needs_cargo_toml;
+    char full_path[PATH_MAX];
+} ReclaimCand;
+
+static int cmp_reclaim_cand(const void *a, const void *b) {
+    const ReclaimCand *ra = (const ReclaimCand *)a;
+    const ReclaimCand *rb = (const ReclaimCand *)b;
+    if (ra->size_bytes != rb->size_bytes) return (rb->size_bytes > ra->size_bytes) ? 1 : -1;
+    return strcmp(ra->full_path, rb->full_path);
+}
+
+static bool node_name_eq(const ScanCtx *ctx, int32_t nid, const char *lit) {
+    if (nid <= 0 || (size_t)nid >= ctx->node_len) return false;
+    const ScanNode *nd = &ctx->nodes[nid];
+    size_t lit_len = strlen(lit);
+    if (nd->name_len != lit_len) return false;
+    return memcmp(ctx->names + nd->name_off, lit, lit_len) == 0;
+}
+
+static bool scan_build_node_path_locked(const ScanCtx *ctx, int32_t nid, char *out, size_t cap) {
+    int32_t chain[128];
+    int depth = 0;
+    int32_t cur = nid;
+    while (cur > 0 && depth < 128) {
+        chain[depth++] = cur;
+        cur = ctx->nodes[cur].parent;
+    }
+    if (cur != 0) return false;
+    size_t pos = 0;
+    if (ctx->root_is_slash) {
+        if (cap < 2) return false;
+        out[0] = '\0';
+    } else {
+        if (ctx->root_len >= cap) return false;
+        memcpy(out, ctx->root_path, ctx->root_len);
+        pos = ctx->root_len;
+        out[pos] = '\0';
+    }
+    for (int i = depth - 1; i >= 0; i--) {
+        const ScanNode *nd = &ctx->nodes[chain[i]];
+        if (pos + 1 + nd->name_len >= cap) return false;
+        out[pos++] = '/';
+        memcpy(out + pos, ctx->names + nd->name_off, nd->name_len);
+        pos += nd->name_len;
+        out[pos] = '\0';
+    }
+    if (pos == 0) {
+        out[0] = '/';
+        out[1] = '\0';
+    }
+    return true;
+}
+
+static bool classify_reclaim_node(const ScanCtx *ctx, int32_t nid, uint64_t now_secs,
+                                  const char **label_out, const char **cat_out, bool *needs_cargo) {
+    const ScanNode *nd = &ctx->nodes[nid];
+    int32_t par = nd->parent;
+    int32_t gpar = (par > 0) ? ctx->nodes[par].parent : -1;
+    *needs_cargo = false;
+
+    if (node_name_eq(ctx, nid, "node_modules")) {
+        if (nd->mtime_secs > 0 && now_secs > (uint64_t)nd->mtime_secs + (30ULL * 86400ULL)) {
+            *label_out = "Stale node_modules";
+            *cat_out = "Dependencies";
+            return true;
+        }
+        return false;
+    }
+    if (node_name_eq(ctx, nid, "target")) {
+        *label_out = "Rust build artifacts";
+        *cat_out = "Build cache";
+        *needs_cargo = true;
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "DerivedData") && node_name_eq(ctx, par, "Xcode")) {
+        *label_out = "Xcode DerivedData";
+        *cat_out = "Build cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "Devices") && node_name_eq(ctx, par, "CoreSimulator")) {
+        *label_out = "iOS Simulators";
+        *cat_out = "Simulators";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "Homebrew") && node_name_eq(ctx, par, "Caches")) {
+        *label_out = "Homebrew cache";
+        *cat_out = "Package cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "Caches") && node_name_eq(ctx, par, "Library")) {
+        *label_out = "Library Caches";
+        *cat_out = "App caches";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, ".cache")) {
+        *label_out = "User app caches";
+        *cat_out = "App caches";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "_cacache") && node_name_eq(ctx, par, ".npm")) {
+        *label_out = "npm cache";
+        *cat_out = "Package cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, ".pnpm-store")) {
+        *label_out = "pnpm store";
+        *cat_out = "Package cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "cache") && node_name_eq(ctx, par, "registry") && node_name_eq(ctx, gpar, ".cargo")) {
+        *label_out = "Cargo registry cache";
+        *cat_out = "Package cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "caches") && node_name_eq(ctx, par, ".gradle")) {
+        *label_out = "Gradle caches";
+        *cat_out = "Build cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, ".Trash") ||
+        (node_name_eq(ctx, nid, "Trash") && node_name_eq(ctx, par, "share") && node_name_eq(ctx, gpar, ".local"))) {
+        *label_out = "Trash";
+        *cat_out = "Trash";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "pkg") && node_name_eq(ctx, par, "pacman") && node_name_eq(ctx, gpar, "cache")) {
+        *label_out = "Pacman package cache";
+        *cat_out = "System cache";
+        return true;
+    }
+    if (node_name_eq(ctx, nid, "archives") && node_name_eq(ctx, par, "apt") && node_name_eq(ctx, gpar, "cache")) {
+        *label_out = "APT package cache";
+        *cat_out = "System cache";
+        return true;
+    }
+    return false;
+}
+
+int64_t xray_sys_scan_reclaimable(const uint8_t *root_path, size_t root_len,
+                                  uint8_t *buf, size_t cap) {
+    char clean[PATH_MAX];
+    if (!copy_clean_path(root_path, root_len, clean, sizeof(clean))) return 0;
+
+    pthread_mutex_lock(&g_cache_mu);
+    ScanCtx *ctx = NULL;
+    if (g_active_slot && path_is_within(clean, g_active_slot->root_path)) {
+        ctx = g_active_slot;
+    } else {
+        for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+            if (g_slots[i] && path_is_within(clean, g_slots[i]->root_path)) {
+                ctx = g_slots[i];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    if (!ctx) return 0;
+
+    const uint64_t min_bytes = 256ULL * 1024ULL;
+    time_t now_t = time(NULL);
+    uint64_t now_secs = (now_t > 0) ? (uint64_t)now_t : 0ULL;
+
+    ReclaimCand *cands = (ReclaimCand *)malloc(48 * sizeof(ReclaimCand));
+    if (!cands) return -1;
+    size_t cand_n = 0;
+
+    IdStack stack = {0};
+    pthread_mutex_lock(&ctx->mu);
+    int32_t start_id = scan_find_node_locked(ctx, clean);
+    if (start_id >= 0 && ctx->node_len > 0) {
+        (void)id_stack_push(&stack, start_id);
+    }
+
+    while (stack.len > 0) {
+        int32_t nid = stack.items[--stack.len];
+        const ScanNode *nd = &ctx->nodes[nid];
+        if ((nd->flags & XRAY_NODE_DELETED) != 0) continue;
+        if (nid != start_id && nd->size_bytes < min_bytes) continue;
+
+        if (nid > 0 && nid != start_id) {
+            const char *lbl = NULL;
+            const char *cat = NULL;
+            bool needs_cargo = false;
+            if (classify_reclaim_node(ctx, nid, now_secs, &lbl, &cat, &needs_cargo)) {
+                char fp[PATH_MAX];
+                if (scan_build_node_path_locked(ctx, nid, fp, sizeof(fp))) {
+                    size_t dst_i = cand_n;
+                    if (cand_n < 48) {
+                        cand_n++;
+                    } else {
+                        size_t min_i = 0;
+                        for (size_t k = 1; k < cand_n; k++) {
+                            if (cands[k].size_bytes < cands[min_i].size_bytes) min_i = k;
+                        }
+                        if (nd->size_bytes > cands[min_i].size_bytes) dst_i = min_i;
+                        else dst_i = 48;
+                    }
+                    if (dst_i < 48) {
+                        cands[dst_i].label = lbl;
+                        cands[dst_i].category = cat;
+                        cands[dst_i].size_bytes = nd->size_bytes;
+                        cands[dst_i].item_count = nd->item_count;
+                        cands[dst_i].needs_cargo_toml = needs_cargo;
+                        snprintf(cands[dst_i].full_path, sizeof(cands[dst_i].full_path), "%s", fp);
+                    }
+                }
+                /* Do not descend into matched reclaimable directories to avoid double-counting. */
+                continue;
+            }
+        }
+
+        for (int32_t c = nd->first_child; c >= 0; c = ctx->nodes[c].next_sibling) {
+            if ((ctx->nodes[c].flags & XRAY_NODE_DELETED) == 0 && ctx->nodes[c].size_bytes >= min_bytes) {
+                if (!id_stack_push(&stack, c)) break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    id_stack_free(&stack);
+
+    /* Filter candidates outside the lock: confirm path exists & verify Cargo.toml for target/. */
+    size_t kept = 0;
+    for (size_t i = 0; i < cand_n; i++) {
+        struct stat st;
+        if (lstat(cands[i].full_path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (cands[i].needs_cargo_toml) {
+            char cargo_path[PATH_MAX];
+            size_t plen = strlen(cands[i].full_path);
+            /* Strip trailing "/target" and check for "<parent>/Cargo.toml". */
+            if (plen <= 7 || strcmp(cands[i].full_path + plen - 7, "/target") != 0) continue;
+            size_t par_len = plen - 7;
+            if (par_len + 12 >= sizeof(cargo_path)) continue;
+            memcpy(cargo_path, cands[i].full_path, par_len);
+            memcpy(cargo_path + par_len, "/Cargo.toml", 12);
+            struct stat cst;
+            if (lstat(cargo_path, &cst) != 0 || !S_ISREG(cst.st_mode)) continue;
+        }
+        if (kept != i) cands[kept] = cands[i];
+        kept++;
+    }
+    cand_n = kept;
+
+    if (cand_n == 0) {
+        free(cands);
+        return 0;
+    }
+
+    qsort(cands, cand_n, sizeof(ReclaimCand), cmp_reclaim_cand);
+    OutBuf o;
+    out_init(&o, buf, cap);
+    size_t limit = cand_n < 12 ? cand_n : 12;
+    for (size_t i = 0; i < limit; i++) {
+        if (!out_append_clean(&o, cands[i].label, 64)) break;
+        if (!out_append_mem(&o, "\t", 1)) break;
+        if (!out_append_clean(&o, cands[i].category, 32)) break;
+        if (!out_printf(&o, "\t%llu\t%u\t",
+                        (unsigned long long)cands[i].size_bytes,
+                        cands[i].item_count)) {
+            break;
+        }
+        if (!out_append_esc(&o, cands[i].full_path, strlen(cands[i].full_path))) break;
+        if (!out_append_mem(&o, "\n", 1)) break;
+    }
+    free(cands);
     return out_finish(&o);
 }
 
@@ -4892,15 +5962,119 @@ int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len) {
     return 0;
 }
 
+static size_t copy_clean_text(const uint8_t *src, size_t len, char *dst, size_t cap) {
+    if (!src || !dst || cap == 0) return 0;
+    size_t out = 0;
+    for (size_t i = 0; i < len && out + 1 < cap; i++) {
+        uint8_t c = src[i];
+        if (c == '\0') break;
+        if (c < 0x20 || c == 0x7f) {
+            dst[out++] = ' ';
+        } else {
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+int32_t xray_sys_notify(const uint8_t *title, size_t title_len,
+                        const uint8_t *body, size_t body_len) {
+    char tbuf[200];
+    char bbuf[400];
+    if (copy_clean_text(title, title_len, tbuf, sizeof(tbuf)) == 0) return EINVAL;
+    (void)copy_clean_text(body, body_len, bbuf, sizeof(bbuf));
+
+    pid_t pid = fork();
+    if (pid < 0) return errno ? errno : EAGAIN;
+    if (pid == 0) {
+        pid_t grand = fork();
+        if (grand == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+                (void)dup2(devnull, STDOUT_FILENO);
+                (void)dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+#if defined(__APPLE__)
+            char *script = (char *)"on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
+            char *argv[] = { (char *)"osascript", (char *)"-e", script, (char *)"--", tbuf, bbuf, NULL };
+            execvp("osascript", argv);
+#else
+            char *argv[] = { (char *)"notify-send", (char *)"--app-name=xray", (char *)"--urgency=critical", (char *)"--", tbuf, bbuf, NULL };
+            execvp("notify-send", argv);
+#endif
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int wstatus = 0;
+    (void)waitpid(pid, &wstatus, 0);
+    return 0;
+}
+
+int32_t xray_sys_open_url(const uint8_t *url, size_t url_len) {
+    if (!url || url_len < 17 || url_len >= 128) return EINVAL;
+    char ubuf[128];
+    for (size_t i = 0; i < url_len; i++) {
+        uint8_t c = url[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  c == ':' || c == '/' || c == '.' || c == '-' || c == '_';
+        if (!ok) return EINVAL;
+        ubuf[i] = (char)c;
+    }
+    ubuf[url_len] = '\0';
+
+    bool allowed = (strncmp(ubuf, "http://localhost:", 17) == 0) ||
+                   (strncmp(ubuf, "http://127.0.0.1:", 17) == 0) ||
+                   (strncmp(ubuf, "https://localhost:", 18) == 0) ||
+                   (strncmp(ubuf, "https://127.0.0.1:", 18) == 0);
+    if (!allowed) return EINVAL;
+
+    pid_t pid = fork();
+    if (pid < 0) return errno ? errno : EAGAIN;
+    if (pid == 0) {
+        pid_t grand = fork();
+        if (grand == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+                (void)dup2(devnull, STDOUT_FILENO);
+                (void)dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+#if defined(__APPLE__)
+            char *argv[] = { (char *)"open", ubuf, NULL };
+            execvp("open", argv);
+#else
+            char *argv[] = { (char *)"xdg-open", ubuf, NULL };
+            execvp("xdg-open", argv);
+#endif
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int wstatus = 0;
+    (void)waitpid(pid, &wstatus, 0);
+    return 0;
+}
+
 #else
 uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len, uint32_t force_rescan) {
     (void)root_path; (void)root_len; (void)force_rescan; return 0;
 }
 void xray_sys_scan_cancel(void) {}
+void xray_sys_scan_release_idle(void) {}
 int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
                            XrayScanStatus *status_out, uint8_t *buf, size_t cap) {
     (void)dir_path; (void)dir_len; (void)buf; (void)cap;
     if (status_out) memset(status_out, 0, sizeof(*status_out));
+    return 0;
+}
+int64_t xray_sys_scan_reclaimable(const uint8_t *root_path, size_t root_len,
+                                  uint8_t *buf, size_t cap) {
+    (void)root_path; (void)root_len; (void)buf; (void)cap;
     return 0;
 }
 int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
@@ -4911,5 +6085,12 @@ int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
 }
 int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len) {
     (void)path; (void)path_len; return EPERM;
+}
+int32_t xray_sys_notify(const uint8_t *title, size_t title_len,
+                        const uint8_t *body, size_t body_len) {
+    (void)title; (void)title_len; (void)body; (void)body_len; return EPERM;
+}
+int32_t xray_sys_open_url(const uint8_t *url, size_t url_len) {
+    (void)url; (void)url_len; return EPERM;
 }
 #endif

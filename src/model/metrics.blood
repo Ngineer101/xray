@@ -15,13 +15,12 @@ pub fn RingHistory.new(cap: u64 = HISTORY_CAP) -> RingHistory {
 
 pub fn RingHistory.push(mut h: RingHistory, val: f32) {
     if h.cap == 0 { return }
-    if h.values.len() >= h.cap {
-        let next = Vec.with_capacity<f32>(h.cap)
-        for i in 1..h.values.len() {
-            next.push(h.values[i])
+    let n = h.values.len()
+    if n >= h.cap {
+        for i in 1..n {
+            h.values[i - 1] = h.values[i]
         }
-        next.push(val)
-        h.values = move next
+        h.values[n - 1] = val
     } else {
         h.values.push(val)
     }
@@ -87,6 +86,10 @@ pub struct DriveView {
     /// Mean time a request took in the last interval; 0 when the drive was idle.
     pub latency_ms: f32 = 0.0
     pub temp_c_x10: u32 = 0
+    /// SSD flash endurance used (0 = unknown).
+    pub wear_pct: u32 = 0
+    /// True when the drive reported a SMART health warning.
+    pub smart_warn: bool = false
 }
 
 pub struct FanView {
@@ -274,6 +277,7 @@ pub struct Snapshot {
     pub disk_write_bps: u64 = 0
     pub disks: Vec<DiskView> = []
     pub drives: Vec<DriveView> = []
+    pub ghost_files: Vec<xray.sys.RawGhostFile> = []
 
     pub net_rx_bps: u64 = 0
     pub net_tx_bps: u64 = 0
@@ -286,6 +290,9 @@ pub struct Snapshot {
 
     pub gpus: Vec<GpuView> = []
     pub battery: BatteryView = BatteryView {}
+    /// Highest-load app while running on battery (empty when plugged in or idle).
+    pub battery_top_app: str = ""
+    pub battery_top_cpu: f32 = 0.0
     pub thermals: Vec<ThermalView> = []
     pub fans: Vec<FanView> = []
     pub powers: Vec<PowerView> = []
@@ -302,6 +309,32 @@ pub struct Snapshot {
     pub mem_unreadable_count: u64 = 0
     /// Used memory that no readable process accounts for: kernel, wired pages, unreadable processes.
     pub mem_unattributed_bytes: u64 = 0
+    /// Listening TCP ports joined with their owning process, exposed-first then port ascending.
+    pub listening_ports: Vec<PortView> = []
+}
+
+pub struct PortView {
+    pub key: str = ""
+    pub port: u32 = 0
+    pub scope: str = "l"
+    pub exposed: bool = false
+    pub pid: i32 = 0
+    pub proc_name: str = ""
+    pub user: str = ""
+    pub state: str = ""
+    pub rss_bytes: u64 = 0
+    pub cpu_pct: f32 = 0.0
+    pub mem_known: bool = true
+}
+
+/// True for ports commonly used by local HTTP servers & web dev tools.
+pub fn is_web_dev_port(port: u32) -> bool {
+    port == 80 || port == 443 || port == 1313 || port == 8443 || port == 8888 ||
+    (port >= 3000 && port <= 3099) ||
+    (port >= 4000 && port <= 4399) ||
+    (port >= 5000 && port <= 5199) ||
+    (port >= 8000 && port <= 8099) ||
+    (port >= 9000 && port <= 9090)
 }
 
 @derive(Copy, Eq)
@@ -374,6 +407,47 @@ priv struct PrevDrive {
     busy_ms: u64 = 0
 }
 
+@derive(Copy, Eq)
+pub enum SpikeMetric {
+    Cpu
+    Memory
+    Disk
+    Network
+}
+
+pub struct SpikeOffender {
+    pub name: str = ""
+    pub cpu_pct: f32 = 0.0
+    pub rss_bytes: u64 = 0
+    pub io_bps: u64 = 0
+}
+
+/// Compact per-tick snapshot of what caused a spike, kept in lockstep with the 60-point sparklines.
+pub struct SpikeSample {
+    pub ts_ns: u64 = 0
+    pub cpu_pct: f32 = 0.0
+    pub mem_used_bytes: u64 = 0
+    pub mem_pct: f32 = 0.0
+    pub disk_bps: u64 = 0
+    pub net_rx_bps: u64 = 0
+    pub net_tx_bps: u64 = 0
+    pub top_cpu: Vec<SpikeOffender> = []
+    pub top_mem: Vec<SpikeOffender> = []
+    pub top_disk: Vec<SpikeOffender> = []
+}
+
+/// Edge-triggered record of a notable finding that occurred during this session.
+pub struct SessionEvent {
+    pub ts_ns: u64 = 0
+    pub severity: Severity = .Info
+    pub key: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub focus_proc: str = ""
+}
+
+pub const MAX_SESSION_EVENTS: u64 = 40
+
 pub struct TelemetryEngine {
     pub has_prev: bool = false
     pub prev_ts_ns: u64 = 0
@@ -401,6 +475,9 @@ pub struct TelemetryEngine {
     pub net_rx_history: RingHistory = RingHistory {}
     pub net_tx_history: RingHistory = RingHistory {}
     pub gpu_history: RingHistory = RingHistory {}
+    pub spike_history: Vec<SpikeSample> = []
+    pub events: Vec<SessionEvent> = []
+    pub active_event_keys: Set<str> = Set.new()
 }
 
 pub fn TelemetryEngine.new() -> TelemetryEngine {
@@ -709,6 +786,8 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
             size_bytes: d.size_bytes
             has_busy: d.busy_ms > 0
             temp_c_x10: d.temp_c_x10
+            wear_pct: d.wear_pct
+            smart_warn: d.smart_warn
         }
         if eng.has_prev && dt_ns > 0 {
             if eng.prev_drives.get_view(d.name) is .Some(pd) {
@@ -1035,6 +1114,98 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
     eng.disk_trends = move next_disk_trends
     eng.hot_since_ns = move next_hot
 
+    // Attribute battery drain to the heaviest app while unplugged.
+    let battery_top_app = ""
+    let battery_top_cpu: f32 = 0.0
+    if battery.present && battery.state == 2 {
+        let app_cpu: Map<str, f32> = Map.new()
+        let app_score: Map<str, f32> = Map.new()
+        let app_names: Vec<str> = []
+        for i in 0..procs.len() {
+            let p = procs[i]
+            let io_bonus = ((p.io_read_bps + p.io_write_bps).to_f64() / 25_000_000.0).to_f32()
+            let sc = p.cpu_pct + io_bonus
+            if sc < 1.0 { continue }
+            if app_score.get_view(p.name) is .Some(prev_sc) {
+                let prev_c = app_cpu.get_view(p.name) ?? 0.0
+                app_score.insert(p.name.clone(), prev_sc + sc)
+                app_cpu.insert(p.name.clone(), prev_c + p.cpu_pct)
+            } else {
+                app_names.push(p.name.clone())
+                app_score.insert(p.name.clone(), sc)
+                app_cpu.insert(p.name.clone(), p.cpu_pct)
+            }
+        }
+        let best_sc: f32 = 15.0
+        for i in 0..app_names.len() {
+            let nm = app_names[i]
+            let sc = app_score.get_view(nm) ?? 0.0
+            if sc >= best_sc {
+                best_sc = sc
+                battery_top_app = nm.clone()
+                battery_top_cpu = app_cpu.get_view(nm) ?? 0.0
+            }
+        }
+    }
+
+    // Build first-class listening port rows joined with their owning process.
+    let proc_idx_by_pid: Map<i32, u64> = Map.new()
+    for i in 0..procs.len() {
+        proc_idx_by_pid.insert(procs[i].pid, i)
+    }
+    let port_idx_by_key: Map<str, u64> = Map.new()
+    let listening_ports: Vec<PortView> = []
+    for i in 0..raw.ports.len() {
+        let pt = raw.ports[i]
+        let key = "${pt.port}:${pt.pid}"
+        let exposed = pt.scope == "*" || pt.scope == "i"
+        if port_idx_by_key.get_view(key) is .Some(ei) {
+            if exposed && !listening_ports[ei].exposed {
+                listening_ports[ei].exposed = true
+                listening_ports[ei].scope = pt.scope.clone()
+            }
+            continue
+        }
+        let pname = "pid ${pt.pid}"
+        let puser = ""
+        let pstate = ""
+        let prss: u64 = 0
+        let pcpu: f32 = 0.0
+        let pmem_known = false
+        if proc_idx_by_pid.get_view(pt.pid) is .Some(pi) {
+            let p = procs[pi]
+            pname = p.name.clone()
+            puser = p.user.clone()
+            pstate = p.state.clone()
+            prss = p.rss_bytes
+            pcpu = p.cpu_pct
+            pmem_known = p.mem_known
+        }
+        port_idx_by_key.insert(key.clone(), listening_ports.len())
+        listening_ports.push(PortView {
+            key: move key
+            port: pt.port
+            scope: pt.scope.clone()
+            exposed
+            pid: pt.pid
+            proc_name: move pname
+            user: move puser
+            state: move pstate
+            rss_bytes: prss
+            cpu_pct: pcpu
+            mem_known: pmem_known
+        })
+    }
+    listening_ports.sort_by { a, b =>
+        if a.exposed != b.exposed {
+            if a.exposed { .Less } else { .Greater }
+        } else if a.port != b.port {
+            a.port.cmp(b.port)
+        } else {
+            a.pid.cmp(b.pid)
+        }
+    }
+
     let snap = Snapshot {
         hostname: raw.hostname.clone()
         cpu_brand: raw.cpu_brand.clone()
@@ -1088,6 +1259,7 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         disk_write_bps
         disks
         drives
+        ghost_files: raw.ghost_files.clone()
         net_rx_bps
         net_tx_bps
         net_rx_total: raw.header.net_rx_bytes
@@ -1098,6 +1270,8 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         net_dns: raw.vitals.net_dns.clone()
         gpus
         battery
+        battery_top_app
+        battery_top_cpu
         thermals
         fans
         powers
@@ -1118,10 +1292,135 @@ pub fn TelemetryEngine.ingest(mut eng: TelemetryEngine, raw: xray.sys.RawSample)
         is_root: raw.header.is_root != 0
         mem_unreadable_count
         mem_unattributed_bytes
+        listening_ports
     }
     let found = derive_insights(snap)
+
+    // Record compact per-tick top offenders for Spike Replay (lockstep with sparkline ring).
+    let spike = build_spike_sample(
+        raw.timestamp_ns,
+        cpu_total_pct,
+        snap.mem_used_bytes,
+        mem_pct,
+        disk_read_bps + disk_write_bps,
+        net_rx_bps,
+        net_tx_bps,
+        snap.procs,
+    )
+    if eng.spike_history.len() >= HISTORY_CAP {
+        let next: Vec<SpikeSample> = Vec.with_capacity<SpikeSample>(HISTORY_CAP)
+        for i in 1..eng.spike_history.len() {
+            next.push(eng.spike_history[i].clone())
+        }
+        next.push(move spike)
+        eng.spike_history = move next
+    } else {
+        eng.spike_history.push(move spike)
+    }
+
+    // Edge-trigger session timeline events whenever a new finding appears.
+    let next_keys: Set<str> = Set.new()
+    for i in 0..found.len() {
+        let it = found[i]
+        let _ = next_keys.insert(it.key.clone())
+        if !eng.active_event_keys.contains(it.key) {
+            if eng.events.len() >= MAX_SESSION_EVENTS {
+                let kept: Vec<SessionEvent> = Vec.with_capacity<SessionEvent>(MAX_SESSION_EVENTS)
+                for j in 1..eng.events.len() { kept.push(eng.events[j].clone()) }
+                eng.events = move kept
+            }
+            eng.events.push(SessionEvent {
+                ts_ns: raw.timestamp_ns
+                severity: it.severity
+                key: it.key.clone()
+                title: it.title.clone()
+                detail: it.detail.clone()
+                focus_proc: it.focus_proc.clone()
+            })
+        }
+    }
+    eng.active_event_keys = move next_keys
+
     snap.insights = move found
     snap
+}
+
+priv fn build_spike_sample(
+    ts_ns: u64,
+    cpu_pct: f32,
+    mem_used_bytes: u64,
+    mem_pct: f32,
+    disk_bps: u64,
+    net_rx_bps: u64,
+    net_tx_bps: u64,
+    procs: Vec<ProcItem>,
+) -> SpikeSample {
+    let idx: Map<str, u64> = Map.new()
+    let totals: Vec<SpikeOffender> = []
+    for i in 0..procs.len() {
+        let p = procs[i]
+        let io = p.io_read_bps + p.io_write_bps
+        if idx.get_view(p.name) is .Some(ix) {
+            totals[ix].cpu_pct += p.cpu_pct
+            totals[ix].rss_bytes += p.rss_bytes
+            totals[ix].io_bps += io
+        } else {
+            idx.insert(p.name.clone(), totals.len())
+            totals.push(SpikeOffender {
+                name: p.name.clone()
+                cpu_pct: p.cpu_pct
+                rss_bytes: p.rss_bytes
+                io_bps: io
+            })
+        }
+    }
+
+    let top_cpu: Vec<SpikeOffender> = []
+    let top_mem: Vec<SpikeOffender> = []
+    let top_disk: Vec<SpikeOffender> = []
+
+    // Pick top 3 per resource without full sorts.
+    let used_c: Vec<bool> = Vec.filled<bool>(totals.len(), false)
+    let used_m: Vec<bool> = Vec.filled<bool>(totals.len(), false)
+    let used_d: Vec<bool> = Vec.filled<bool>(totals.len(), false)
+    for _ in 0..3u64 {
+        let bc: u64 = 0
+        let fc = false
+        let bm: u64 = 0
+        let fm = false
+        let bd: u64 = 0
+        let fd = false
+        for i in 0..totals.len() {
+            if !used_c[i] && totals[i].cpu_pct >= 0.5 && (!fc || totals[i].cpu_pct > totals[bc].cpu_pct) {
+                bc = i
+                fc = true
+            }
+            if !used_m[i] && totals[i].rss_bytes > 0 && (!fm || totals[i].rss_bytes > totals[bm].rss_bytes) {
+                bm = i
+                fm = true
+            }
+            if !used_d[i] && totals[i].io_bps > 0 && (!fd || totals[i].io_bps > totals[bd].io_bps) {
+                bd = i
+                fd = true
+            }
+        }
+        if fc { used_c[bc] = true; top_cpu.push(totals[bc].clone()) }
+        if fm { used_m[bm] = true; top_mem.push(totals[bm].clone()) }
+        if fd { used_d[bd] = true; top_disk.push(totals[bd].clone()) }
+    }
+
+    SpikeSample {
+        ts_ns
+        cpu_pct
+        mem_used_bytes
+        mem_pct
+        disk_bps
+        net_rx_bps
+        net_tx_bps
+        top_cpu: move top_cpu
+        top_mem: move top_mem
+        top_disk: move top_disk
+    }
 }
 
 priv fn cmp_f32(a: f32, b: f32) -> Ordering {
@@ -1156,7 +1455,6 @@ priv fn proc_row(p: ProcItem, group_name: str, is_child: bool) -> DisplayRow {
         row_key: "p:${p.pid}"
         group_name: group_name.clone()
         name: p.name.clone()
-        subtitle: p.cmdline.clone()
         pid_label: "${p.pid}"
         user: p.user.clone()
         state: p.state.clone()
@@ -1193,6 +1491,7 @@ priv struct GroupAccum {
     total_rss: u64 = 0
     total_cpu: f32 = 0.0
     primary_pid: i32 = 0
+    primary_nice: i32 = 0
     pids: Vec<i32> = []
     children: Vec<ProcItem> = []
     any_mem_known: bool = false
@@ -1331,25 +1630,26 @@ pub fn build_display_rows(
         return rows
     }
 
-    // Group processes by executable name
+    // Group processes by executable name; only retain child copies for expanded groups.
     let idx_by_name: Map<str, u64> = Map.new()
     let groups: Vec<GroupAccum> = []
     for i in 0..procs.len() {
         let p = procs[i]
         if !matches_query(p, q_lower) { continue }
+        let keep_children = expanded_groups.contains(p.name)
         if idx_by_name.get_view(p.name) is .Some(gix) {
             groups[gix].total_rss += p.rss_bytes
             groups[gix].total_cpu += p.cpu_pct
             if p.state == "R" { groups[gix].state = "R" }
             groups[gix].pids.push(p.pid)
-            groups[gix].children.push(p.clone())
+            if keep_children { groups[gix].children.push(p.clone()) }
             if p.mem_known { groups[gix].any_mem_known = true }
             groups[gix].absorb(p)
         } else {
             let gix = groups.len()
             idx_by_name.insert(p.name.clone(), gix)
             let pids: Vec<i32> = [p.pid]
-            let kids: Vec<ProcItem> = [p.clone()]
+            let kids: Vec<ProcItem> = if keep_children { [p.clone()] } else { [] }
             groups.push(GroupAccum {
                 name: p.name.clone()
                 user: p.user.clone()
@@ -1357,6 +1657,7 @@ pub fn build_display_rows(
                 total_rss: p.rss_bytes
                 total_cpu: p.cpu_pct
                 primary_pid: p.pid
+                primary_nice: p.nice
                 pids: move pids
                 children: move kids
                 any_mem_known: p.mem_known
@@ -1377,13 +1678,6 @@ pub fn build_display_rows(
         let is_multi = count > 1
         let is_exp = is_multi && expanded_groups.contains(g.name)
         let pid_lbl = if is_multi { "${count} procs" } else { "${g.primary_pid}" }
-        let sub = if is_multi {
-            "${count} instances · lead PID ${g.primary_pid}"
-        } else if !g.children.is_empty() {
-            g.children[0].cmdline.clone()
-        } else {
-            ""
-        }
         if is_exp {
             let sorted_kids = g.children.clone()
             sorted_kids.sort_by { a, b => b.rss_bytes.cmp(a.rss_bytes) }
@@ -1393,7 +1687,6 @@ pub fn build_display_rows(
             row_key: if is_multi { "g:${g.name}" } else { "p:${g.primary_pid}" }
             group_name: g.name.clone()
             name: g.name.clone()
-            subtitle: sub
             pid_label: pid_lbl
             user: g.user.clone()
             state: g.state.clone()
@@ -1415,7 +1708,7 @@ pub fn build_display_rows(
             threads: g.threads
             age_secs: g.age_secs
             swap_bytes: g.swap_bytes
-            nice: if g.children.is_empty() { 0i32 } else { g.children[0].nice }
+            nice: g.primary_nice
             ports: sorted_ports(g.ports)
             ports_exposed: g.ports_exposed
             grow_bytes: g.grow_bytes

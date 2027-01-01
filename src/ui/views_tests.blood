@@ -119,11 +119,47 @@ priv layer FakeProbe: xray.sys.SystemProbe {
         if pid == 2005 { .PermissionDenied } else { .Ok }
     }
 
+    fn signal_pid(pid: i32, _kind: xray.sys.SignalKind) -> xray.sys.SignalOutcome {
+        if pid == 2005 { .PermissionDenied } else { .Ok }
+    }
+
+    fn proc_detail(pid: i32) -> xray.sys.ProcDetail {
+        xray.sys.ProcDetail {
+            pid
+            exe: "/Applications/Chrome"
+            cwd: "/Users/dev/project"
+            cmdline: "/Applications/Chrome --main --enable-features=WebGPU"
+            ancestors: "launchd -> zsh -> chrome"
+            open_fds: 48
+            conns: [
+                xray.sys.ProcConn { proto: "tcp", local: "127.0.0.1:51234", remote: "1.1.1.1:443", state: "ESTABLISHED" }
+                xray.sys.ProcConn { proto: "tcp", local: "0.0.0.0:3000", remote: "0.0.0.0:0", state: "LISTEN" }
+            ]
+            files: [
+                xray.sys.ProcOpenFile { size_bytes: 16 * 1024 * 1024, path: "/Users/dev/project/cache.db" }
+            ]
+        }
+    }
+
+    fn ghost_files() -> Vec<xray.sys.RawGhostFile> {
+        []
+    }
+
+    fn scan_reclaimable(_root_path: str) -> Vec<xray.sys.RawReclaimable> {
+        [
+            xray.sys.RawReclaimable { label: "Stale node_modules", category: "Dependencies", size_bytes: 120_000_000_000, item_count: 85_000, path: "/Users/dev/node_modules" }
+            xray.sys.RawReclaimable { label: "User app caches", category: "App caches", size_bytes: 90_000_000_000, item_count: 24_000, path: "/Users/dev/.cache" }
+            xray.sys.RawReclaimable { label: "Trash", category: "Trash", size_bytes: 5_000_000_000, item_count: 42, path: "/Users/dev/.Trash" }
+        ]
+    }
+
     fn scan_start(_root_path: str, _force_rescan: bool) -> u64 {
         1u64
     }
 
     fn scan_cancel() {}
+
+    fn scan_release_idle() {}
 
     fn scan_list(dir_path: str) -> xray.sys.RawScanPage {
         let base_st = xray.sys.RawScanStatus {
@@ -193,6 +229,14 @@ priv layer FakeProbe: xray.sys.SystemProbe {
     }
 
     fn fs_reveal(_path: str) -> xray.sys.SignalOutcome {
+        .Ok
+    }
+
+    fn notify(_title: str, _body: str) -> xray.sys.SignalOutcome {
+        .Ok
+    }
+
+    fn open_url(_url: str) -> xray.sys.SignalOutcome {
         .Ok
     }
 }
@@ -601,11 +645,11 @@ test "this machine's real readings flow through the engine and draw every screen
             assert m.apps + m.shared + m.kernel + m.wired + m.compressed + m.other + m.cache <= s.snap.mem_total_bytes
         }
 
-        let v = ui.View.new<Msg>(16384, 1140.0, 760.0)
+        let v = ui.View.new<Msg>(512, 1140.0, 760.0)
         v.begin()
         draw_app(s, mut v)
         v.finish_build()
-        assert v.decl.len() > 40
+        assert v.decl.len() > 40 && v.decl.len() < 512
         handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
         v.begin()
         draw_app(s, mut v)
@@ -617,5 +661,248 @@ test "this machine's real readings flow through the engine and draw every screen
         draw_app(s, mut v)
         v.finish_build()
         assert v.decl.len() > summary_nodes
+    }
+}
+
+test "virtualized lists stay under 512 nodes even with 500 processes and scroll cleanly" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let many: Vec<xray.model.DisplayRow> = []
+        for i in 0..500u64 {
+            many.push(xray.model.DisplayRow {
+                row_key: "p:${i + 1}"
+                group_name: "worker_${i}"
+                name: "worker_${i}"
+                pid_label: "${i + 1}"
+                rss_bytes: (500 - i) * 1024 * 1024
+                mem_known: true
+            })
+        }
+        s.rows = move many
+        let v = ui.View.new<Msg>(512, 1140.0, 760.0)
+        v.begin()
+        draw_app(s, mut v)
+        v.finish_build()
+        assert v.decl.len() < 420
+
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .ProcScroll { dy: 340.0 }, mut cmds)
+        assert s.proc_scroll_y >= 339.0
+        assert refresh_ms(s) == REFRESH_MS
+        handle_msg(mut s, .WindowChanged { focused: false, height: 760.0 }, mut cmds)
+        assert refresh_ms(s) == UNFOCUSED_REFRESH_MS
+    }
+}
+
+test "spike replay and session timeline capture top offenders and render cleanly" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.engine.spike_history.len() == 1
+        assert !s.engine.events.is_empty()
+
+        handle_msg(mut s, .PickSpike { metric: .Memory, idx: 0 }, mut cmds)
+        assert s.spike_pick is .Some(_)
+        let (head, detail, focus) = spike_summary(s, .Memory, 0)
+        assert head.contains("Memory") && detail.contains("chrome") && focus == "chrome"
+
+        handle_msg(mut s, .ToggleEvents, mut cmds)
+        assert s.show_events
+
+        let w = ui.Scene.open<Msg>(512, 1140.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        let found = ui.lint_layout(w, ui.LayoutLintConfig {})
+        assert found.is_empty()
+
+        // Escape clears spike replay first, then timeline.
+        handle_msg(mut s, .ClearSelection, mut cmds)
+        assert s.spike_pick is .None && s.show_events
+        handle_msg(mut s, .ClearSelection, mut cmds)
+        assert !s.show_events
+    }
+}
+
+test "process inspector opens cleanly, lays out without overlap, and sends safe signals" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SelectRow { row_key: "g:chrome" }, mut cmds)
+        handle_msg(mut s, .InspectSelected, mut cmds)
+        assert s.inspector is .Some(ins) && ins.detail.cwd == "/Users/dev/project" && ins.detail.conns.len() == 2
+
+        let w = ui.Scene.open<Msg>(512, 1140.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+
+        handle_msg(mut s, .SendSignalSelected { kind: .Stop }, mut cmds)
+        assert s.toast is .Some(t) && !t.is_error && t.message.contains("Paused")
+        handle_msg(mut s, .SendSignalSelected { kind: .Term }, mut cmds)
+        assert s.toast is .Some(t2) && !t2.is_error && t2.message.contains("SIGTERM")
+
+        handle_msg(mut s, .ClearSelection, mut cmds)
+        assert s.inspector is .None
+    }
+}
+
+test "smart disk cleanup renders reclaimable caches, proportion strip, and ghost file insight" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .OpenDiskCleanup { mount: "/" }, mut cmds)
+        assert s.disk_cleanup.reclaimable.len() == 3
+        assert s.disk_cleanup.reclaimable_bytes == 215_000_000_000
+
+        // Expand Safe to reclaim review panel and verify layout lint at both default & min size.
+        handle_msg(mut s, .DiskToggleReclaimable, mut cmds)
+        assert s.disk_cleanup.show_reclaimable
+        let w = ui.Scene.open<Msg>(512, 1140.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+
+        let wmin = ui.Scene.open<Msg>(512, 880.0, 580.0)
+        let _ = wmin.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(wmin, ui.LayoutLintConfig {}).is_empty()
+
+        // Requesting delete of a reclaimable Trash entry disables Move-to-Trash automatically.
+        handle_msg(mut s, .DiskRequestDeleteReclaimable { index: 2 }, mut cmds)
+        assert s.pending_delete is .Some(pd) && pd.trash_disabled
+        handle_msg(mut s, .DiskCancelDelete, mut cmds)
+
+        // Ghost deleted-but-open file >= 256 MiB produces an actionable insight.
+        let raw = xray.sys.SystemProbe.sample()
+        raw.ghost_files = [xray.sys.RawGhostFile { pid: 1001, name: "chrome", bytes: 512 * 1024 * 1024, count: 2 }]
+        let eng = xray.model.TelemetryEngine.new()
+        let snap = eng.ingest(raw)
+        let saw_ghost = for i in 0..snap.insights.len() {
+            if snap.insights[i].key == "ghost:1001" && snap.insights[i].focus_proc == "chrome" { break true }
+        } else {
+            false
+        }
+        assert saw_ghost
+    }
+}
+
+test "mini HUD lays out cleanly and critical alerts deduplicate per finding" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+
+        handle_msg(mut s, .ToggleHud, mut cmds)
+        assert s.hud_mode
+        assert refresh_ms(s) == REFRESH_MS
+        handle_msg(mut s, .WindowChanged { focused: false, height: 760.0 }, mut cmds)
+        assert refresh_ms(s) == REFRESH_MS
+
+        let wh = ui.Scene.open<Msg>(64, 430.0, 42.0)
+        let shell = ui.FakeShell {}
+        let _ = wh.step_with(s, mut shell, ui.OutlineText {}, draw_hud)
+        assert ui.lint_layout(wh, ui.LayoutLintConfig {}).is_empty()
+
+        let wh_min = ui.Scene.open<Msg>(64, 320.0, 38.0)
+        let _ = wh_min.step_with(s, mut shell, ui.OutlineText {}, draw_hud)
+        assert ui.lint_layout(wh_min, ui.LayoutLintConfig {}).is_empty()
+
+        // Critical insight triggers deduplicated notification key when alerts are enabled.
+        let crit_raw = xray.sys.SystemProbe.sample()
+        crit_raw.disks[0].used_bytes = 990_000_000_000
+        crit_raw.disks[0].avail_bytes = 10_000_000_000
+        s.snap = s.engine.ingest(crit_raw)
+        handle_msg(mut s, .ToggleAlerts, mut cmds)
+        assert s.alerts_enabled
+        assert s.notified_keys.contains("disk-crit:/")
+
+        // Disabling alerts clears notified keys.
+        handle_msg(mut s, .ToggleAlerts, mut cmds)
+        assert !s.alerts_enabled && s.notified_keys.is_empty()
+    }
+}
+
+test "first-class ports view lists exposed ports first, opens web ports, and frees port via confirm modal" {
+    provide { FakeProbe } {
+        let s = init_state()
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.snap.listening_ports.len() == 2
+        // Exposed port :3000 sorts before loopback :5432.
+        assert s.snap.listening_ports[0].port == 3000 && s.snap.listening_ports[0].exposed
+        assert s.snap.listening_ports[1].port == 5432 && !s.snap.listening_ports[1].exposed
+        assert xray.model.is_web_dev_port(3000) && !xray.model.is_web_dev_port(5432)
+
+        handle_msg(mut s, .TogglePortsMode, mut cmds)
+        assert s.ports_mode
+        handle_msg(mut s, .SelectPort { key: "3000:1001" }, mut cmds)
+        assert find_selected_port(s) is .Some(pv) && pv.port == 3000
+
+        // Layout lint at default and minimum window sizes.
+        let w = ui.Scene.open<Msg>(512, 1140.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+
+        let wmin = ui.Scene.open<Msg>(512, 880.0, 580.0)
+        let _ = wmin.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(wmin, ui.LayoutLintConfig {}).is_empty()
+
+        // Free port opens the kill confirmation modal for the owning PID.
+        handle_msg(mut s, .FreeSelectedPort, mut cmds)
+        assert s.pending_kill is .Some(pk) && pk.pids.len() == 1 && pk.pids[0] == 1001 && pk.name.contains(":3000")
+        handle_msg(mut s, .CancelKill, mut cmds)
+
+        // Open web dev port dispatches cleanly without error toast.
+        handle_msg(mut s, .OpenPortUrl { port: 3000 }, mut cmds)
+        assert s.toast is .None
+    }
+}
+
+test "battery drain attribution and SSD wear / SMART health surface calm insights and hardware readings" {
+    provide { FakeProbe } {
+        let eng = xray.model.TelemetryEngine.new()
+        let r0 = xray.sys.SystemProbe.sample()
+        r0.timestamp_ns = 1_000_000_000
+        let _ = eng.ingest(r0)
+
+        let r1 = xray.sys.SystemProbe.sample()
+        r1.timestamp_ns = 2_000_000_000
+        r1.header.battery_present = 1
+        r1.header.battery_state = 2
+        r1.header.battery_power_mw = 26_500
+        // chrome burns ~90% of a core over 1 second (clk_tck = 100 -> +90 ticks).
+        r1.procs[0].cpu_ticks = 490
+        r1.drives[0].wear_pct = 92
+        r1.drives[0].smart_warn = true
+
+        let snap = eng.ingest(r1)
+        assert snap.battery_top_app == "chrome"
+        assert snap.battery_top_cpu >= 80.0
+        assert snap.drives[0].wear_pct == 92 && snap.drives[0].smart_warn
+        assert drive_note(snap.drives[0]).contains("SMART warning")
+
+        let saw_drain = for i in 0..snap.insights.len() {
+            if snap.insights[i].key == "bat-drain:chrome" && snap.insights[i].focus_proc == "chrome" { break true }
+        } else {
+            false
+        }
+        let saw_smart = for i in 0..snap.insights.len() {
+            if snap.insights[i].key == "drive-smart:nvme0n1" && (snap.insights[i].severity is .Critical) { break true }
+        } else {
+            false
+        }
+        assert saw_drain && saw_smart
+
+        // Verify Hardware summary & All readings render cleanly with battery drain + SMART warning.
+        let s = init_state()
+        s.snap = move snap
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .SetTab { tab: .Hardware }, mut cmds)
+        let w = ui.Scene.open<Msg>(512, 1140.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+
+        handle_msg(mut s, .ToggleAllReadings, mut cmds)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_app)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
     }
 }

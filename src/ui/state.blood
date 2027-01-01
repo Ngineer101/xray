@@ -1,7 +1,10 @@
 namespace xray.ui
 
 pub const REFRESH_MS: i64 = 5000
+pub const UNFOCUSED_REFRESH_MS: i64 = 15000
 pub const DISK_SCAN_POLL_MS: i64 = 120
+pub const PROC_ROW_H: f32 = 34.0
+pub const DISK_ROW_H: f32 = 32.0
 
 @derive(Copy, Eq)
 pub enum ViewTab {
@@ -14,6 +17,18 @@ pub struct PendingKill {
     pub pids: Vec<i32> = []
     pub rss_bytes: u64 = 0
     pub user: str = ""
+}
+
+pub struct ProcessInspectorState {
+    pub row_key: str = ""
+    pub name: str = ""
+    pub lead_pid: i32 = 0
+    pub pids: Vec<i32> = []
+    pub user: str = ""
+    pub state: str = ""
+    pub rss_bytes: u64 = 0
+    pub cpu_pct: f32 = 0.0
+    pub detail: xray.sys.ProcDetail = xray.sys.ProcDetail {}
 }
 
 pub struct PendingDelete {
@@ -55,6 +70,10 @@ pub struct DiskCleanupState {
     pub sort_key: xray.model.DiskSortKey = .Size
     pub sort_desc: bool = true
     pub selected_path: Option<str> = .None
+    pub reclaimable: Vec<xray.sys.RawReclaimable> = []
+    pub reclaimable_bytes: u64 = 0
+    pub show_reclaimable: bool = false
+    pub reclaimable_loaded: bool = false
 }
 
 pub struct Toast {
@@ -65,6 +84,9 @@ pub struct Toast {
 
 pub enum Msg {
     Tick
+    WindowChanged { focused: bool, height: f32 }
+    ProcScroll { dy: f32 }
+    DiskScroll { dy: f32 }
     SetTab { tab: ViewTab }
     SetQuery { text: str }
     ClearQuery
@@ -77,6 +99,13 @@ pub enum Msg {
     RequestKill
     ConfirmKill
     CancelKill
+    /// Send a non-destructive signal (SIGTERM, SIGSTOP, SIGCONT) to the selected process/group.
+    SendSignalSelected { kind: xray.sys.SignalKind }
+    /// Open or refresh the on-demand process inspector for the selected process/group.
+    InspectSelected
+    CloseInspector
+    /// Reveal an arbitrary filesystem path in Finder / file manager.
+    RevealPath { path: str }
     DismissToast
     ToggleSystemDisks
     ToggleIdleNets
@@ -88,6 +117,21 @@ pub enum Msg {
     ToggleAllInsights
     /// Jump to an app in the process list.
     FocusProcess { name: str }
+    /// Inspect a historical sample on an Overview sparkline.
+    PickSpike { metric: xray.model.SpikeMetric, idx: u64 }
+    ClearSpike
+    /// Show or hide the session event timeline.
+    ToggleEvents
+    /// Switch between full window and compact floating HUD strip.
+    ToggleHud
+    /// Enable or disable OS desktop notifications for critical health findings.
+    ToggleAlerts
+    /// Switch the Overview table between Processes and Listening Ports.
+    TogglePortsMode
+    SelectPort { key: str }
+    OpenPortUrl { port: u32 }
+    InspectSelectedPort
+    FreeSelectedPort
     /// Drill down into a mounted disk's storage usage.
     OpenDiskCleanup { mount: str }
     CloseDiskCleanup
@@ -99,6 +143,8 @@ pub enum Msg {
     DiskSetQuery { text: str }
     DiskClearQuery
     DiskToggleHidden
+    DiskToggleReclaimable
+    DiskRequestDeleteReclaimable { index: u64 }
     DiskSetSort { key: xray.model.DiskSortKey }
     DiskRevealSelected
     DiskRequestDelete
@@ -119,6 +165,7 @@ pub struct AppState {
     pub expanded_groups: Set<str> = Set.new()
     pub selected_key: Option<str> = .None
     pub pending_kill: Option<PendingKill> = .None
+    pub inspector: Option<ProcessInspectorState> = .None
     pub pending_delete: Option<PendingDelete> = .None
     pub disk_cleanup: DiskCleanupState = DiskCleanupState {}
     pub toast: Option<Toast> = .None
@@ -127,6 +174,68 @@ pub struct AppState {
     pub show_all_readings: bool = false
     pub dismissed: Set<str> = Set.new()
     pub show_all_insights: bool = false
+    pub window_focused: bool = true
+    pub window_h: f32 = 760.0
+    pub proc_scroll_y: f32 = 0.0
+    pub disk_scroll_y: f32 = 0.0
+    pub spike_pick: Option<(xray.model.SpikeMetric, u64)> = .None
+    pub show_events: bool = false
+    pub tick_count: u64 = 0
+    pub cached_ghost_files: Vec<xray.sys.RawGhostFile> = []
+    pub hud_mode: bool = false
+    pub alerts_enabled: bool = false
+    pub notified_keys: Set<str> = Set.new()
+    pub ports_mode: bool = false
+    pub selected_port_key: Option<str> = .None
+}
+
+pub fn refresh_ms(s: AppState) -> i64 {
+    if s.window_focused || s.hud_mode || disk_scan_active(s) { REFRESH_MS } else { UNFOCUSED_REFRESH_MS }
+}
+
+pub fn est_proc_view_h(s: AppState, window_h: f32) -> f32 {
+    let overhead: f32 = 392.0
+    let extra: f32 = if !visible_insights(s).is_empty() { 46.0 } else { 0.0 }
+    let spike_h: f32 = if s.spike_pick is .Some(_) { 44.0 } else { 0.0 }
+    let events_h: f32 = if s.show_events && !s.engine.events.is_empty() { 130.0 } else { 0.0 }
+    let toast_h: f32 = if s.toast is .Some(_) { 48.0 } else { 0.0 }
+    let h = window_h - overhead - extra - spike_h - events_h - toast_h
+    if h < 120.0 { 120.0 } else { h }
+}
+
+pub fn est_disk_view_h(s: AppState, window_h: f32) -> f32 {
+    let overhead: f32 = 340.0
+    let strip_h: f32 = if !s.disk_cleanup.rows.is_empty() && s.disk_cleanup.dir_bytes > 0 { 42.0 } else { 0.0 }
+    let rec_h: f32 = if !s.disk_cleanup.reclaimable.is_empty() && !s.disk_cleanup.disk_readonly {
+        if s.disk_cleanup.show_reclaimable { 188.0 } else { 36.0 }
+    } else {
+        0.0
+    }
+    let toast_h: f32 = if s.toast is .Some(_) { 48.0 } else { 0.0 }
+    let h = window_h - overhead - strip_h - rec_h - toast_h
+    if h < 120.0 { 120.0 } else { h }
+}
+
+pub fn clamp_scroll(y: f32, row_count: u64, row_h: f32, view_h: f32) -> f32 {
+    let total = row_count.to_f32() * row_h
+    let most = if total > view_h { total - view_h } else { 0.0 }
+    if y < 0.0 { 0.0 } else if y > most { most } else { y }
+}
+
+/// Computes the visible window (`ui.ListAt`) for a fixed-height virtualized table.
+pub fn build_list_window(scroll_y: f32, row_count: u64, row_h: f32, view_h: f32) -> ui.ListAt {
+    if row_count == 0 || row_h <= 0.0 {
+        return ui.ListAt { first: 0, end: 0, anchor: 0, top: 0.0, sticky: .None, count: 0 }
+    }
+    let y = clamp_scroll(scroll_y, row_count, row_h, view_h)
+    let anchor = (y / row_h).floor().to_u64()
+    let clamped_anchor = if anchor >= row_count { row_count - 1 } else { anchor }
+    let top = -(y - clamped_anchor.to_f32() * row_h)
+    let vis_rows = (view_h / row_h).ceil().to_u64() + 3
+    let first = if clamped_anchor > 2 { clamped_anchor - 2 } else { 0 }
+    let raw_end = clamped_anchor + vis_rows + 2
+    let end = if raw_end > row_count { row_count } else { raw_end }
+    ui.ListAt { first, end, anchor: clamped_anchor, top, sticky: .None, count: row_count }
 }
 
 pub fn rebuild_rows(mut s: AppState) {
@@ -154,13 +263,60 @@ pub fn rebuild_rows(mut s: AppState) {
         }
         if !found { s.selected_key = .None }
     }
+    s.proc_scroll_y = clamp_scroll(s.proc_scroll_y, s.rows.len(), PROC_ROW_H, est_proc_view_h(s, s.window_h))
 }
 
 pub fn sample_now(mut s: AppState) needs { xray.sys.SystemProbe } {
+    let was_full = s.engine.spike_history.len() >= xray.model.HISTORY_CAP
+    if s.tick_count % 6 == 0 {
+        s.cached_ghost_files = xray.sys.SystemProbe.ghost_files()
+    }
+    s.tick_count += 1
     let raw = xray.sys.SystemProbe.sample()
+    if raw.ghost_files.is_empty() && !s.cached_ghost_files.is_empty() {
+        raw.ghost_files = s.cached_ghost_files.clone()
+    }
     s.snap = s.engine.ingest(raw)
+    if was_full {
+        if s.spike_pick is .Some((m, idx)) {
+            if idx == 0 {
+                s.spike_pick = .None
+            } else {
+                s.spike_pick = .Some((m, idx - 1))
+            }
+        }
+    }
     prune_dismissed(mut s)
+    dispatch_critical_alerts(mut s)
     rebuild_rows(mut s)
+}
+
+priv fn dispatch_critical_alerts(mut s: AppState) needs { xray.sys.SystemProbe } {
+    // Prune resolved critical alerts so a recurring problem notifies again.
+    let active: Set<str> = Set.new()
+    for i in 0..s.snap.insights.len() {
+        if s.snap.insights[i].severity is .Critical {
+            let _ = active.insert(s.snap.insights[i].key.clone())
+        }
+    }
+    if !s.notified_keys.is_empty() {
+        let kept: Set<str> = Set.new()
+        for i in 0..s.snap.insights.len() {
+            let k = s.snap.insights[i].key
+            if s.notified_keys.contains(k) && active.contains(k) {
+                let _ = kept.insert(k.clone())
+            }
+        }
+        s.notified_keys = move kept
+    }
+    if !s.alerts_enabled { return }
+    for i in 0..s.snap.insights.len() {
+        let it = s.snap.insights[i]
+        if !(it.severity is .Critical) { continue }
+        if s.notified_keys.contains(it.key) { continue }
+        let _ = xray.sys.SystemProbe.notify("xray — ${it.title}", first_sentence(it.detail))
+        let _ = s.notified_keys.insert(it.key.clone())
+    }
 }
 
 pub fn init_state() -> AppState needs { xray.sys.SystemProbe } {
@@ -199,6 +355,36 @@ pub fn find_selected_row(s: AppState) -> Option<xray.model.DisplayRow> {
         for i in 0..s.rows.len() {
             if s.rows[i].row_key == sel {
                 return .Some(s.rows[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn filtered_ports(s: AppState) -> Vec<xray.model.PortView> {
+    let q = std.text.ascii_lower_str(s.query.trim())
+    let out: Vec<xray.model.PortView> = []
+    for i in 0..s.snap.listening_ports.len() {
+        let p = s.snap.listening_ports[i]
+        if !q.is_empty() {
+            let p_str = ":${p.port}"
+            let pid_str = "${p.pid}"
+            let name_low = std.text.ascii_lower_str(p.proc_name)
+            let reach = if p.exposed { "network" } else { "local" }
+            if !p_str.contains(q) && !pid_str.contains(q) && !name_low.contains(q) && !reach.contains(q) {
+                continue
+            }
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+pub fn find_selected_port(s: AppState) -> Option<xray.model.PortView> {
+    if s.selected_port_key is .Some(sk) {
+        for i in 0..s.snap.listening_ports.len() {
+            if s.snap.listening_ports[i].key == sk {
+                return .Some(s.snap.listening_ports[i].clone())
             }
         }
     }
@@ -254,6 +440,7 @@ pub fn rebuild_disk_rows(mut s: AppState) {
         }
         if !found { s.disk_cleanup.selected_path = .None }
     }
+    s.disk_scroll_y = clamp_scroll(s.disk_scroll_y, s.disk_cleanup.rows.len(), DISK_ROW_H, est_disk_view_h(s, s.window_h))
 }
 
 priv fn refresh_disk_listing(mut s: AppState) needs { xray.sys.SystemProbe } {
@@ -268,16 +455,27 @@ priv fn refresh_disk_listing(mut s: AppState) needs { xray.sys.SystemProbe } {
     s.disk_cleanup.dir_unreadable = page.status.dir_unreadable
     s.disk_cleanup.scan_age_secs = page.status.scan_age_secs
     s.disk_cleanup.raw_entries = move page.entries
+    if s.disk_cleanup.scan_state == xray.sys.SCAN_DONE && !s.disk_cleanup.reclaimable_loaded && !s.disk_cleanup.disk_readonly {
+        let recs = xray.sys.SystemProbe.scan_reclaimable(s.disk_cleanup.disk_mount)
+        let tot: u64 = 0
+        for i in 0..recs.len() { tot += recs[i].size_bytes }
+        s.disk_cleanup.reclaimable = move recs
+        s.disk_cleanup.reclaimable_bytes = tot
+        s.disk_cleanup.reclaimable_loaded = true
+    }
     rebuild_disk_rows(mut s)
 }
 
-priv fn close_disk_cleanup(mut s: AppState) {
-    // Keep any running or completed scan cached in the background so returning is instant.
+priv fn close_disk_cleanup(mut s: AppState) needs { xray.sys.SystemProbe } {
+    // Release completed in-memory scan trees back to the OS; the persistent disk cache makes
+    // reopening nearly instant while running background scans keep finishing until done.
+    xray.sys.SystemProbe.scan_release_idle()
     let back_tab = s.disk_cleanup.return_tab
     s.disk_cleanup = DiskCleanupState {
         return_tab: back_tab
         show_hidden: s.disk_cleanup.show_hidden
     }
+    s.disk_scroll_y = 0.0
     s.pending_delete = .None
 }
 
@@ -299,6 +497,7 @@ priv fn open_disk_cleanup(mut s: AppState, mount: str) needs { xray.sys.SystemPr
     let sid = xray.sys.SystemProbe.scan_start(mount, false)
     s.pending_delete = .None
     s.pending_kill = .None
+    s.disk_scroll_y = 0.0
     s.disk_cleanup = DiskCleanupState {
         active: true
         return_tab
@@ -328,6 +527,7 @@ priv fn execute_pending_delete(mut s: AppState, move pd: PendingDelete, permanen
     match res {
         .Ok => {
             s.disk_cleanup.selected_path = .None
+            s.disk_cleanup.reclaimable_loaded = false
             refresh_disk_listing(mut s)
             sample_now(mut s)
             let msg = if permanent {
@@ -417,6 +617,73 @@ priv fn execute_pending_delete(mut s: AppState, move pd: PendingDelete, permanen
     }
 }
 
+priv fn execute_signal_selected(mut s: AppState, row: xray.model.DisplayRow, kind: xray.sys.SignalKind) needs { xray.sys.SystemProbe } {
+    let ok_count: u64 = 0
+    let denied_count: u64 = 0
+    let gone_count: u64 = 0
+    let fail_count: u64 = 0
+    for i in 0..row.target_pids.len() {
+        let res = xray.sys.SystemProbe.signal_pid(row.target_pids[i], kind)
+        match res {
+            .Ok => ok_count += 1
+            .PermissionDenied => denied_count += 1
+            .NotFound => gone_count += 1
+            .InvalidTarget | .Failed { .. } => fail_count += 1
+        }
+    }
+    let verb = match kind {
+        .Term => "Sent quit (SIGTERM) to"
+        .Stop => "Paused"
+        .Cont => "Resumed"
+        .Kill => "Killed"
+    }
+    if ok_count > 0 && denied_count == 0 && fail_count == 0 {
+        let noun = if ok_count == 1 { "process" } else { "processes" }
+        s.toast = .Some(Toast {
+            message: "${verb} ${row.name} (${ok_count} ${noun})"
+            is_error: false
+            ttl: 5
+        })
+    } else if denied_count > 0 {
+        s.toast = .Some(Toast {
+            message: "Permission denied for ${row.name} (${denied_count} protected)"
+            is_error: true
+            ttl: 6
+        })
+    } else if gone_count > 0 && ok_count == 0 {
+        s.toast = .Some(Toast {
+            message: "${row.name} had already exited"
+            is_error: false
+            ttl: 4
+        })
+    } else {
+        s.toast = .Some(Toast {
+            message: "Could not signal ${row.name} (protected or invalid PID)"
+            is_error: true
+            ttl: 5
+        })
+    }
+    sample_now(mut s)
+    if s.inspector is .Some(ins) {
+        if find_selected_row(s) is .Some(cur) && cur.row_key == ins.row_key && !cur.target_pids.is_empty() {
+            let lead = cur.target_pids[0]
+            s.inspector = .Some(ProcessInspectorState {
+                row_key: cur.row_key
+                name: cur.name
+                lead_pid: lead
+                pids: cur.target_pids
+                user: cur.user
+                state: cur.state
+                rss_bytes: cur.rss_bytes
+                cpu_pct: cur.cpu_pct
+                detail: xray.sys.SystemProbe.proc_detail(lead)
+            })
+        } else {
+            s.inspector = .None
+        }
+    }
+}
+
 priv fn execute_pending_kill(mut s: AppState, pk: PendingKill) needs { xray.sys.SystemProbe } {
     let ok_count: u64 = 0
     let denied_count: u64 = 0
@@ -469,7 +736,25 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     s.toast = .Some(Toast { message: move t.message, is_error: t.is_error, ttl: t.ttl - 1 })
                 }
             }
+            if !s.disk_cleanup.active {
+                xray.sys.SystemProbe.scan_release_idle()
+            }
             sample_now(mut s)
+        }
+        .WindowChanged { focused, height } => {
+            s.window_focused = focused
+            if height > 100.0 {
+                s.window_h = height
+                s.proc_scroll_y = clamp_scroll(s.proc_scroll_y, s.rows.len(), PROC_ROW_H, est_proc_view_h(s, height))
+                s.disk_scroll_y = clamp_scroll(s.disk_scroll_y, s.disk_cleanup.rows.len(), DISK_ROW_H, est_disk_view_h(s, height))
+            }
+        }
+        .ProcScroll { dy } => {
+            let n = if s.ports_mode { filtered_ports(s).len() } else { s.rows.len() }
+            s.proc_scroll_y = clamp_scroll(s.proc_scroll_y + dy, n, PROC_ROW_H, est_proc_view_h(s, s.window_h))
+        }
+        .DiskScroll { dy } => {
+            s.disk_scroll_y = clamp_scroll(s.disk_scroll_y + dy, s.disk_cleanup.rows.len(), DISK_ROW_H, est_disk_view_h(s, s.window_h))
         }
         .SetTab { tab } => {
             if s.disk_cleanup.active {
@@ -479,18 +764,22 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .SetQuery { text } => {
             s.query = move text
+            s.proc_scroll_y = 0.0
             rebuild_rows(mut s)
         }
         .ClearQuery => {
             s.query = ""
+            s.proc_scroll_y = 0.0
             rebuild_rows(mut s)
         }
         .ToggleGrouped => {
             s.grouped = !s.grouped
+            s.proc_scroll_y = 0.0
             rebuild_rows(mut s)
         }
         .ToggleHighRam => {
             s.high_ram_only = !s.high_ram_only
+            s.proc_scroll_y = 0.0
             rebuild_rows(mut s)
         }
         .SetSort { key } => {
@@ -503,6 +792,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     .Memory | .Cpu | .Disk => true
                 }
             }
+            s.proc_scroll_y = 0.0
             rebuild_rows(mut s)
         }
         .SelectRow { row_key } => {
@@ -525,6 +815,8 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                 s.pending_delete = .None
             } else if s.pending_kill is .Some(_) {
                 s.pending_kill = .None
+            } else if s.inspector is .Some(_) {
+                s.inspector = .None
             } else if s.disk_cleanup.active {
                 if s.disk_cleanup.selected_path is .Some(_) {
                     s.disk_cleanup.selected_path = .None
@@ -538,6 +830,17 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     close_disk_cleanup(mut s)
                     s.tab = back
                 }
+            } else if s.spike_pick is .Some(_) {
+                s.spike_pick = .None
+            } else if s.show_events {
+                s.show_events = false
+            } else if s.ports_mode {
+                if s.selected_port_key is .Some(_) {
+                    s.selected_port_key = .None
+                } else {
+                    s.ports_mode = false
+                    s.proc_scroll_y = 0.0
+                }
             } else {
                 s.selected_key = .None
             }
@@ -545,6 +848,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         .RequestKill => {
             if find_selected_row(s) is .Some(row) {
                 if !row.is_synthetic && !row.target_pids.is_empty() {
+                    s.inspector = .None
                     s.pending_kill = .Some(PendingKill {
                         name: row.name
                         pids: row.target_pids
@@ -561,6 +865,44 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .CancelKill => {
             s.pending_kill = .None
+        }
+        .SendSignalSelected { kind } => {
+            if find_selected_row(s) is .Some(row) {
+                if !row.is_synthetic && !row.target_pids.is_empty() {
+                    execute_signal_selected(mut s, row, kind)
+                }
+            }
+        }
+        .InspectSelected => {
+            if find_selected_row(s) is .Some(row) {
+                if !row.is_synthetic && !row.target_pids.is_empty() {
+                    let lead = row.target_pids[0]
+                    s.inspector = .Some(ProcessInspectorState {
+                        row_key: row.row_key
+                        name: row.name
+                        lead_pid: lead
+                        pids: row.target_pids
+                        user: row.user
+                        state: row.state
+                        rss_bytes: row.rss_bytes
+                        cpu_pct: row.cpu_pct
+                        detail: xray.sys.SystemProbe.proc_detail(lead)
+                    })
+                }
+            }
+        }
+        .CloseInspector => {
+            s.inspector = .None
+        }
+        .RevealPath { path } => {
+            let res = xray.sys.SystemProbe.fs_reveal(path)
+            if !(res is .Ok) {
+                s.toast = .Some(Toast {
+                    message: "Could not reveal path in the file manager"
+                    is_error: true
+                    ttl: 4
+                })
+            }
         }
         .DismissToast => {
             s.toast = .None
@@ -586,16 +928,108 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                 close_disk_cleanup(mut s)
             }
             s.tab = .Overview
+            s.ports_mode = false
+            s.selected_port_key = .None
             s.high_ram_only = false
             s.grouped = true
             s.selected_key = .None
             s.query = name.clone()
+            s.proc_scroll_y = 0.0
             rebuild_rows(mut s)
             for i in 0..s.rows.len() {
                 if s.rows[i].name == name && !s.rows[i].is_child {
                     s.selected_key = .Some(s.rows[i].row_key.clone())
                     break
                 }
+            }
+        }
+        .PickSpike { metric, idx } => {
+            let n = s.engine.spike_history.len()
+            if n == 0 {
+                s.spike_pick = .None
+            } else {
+                let clamped = if idx >= n { n - 1 } else { idx }
+                s.spike_pick = .Some((metric, clamped))
+            }
+        }
+        .ClearSpike => {
+            s.spike_pick = .None
+        }
+        .ToggleEvents => {
+            s.show_events = !s.show_events
+        }
+        .ToggleHud => {
+            s.hud_mode = !s.hud_mode
+        }
+        .ToggleAlerts => {
+            s.alerts_enabled = !s.alerts_enabled
+            if s.alerts_enabled {
+                s.toast = .Some(Toast {
+                    message: "Critical desktop alerts enabled"
+                    is_error: false
+                    ttl: 4
+                })
+                dispatch_critical_alerts(mut s)
+            } else {
+                s.notified_keys.clear()
+                s.toast = .Some(Toast {
+                    message: "Critical desktop alerts muted"
+                    is_error: false
+                    ttl: 4
+                })
+            }
+        }
+        .TogglePortsMode => {
+            s.ports_mode = !s.ports_mode
+            s.selected_port_key = .None
+            s.proc_scroll_y = 0.0
+        }
+        .SelectPort { key } => {
+            if s.selected_port_key is .Some(cur) && cur == key {
+                s.selected_port_key = .None
+            } else {
+                s.selected_port_key = .Some(move key)
+            }
+        }
+        .OpenPortUrl { port } => {
+            let url = if port == 443 || port == 8443 {
+                "https://localhost:${port}"
+            } else {
+                "http://localhost:${port}"
+            }
+            let res = xray.sys.SystemProbe.open_url(url)
+            if !(res is .Ok) {
+                s.toast = .Some(Toast {
+                    message: "Could not open ${url} in browser"
+                    is_error: true
+                    ttl: 4
+                })
+            }
+        }
+        .InspectSelectedPort => {
+            if find_selected_port(s) is .Some(pv) {
+                s.inspector = .Some(ProcessInspectorState {
+                    row_key: "p:${pv.pid}"
+                    name: pv.proc_name.clone()
+                    lead_pid: pv.pid
+                    pids: [pv.pid]
+                    user: pv.user.clone()
+                    state: pv.state.clone()
+                    rss_bytes: pv.rss_bytes
+                    cpu_pct: pv.cpu_pct
+                    detail: xray.sys.SystemProbe.proc_detail(pv.pid)
+                })
+            }
+        }
+        .FreeSelectedPort => {
+            if find_selected_port(s) is .Some(pv) {
+                s.inspector = .None
+                s.pending_kill = .Some(PendingKill {
+                    name: "${pv.proc_name} (:${pv.port})"
+                    pids: [pv.pid]
+                    rss_bytes: pv.rss_bytes
+                    user: pv.user.clone()
+                })
             }
         }
         .OpenDiskCleanup { mount } => {
@@ -619,6 +1053,9 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                 s.disk_cleanup.scan_state = if sid > 0 { xray.sys.SCAN_RUNNING } else { xray.sys.SCAN_ERROR }
                 s.disk_cleanup.current_path = move keep_path
                 s.disk_cleanup.selected_path = .None
+                s.disk_cleanup.reclaimable_loaded = false
+                s.disk_cleanup.reclaimable = []
+                s.disk_cleanup.reclaimable_bytes = 0
                 refresh_disk_listing(mut s)
             }
         }
@@ -627,6 +1064,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                 s.disk_cleanup.current_path = move path
                 s.disk_cleanup.query = ""
                 s.disk_cleanup.selected_path = .None
+                s.disk_scroll_y = 0.0
                 refresh_disk_listing(mut s)
             }
         }
@@ -636,6 +1074,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     s.disk_cleanup.current_path = move parent
                     s.disk_cleanup.query = ""
                     s.disk_cleanup.selected_path = .None
+                    s.disk_scroll_y = 0.0
                     refresh_disk_listing(mut s)
                 }
             }
@@ -653,6 +1092,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     s.disk_cleanup.current_path = move path
                     s.disk_cleanup.query = ""
                     s.disk_cleanup.selected_path = .None
+                    s.disk_scroll_y = 0.0
                     refresh_disk_listing(mut s)
                 } else {
                     s.disk_cleanup.selected_path = .None
@@ -663,15 +1103,39 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         }
         .DiskSetQuery { text } => {
             s.disk_cleanup.query = move text
+            s.disk_scroll_y = 0.0
             rebuild_disk_rows(mut s)
         }
         .DiskClearQuery => {
             s.disk_cleanup.query = ""
+            s.disk_scroll_y = 0.0
             rebuild_disk_rows(mut s)
         }
         .DiskToggleHidden => {
             s.disk_cleanup.show_hidden = !s.disk_cleanup.show_hidden
+            s.disk_scroll_y = 0.0
             rebuild_disk_rows(mut s)
+        }
+        .DiskToggleReclaimable => {
+            s.disk_cleanup.show_reclaimable = !s.disk_cleanup.show_reclaimable
+            s.disk_scroll_y = clamp_scroll(s.disk_scroll_y, s.disk_cleanup.rows.len(), DISK_ROW_H, est_disk_view_h(s, s.window_h))
+        }
+        .DiskRequestDeleteReclaimable { index } => {
+            if s.disk_cleanup.disk_readonly || index >= s.disk_cleanup.reclaimable.len() { return }
+            let item = s.disk_cleanup.reclaimable[index]
+            if xray.model.is_protected_delete_path(item.path, s.disk_cleanup.disk_mount) { return }
+            let in_trash = xray.model.is_trash_path(item.path)
+            s.pending_delete = .Some(PendingDelete {
+                name: item.label.clone()
+                path: item.path.clone()
+                mount: s.disk_cleanup.disk_mount.clone()
+                size_bytes: item.size_bytes
+                item_count: item.item_count
+                is_dir: true
+                is_symlink: false
+                trash_disabled: in_trash
+                trash_note: if in_trash { "Already in Trash — delete permanently to free disk space." } else { "" }
+            })
         }
         .DiskSetSort { key } => {
             if s.disk_cleanup.sort_key == key {
@@ -683,6 +1147,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
                     .Size | .Items => true
                 }
             }
+            s.disk_scroll_y = 0.0
             rebuild_disk_rows(mut s)
         }
         .DiskRevealSelected => {

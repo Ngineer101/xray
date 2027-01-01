@@ -1,7 +1,5 @@
 namespace xray.ui
 
-priv const MAX_VISIBLE_ROWS: u64 = 200
-
 /// Outer padding of the window and inner padding of a card, used to size canvases to their card.
 priv const ROOT_PAD: f32 = 14.0
 priv const CARD_PAD_X: f32 = 14.0
@@ -86,18 +84,22 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     })
     let tab_overview_st = pill_style(mut v, !s.disk_cleanup.active && (s.tab is .Overview))
     let tab_hw_st = pill_style(mut v, !s.disk_cleanup.active && (s.tab is .Hardware))
+    let alerts_st = pill_style(mut v, s.alerts_enabled)
+    let hud_st = pill_style(mut v, s.hud_mode)
 
     let up = xray.model.format_uptime(s.snap.uptime_secs)
     let l1 = xray.model.format_load(s.snap.load_1m_x100)
-    let host_meta = "${s.snap.hostname} · ${s.snap.os_label} · up ${up} · load ${l1}"
+    let host_meta = xray.model.truncate_text("${s.snap.hostname} · ${s.snap.os_label} · up ${up} · load ${l1}", 50)
 
-    v.row("header", ui.Box { style: bar_st, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-        v.row("brand_group", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+    v.row("header", ui.Box { style: bar_st, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+        v.row("brand_group", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             icon_pulse(mut v, "brand_ico", 16.0, accent_ice())
             v.text("wordmark", "xray", brand_st)
-            v.text("host_meta", host_meta, meta_st)
+            v.text_box("host_meta", host_meta, .Fill, .Hug, meta_st)
         }
         v.row("nav_tabs", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.button_styled("btn_alerts", if s.alerts_enabled { "Alerts on" } else { "Alerts" }, alerts_st, .ToggleAlerts)
+            v.button_styled("btn_hud", "Mini HUD", hud_st, .ToggleHud)
             v.button_styled("tab_overview", "Overview", tab_overview_st, .SetTab { tab: .Overview })
             v.button_styled("tab_hardware", "Hardware", tab_hw_st, .SetTab { tab: .Hardware })
         }
@@ -176,6 +178,166 @@ priv fn draw_metric_head(mut v: ui.View<Msg>, label: str, meta: str) {
     }
 }
 
+priv fn spark_pick_index(x: f32, w: f32, count: u64) -> u64 {
+    if count <= 1 || w <= 1.0 { return 0 }
+    let t = if x <= 0.0 { 0.0 } else if x >= w { 1.0 } else { x / w }
+    let raw = (t * (count - 1).to_f32() + 0.5).floor().to_u64()
+    if raw >= count { count - 1 } else { raw }
+}
+
+priv fn attach_spark_scrub(mut v: ui.View<Msg>, metric: xray.model.SpikeMetric, count: u64) {
+    let mask = ui.InputMask.of(.Down).with(.Move)
+    v.on_input_masked(mask, { move e =>
+        if count == 0 { return .Pass }
+        match e.kind {
+            .Down { button, .. } => {
+                if button == .Left {
+                    .Send(.PickSpike { metric, idx: spark_pick_index(e.x, e.rect.w, count) })
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// Formats the relative age of a historical sample against the latest sample timestamp.
+pub fn format_ago(now_ns: u64, then_ns: u64) -> str {
+    if now_ns <= then_ns { return "just now" }
+    let secs = (now_ns - then_ns) / 1_000_000_000
+    if secs < 3 { return "just now" }
+    "${xray.model.format_span(secs)} ago"
+}
+
+/// Builds the one-line Spike Replay summary for the chosen sparkline sample.
+pub fn spike_summary(s: AppState, metric: xray.model.SpikeMetric, idx: u64) -> (str, str, str) {
+    if idx >= s.engine.spike_history.len() { return ("", "", "") }
+    let sp = s.engine.spike_history[idx]
+    let now_ns = s.engine.prev_ts_ns
+    let when = format_ago(now_ns, sp.ts_ns)
+    match metric {
+        .Cpu => {
+            let head = "${when} · CPU ${xray.model.format_pct(sp.cpu_pct)}"
+            let detail = ""
+            let focus = ""
+            for i in 0..sp.top_cpu.len() {
+                let o = sp.top_cpu[i]
+                if i == 0 { focus = o.name.clone() }
+                if i > 0 { detail.push(", ") }
+                detail.push("${o.name} ${xray.model.format_pct_int_wide(o.cpu_pct)}")
+            }
+            if detail.is_empty() { detail = "Idle across processes" }
+            (head, detail, focus)
+        }
+        .Memory => {
+            let head = "${when} · Memory ${xray.model.format_bytes(sp.mem_used_bytes)} (${xray.model.format_pct(sp.mem_pct)})"
+            let detail = ""
+            let focus = ""
+            for i in 0..sp.top_mem.len() {
+                let o = sp.top_mem[i]
+                if i == 0 { focus = o.name.clone() }
+                if i > 0 { detail.push(", ") }
+                detail.push("${o.name} ${xray.model.format_bytes(o.rss_bytes)}")
+            }
+            if detail.is_empty() { detail = "No readable process breakdown" }
+            (head, detail, focus)
+        }
+        .Disk => {
+            let head = "${when} · Disk ${xray.model.format_rate(sp.disk_bps)}"
+            let detail = ""
+            let focus = ""
+            for i in 0..sp.top_disk.len() {
+                let o = sp.top_disk[i]
+                if i == 0 { focus = o.name.clone() }
+                if i > 0 { detail.push(", ") }
+                detail.push("${o.name} ${xray.model.format_rate(o.io_bps)}")
+            }
+            if detail.is_empty() { detail = "No per-process disk activity recorded" }
+            (head, detail, focus)
+        }
+        .Network => {
+            let head = "${when} · Network ↓ ${xray.model.format_rate(sp.net_rx_bps)} · ↑ ${xray.model.format_rate(sp.net_tx_bps)}"
+            (head, "Click any sparkline to inspect what caused a spike", "")
+        }
+    }
+}
+
+priv fn draw_spike_replay_bar(s: AppState, mut v: ui.View<Msg>) {
+    let .Some((metric, idx)) = s.spike_pick else { return }
+    let (head, detail, focus) = spike_summary(s, metric, idx)
+    if head.is_empty() { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_selected())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 7.0)
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(accent_ice()), radius: 3.5 })
+    let head_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_SEMIBOLD) })
+    let det_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+    let link_st = link_style(mut v, ink_secondary())
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(bg_hover())
+        color: .Some(ink_muted())
+        hover_color: .Some(ink_primary())
+        font: font_ui(12.0, ui.FACE_REGULAR)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+
+    v.row("spike_bar", ui.Box { style: bar_st, align: .Center, gap: 10.0 }) { mut v =>
+        v.rect("sp_dot", ui.Box { style: dot_st, w: .Fixed(7.0), h: .Fixed(7.0) })
+        v.text("sp_head", head, head_st)
+        v.text_box("sp_det", detail, .Fill, .Hug, det_st)
+        if !focus.is_empty() {
+            v.button_styled("sp_go", "Show ${xray.model.truncate_text(focus, 18)}", link_st, .FocusProcess { name: focus })
+        }
+        v.button_styled("sp_close", "×", close_st, .ClearSpike)
+    }
+}
+
+priv fn draw_events_timeline(s: AppState, mut v: ui.View<Msg>) {
+    if !s.show_events || s.engine.events.is_empty() { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(10.0) })
+    let time_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    let title_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.0, ui.FACE_MEDIUM) })
+    let det_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+    let link_st = link_style(mut v, ink_secondary())
+
+    let total = s.engine.events.len()
+    let shown = if total > 5 { 5u64 } else { total }
+    v.col("events_panel", ui.Box { style: bar_st, gap: 6.0 }) { mut v =>
+        v.row("ev_head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.text("ev_lbl", "SESSION TIMELINE (${total})", lbl_st)
+            v.button_styled("ev_hide", "Hide", link_st, .ToggleEvents)
+        }
+        for k in 0..shown {
+            let idx = total - 1 - k
+            let ev = s.engine.events[idx]
+            let dot_st = v.style(ui.Style { bg: .Some(severity_color(ev.severity)), radius: 3.0 })
+            v.row_ix(k, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.rect("d", ui.Box { style: dot_st, w: .Fixed(6.0), h: .Fixed(6.0) })
+                v.text_box("age", format_ago(s.engine.prev_ts_ns, ev.ts_ns), .Fixed(66.0), .Hug, time_st)
+                v.text("t", ev.title, title_st)
+                v.text_box("det", first_sentence(ev.detail), .Fill, .Hug, det_st)
+                if !ev.focus_proc.is_empty() {
+                    v.button_styled("go", "Show ${xray.model.truncate_text(ev.focus_proc, 16)}", link_st, .FocusProcess { name: ev.focus_proc.clone() })
+                }
+            }
+        }
+    }
+}
+
 /// Each card is one number, its recent history, and one line of context.
 priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
     let card_st = card_style(mut v)
@@ -183,20 +345,27 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
     let warn_st = v.style(ui.Style { color: .Some(accent_warn()), font: font_num(11.0, ui.FACE_REGULAR) })
     let big_val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(22.0, ui.FACE_SEMIBOLD) })
 
+    let cpu_cur: Option<u64> = if s.spike_pick is .Some((m, idx)) && m == .Cpu { .Some(idx) } else { .None }
+    let mem_cur: Option<u64> = if s.spike_pick is .Some((m, idx)) && m == .Memory { .Some(idx) } else { .None }
+    let dsk_cur: Option<u64> = if s.spike_pick is .Some((m, idx)) && m == .Disk { .Some(idx) } else { .None }
+    let net_cur: Option<u64> = if s.spike_pick is .Some((m, idx)) && m == .Network { .Some(idx) } else { .None }
+
     let spark_w = card_inner_w(v.width(), 4, 10.0)
     let cols: [ui.GridTrack; 4] = [.Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0)]
     v.grid("metrics_grid", ui.Box { gap: 10.0 }, cols) { mut v =>
         v.col("cpu_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
             draw_metric_head(mut v, "CPU", "${s.snap.cpu_count} threads")
             v.text("cpu_val", xray.model.format_pct(s.snap.cpu_total_pct), big_val_st)
-            draw_sparkline(mut v, "cpu_spark", spark_w, 38.0, s.engine.cpu_history.values, 100.0, spark_primary())
+            draw_sparkline(mut v, "cpu_spark", spark_w, 38.0, s.engine.cpu_history.values, 100.0, spark_primary(), cpu_cur)
+            attach_spark_scrub(mut v, .Cpu, s.engine.cpu_history.values.len())
             v.text("cpu_foot", "Load ${xray.model.format_load(s.snap.load_1m_x100)}", dim_st)
         }
 
         v.col("mem_card", ui.Box { style: card_st, gap: 6.0 }) { mut v =>
             draw_metric_head(mut v, "MEMORY", "of ${xray.model.format_bytes(s.snap.mem_total_bytes)}")
             v.text("mem_val", xray.model.format_bytes(s.snap.mem_used_bytes), big_val_st)
-            draw_sparkline(mut v, "mem_spark", spark_w, 38.0, s.engine.mem_history.values, 100.0, spark_primary())
+            draw_sparkline(mut v, "mem_spark", spark_w, 38.0, s.engine.mem_history.values, 100.0, spark_primary(), mem_cur)
+            attach_spark_scrub(mut v, .Memory, s.engine.mem_history.values.len())
             let swap_str = if s.snap.swap_total_bytes == 0 {
                 "Swap off"
             } else if s.snap.swap_used_bytes == 0 {
@@ -229,7 +398,8 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
             draw_metric_head(mut v, "DISK", root_lbl)
             v.text("disk_val", xray.model.format_rate(s.snap.disk_read_bps + s.snap.disk_write_bps), big_val_st)
             let dmax = s.engine.disk_read_history.max_val(s.engine.disk_write_history.max_val(1024.0 * 1024.0))
-            draw_dual_sparkline(mut v, "disk_spark", spark_w, 38.0, s.engine.disk_read_history.values, s.engine.disk_write_history.values, dmax, spark_primary(), spark_secondary())
+            draw_dual_sparkline(mut v, "disk_spark", spark_w, 38.0, s.engine.disk_read_history.values, s.engine.disk_write_history.values, dmax, spark_primary(), spark_secondary(), dsk_cur)
+            attach_spark_scrub(mut v, .Disk, s.engine.disk_read_history.values.len())
             if has_root && s.snap.disks[0].eta_full_secs > 0 {
                 v.row("disk_foot_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                     v.text("disk_foot", "Full in ~${xray.model.format_span(s.snap.disks[0].eta_full_secs)}", warn_st)
@@ -249,7 +419,8 @@ priv fn draw_metric_cards(s: AppState, mut v: ui.View<Msg>) {
             draw_metric_head(mut v, "NETWORK", xray.model.primary_net_label(s.snap.nets))
             v.text("net_val", "↓ ${xray.model.format_rate(s.snap.net_rx_bps)}", big_val_st)
             let nmax = s.engine.net_rx_history.max_val(s.engine.net_tx_history.max_val(64.0 * 1024.0))
-            draw_dual_sparkline(mut v, "net_spark", spark_w, 38.0, s.engine.net_rx_history.values, s.engine.net_tx_history.values, nmax, spark_primary(), spark_secondary())
+            draw_dual_sparkline(mut v, "net_spark", spark_w, 38.0, s.engine.net_rx_history.values, s.engine.net_tx_history.values, nmax, spark_primary(), spark_secondary(), net_cur)
+            attach_spark_scrub(mut v, .Network, s.engine.net_rx_history.values.len())
             v.text("net_foot", "↑ ${xray.model.format_rate(s.snap.net_tx_bps)}", dim_st)
         }
     }
@@ -341,41 +512,72 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
     })
     let grouped_st = pill_style(mut v, s.grouped)
     let hi_ram_st = pill_style(mut v, s.high_ram_only)
+    let ports_st = pill_style(mut v, s.ports_mode)
     let clear_st = pill_style(mut v, false)
+    let port_rows = if s.ports_mode { filtered_ports(s) } else { [] }
 
     v.col("proc_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 9.0 }) { mut v =>
-        let limit = if s.rows.len() > MAX_VISIBLE_ROWS { MAX_VISIBLE_ROWS } else { s.rows.len() }
         v.row("proc_toolbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
             v.row("proc_title_grp", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                v.text("proc_title", "Processes", title_st)
-                v.text("proc_count", "${s.snap.proc_total_count}", dim_st)
+                if s.ports_mode {
+                    v.text("proc_title", "Listening ports", title_st)
+                    v.text("proc_count", "${s.snap.listening_ports.len()}", dim_st)
+                } else {
+                    v.text("proc_title", "Processes", title_st)
+                    v.text("proc_count", "${s.snap.proc_total_count}", dim_st)
+                }
+                if !s.engine.events.is_empty() {
+                    let ev_btn_st = link_style(mut v, if s.show_events { accent_ice() } else { ink_muted() })
+                    v.button_styled("btn_events", "Timeline (${s.engine.events.len()})", ev_btn_st, .ToggleEvents)
+                }
             }
             v.row("proc_controls", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                v.row("search_wrap", ui.Box { style: search_wrap_st, w: .Fixed(214.0), h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
+                v.row("search_wrap", ui.Box { style: search_wrap_st, w: .Fixed(196.0), h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
                     icon_search(mut v, "search_ico", 12.0, ink_muted())
                     let fspec = ui.FieldSpec {
                         w: .Fill
                         h: .Fixed(28.0)
                         style: field_st
                     }
-                    v.field("search_box", "Filter by name, PID, or :port", s.query, fspec, { move txt => .SetQuery { text: move txt } })
+                    let ph = if s.ports_mode { "Filter by :port, app, or local" } else { "Filter by name, PID, or :port" }
+                    v.field("search_box", ph, s.query, fspec, { move txt => .SetQuery { text: move txt } })
                 }
                 if !s.query.is_empty() {
                     v.button_styled("clear_q", "×", clear_st, .ClearQuery)
                 }
-                v.button_styled("toggle_grp", if s.grouped { "Grouped" } else { "Flat" }, grouped_st, .ToggleGrouped)
-                v.button_styled("toggle_hi", "High RAM", hi_ram_st, .ToggleHighRam)
+                if !s.ports_mode {
+                    v.button_styled("toggle_grp", if s.grouped { "Grouped" } else { "Flat" }, grouped_st, .ToggleGrouped)
+                    v.button_styled("toggle_hi", "High RAM", hi_ram_st, .ToggleHighRam)
+                }
+                if !s.snap.listening_ports.is_empty() || s.ports_mode {
+                    v.button_styled("toggle_ports", "Ports (${s.snap.listening_ports.len()})", ports_st, .TogglePortsMode)
+                }
             }
         }
 
         let divider_st = v.style(ui.Style { bg: .Some(border_subtle()) })
-        // Column titles sort the list; a second click flips the direction.
-        v.row("table_head", ui.Box { pad: ui.Insets.xy(10.0, 2.0), align: .Center, gap: 8.0 }) { mut v =>
-            draw_sort_header(s, mut v, "th_name", "NAME", .Fill, false, .Name)
-            draw_sort_header(s, mut v, "th_pid", "PID", .Fixed(COL_PID_W), true, .Pid)
-            draw_sort_header(s, mut v, "th_cpu", "CPU", .Fixed(COL_CPU_W), true, .Cpu)
-            draw_sort_header(s, mut v, "th_disk", "DISK", .Fixed(COL_DISK_W), true, .Disk)
-            draw_sort_header(s, mut v, "th_ram", "MEMORY", .Fixed(COL_RAM_W), true, .Memory)
+        let head_l_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_micro_upper(10.0) })
+        let head_r_st = v.style(ui.Style {
+            color: .Some(ink_muted())
+            font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Right, letter_spacing: 0.7 }
+        })
+        if s.ports_mode {
+            v.row("port_table_head", ui.Box { pad: ui.Insets.xy(10.0, 2.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("pth_port", "PORT", .Fixed(84.0), .Hug, head_l_st)
+                v.text_box("pth_scope", "EXPOSURE", .Fixed(116.0), .Hug, head_l_st)
+                v.text_box("pth_proc", "PROCESS", .Fill, .Hug, head_l_st)
+                v.text_box("pth_pid", "PID", .Fixed(COL_PID_W), .Hug, head_r_st)
+                v.text_box("pth_ram", "MEMORY", .Fixed(COL_RAM_W), .Hug, head_r_st)
+            }
+        } else {
+            // Column titles sort the list; a second click flips the direction.
+            v.row("table_head", ui.Box { pad: ui.Insets.xy(10.0, 2.0), align: .Center, gap: 8.0 }) { mut v =>
+                draw_sort_header(s, mut v, "th_name", "NAME", .Fill, false, .Name)
+                draw_sort_header(s, mut v, "th_pid", "PID", .Fixed(COL_PID_W), true, .Pid)
+                draw_sort_header(s, mut v, "th_cpu", "CPU", .Fixed(COL_CPU_W), true, .Cpu)
+                draw_sort_header(s, mut v, "th_disk", "DISK", .Fixed(COL_DISK_W), true, .Disk)
+                draw_sort_header(s, mut v, "th_ram", "MEMORY", .Fixed(COL_RAM_W), true, .Memory)
+            }
         }
         v.rect("th_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
 
@@ -385,19 +587,19 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
             hover_bg: .Some(bg_hover())
             pressed_bg: .Some(bg_pressed())
             radius: 7.0
-            pad: ui.Insets.xy(10.0, 8.0)
+            pad: ui.Insets.xy(10.0, 0.0)
         })
         let row_sel_st = v.style(ui.Style {
             bg: .Some(bg_selected())
             hover_bg: .Some(bg_selected())
             radius: 7.0
-            pad: ui.Insets.xy(10.0, 8.0)
+            pad: ui.Insets.xy(10.0, 0.0)
         })
         let row_child_st = v.style(ui.Style {
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(bg_hover())
             radius: 7.0
-            pad: ui.Insets { left: 28.0, top: 6.0, right: 10.0, bottom: 6.0 }
+            pad: ui.Insets { left: 28.0, top: 0.0, right: 10.0, bottom: 0.0 }
         })
         let name_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(12.5, ui.FACE_MEDIUM) })
         let child_name_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_ui(12.0, ui.FACE_REGULAR) })
@@ -416,54 +618,131 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
             pad: ui.Insets.all(3.0)
         })
 
-        v.scroll("proc_scroll", ui.Box.fill()) { mut v =>
-            v.col("proc_list", ui.Box { gap: 1.0 }) { mut v =>
-                if limit == 0 {
-                    v.col("empty_state", ui.Box { pad: ui.Insets.xy(16.0, 32.0), align: .Center }) { mut v =>
-                        v.text("empty_txt", "No matching processes", dim_st)
-                    }
+        let view_h = est_proc_view_h(s, v.height())
+        if s.ports_mode {
+            let plist_at = build_list_window(s.proc_scroll_y, port_rows.len(), PROC_ROW_H, view_h)
+            let port_num_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.5, ui.FACE_SEMIBOLD) })
+            let port_warn_st = v.style(ui.Style { color: .Some(accent_warn()), font: font_num(12.5, ui.FACE_SEMIBOLD) })
+            let scope_loc_st = tag_style(mut v, ink_muted())
+            let scope_net_st = tag_style(mut v, accent_warn())
+            if port_rows.is_empty() {
+                v.col("port_empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 32.0), align: .Center }) { mut v =>
+                    v.text("pempty_txt", "No matching listening ports", dim_st)
                 }
-                for i in 0..limit {
-                    let row = s.rows[i]
-                    let is_sel = if s.selected_key is .Some(sk) { sk == row.row_key } else { false }
-                    let r_st = if is_sel { row_sel_st } else if row.is_child { row_child_st } else { row_plain_st }
-                    v.row_ix(i, ui.Box { style: r_st, align: .Center, gap: 8.0 }) { mut v =>
-                        v.on_click(.SelectRow { row_key: row.row_key.clone() })
-                        v.row("name_col", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                            if row.is_group {
-                                v.row("exp_hit", ui.Box { style: chev_hit_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                                    v.on_click(.ToggleExpand { group_name: row.group_name.clone() })
-                                    icon_chevron(mut v, "chev", 12.0, row.expanded, if row.expanded { ink_secondary() } else { ink_muted() })
+            } else {
+                v.col("port_scroll", ui.Box.fill()) { mut v =>
+                    v.list("port_list", ui.Box.fill(), plist_at) { mut v =>
+                        for i in plist_at.first..plist_at.end {
+                            let pv = port_rows[i]
+                            let is_sel = if s.selected_port_key is .Some(sk) { sk == pv.key } else { false }
+                            let r_st = if is_sel { row_sel_st } else { row_plain_st }
+                            v.row_ix(i, ui.Box { style: r_st, h: .Fixed(PROC_ROW_H), align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.SelectPort { key: pv.key.clone() })
+                                v.text_box("pt", ":${pv.port}", .Fixed(84.0), .Hug, if pv.exposed { port_warn_st } else { port_num_st })
+                                v.row("sc", ui.Box { w: .Fixed(116.0), h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sct", if pv.exposed { "Network" } else { "Local" }, if pv.exposed { scope_net_st } else { scope_loc_st })
                                 }
-                            } else if !row.is_child {
-                                v.spacer("exp_sp", .Fixed(18.0), .Fixed(1.0))
-                            }
-                            v.text("nm", xray.model.truncate_text(row.name, 40), if row.is_child { child_name_st } else { name_st })
-                            if !row.ports.is_empty() {
-                                // Amber when another machine can connect, not just this one.
-                                v.text("ports", xray.model.format_ports(row.ports, 3), if row.ports_exposed { note_warn_st } else { note_st })
-                            }
-                            if row.grow_bytes > 0 {
-                                v.text("grow", "growing", note_ice_st)
+                                v.text_box("pn", xray.model.truncate_text(pv.proc_name, 42), .Fill, .Hug, name_st)
+                                v.text_box("pid", "${pv.pid}", .Fixed(COL_PID_W), .Hug, pid_st)
+                                let ram_lbl = if pv.mem_known { xray.model.format_bytes(pv.rss_bytes) } else { "—" }
+                                v.text_box("ram", ram_lbl, .Fixed(COL_RAM_W), .Hug, ram_st)
                             }
                         }
-                        v.text_box("pid", row.pid_label, .Fixed(COL_PID_W), .Hug, pid_st)
-                        // Idle and unreported figures stay blank so the busy ones stand out.
-                        let cpu_lbl = if row.is_synthetic || row.cpu_pct < 0.05 { "" } else { xray.model.format_pct(row.cpu_pct) }
-                        v.text_box("cpu", cpu_lbl, .Fixed(COL_CPU_W), .Hug, if row.cpu_pct >= 20.0 { hot_st } else { num_st })
-                        let io_bps = row.io_read_bps + row.io_write_bps
-                        let io_lbl = if !row.io_known || io_bps == 0 { "" } else { xray.model.format_rate(io_bps) }
-                        v.text_box("io", io_lbl, .Fixed(COL_DISK_W), .Hug, if io_bps >= DISK_BUSY_BPS { hot_st } else { num_st })
-                        let ram_lbl = if row.mem_known { xray.model.format_bytes(row.rss_bytes) } else { "—" }
-                        v.text_box("ram", ram_lbl, .Fixed(COL_RAM_W), .Hug, if row.is_high_ram { ram_hi_st } else { ram_st })
                     }
                 }
-                if s.rows.len() > limit {
-                    v.col("trunc_state", ui.Box { pad: ui.Insets.xy(12.0, 10.0), align: .Center }) { mut v =>
-                        v.text("trunc_txt", "Showing the top ${limit} of ${s.rows.len()} · filter to narrow", dim_st)
+                v.on_input_masked(ui.InputMask.of(.Wheel), { move e =>
+                    match e.kind {
+                        .Wheel { dy, .. } => .Send(.ProcScroll { dy })
+                        _ => .Pass
+                    }
+                })
+            }
+
+            v.rect("dock_sep", ui.Box { style: divider_st, w: .Fill, h: .Fixed(1.0) })
+            if find_selected_port(s) is .Some(pv) {
+                let pill_st = pill_style(mut v, false)
+                let kill_st = danger_button_style(mut v)
+                let kill_txt_st = v.style(ui.Style {
+                    color: .Some(ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+                    font: font_ui(12.0, ui.FACE_SEMIBOLD)
+                })
+                let reach = if pv.exposed { "open to the network" } else { "local machine only" }
+                let detail = "${pv.proc_name} (PID ${pv.pid}) · ${reach}"
+                v.row("port_action_dock", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("psel_text", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("psel_port", ":${pv.port}", if pv.exposed { port_warn_st } else { port_num_st })
+                        v.text_box("psel_det", detail, .Fill, .Hug, dim_st)
+                    }
+                    v.row("psel_acts", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        if xray.model.is_web_dev_port(pv.port) {
+                            v.button_styled("btn_open_port", "Open :${pv.port}", pill_st, .OpenPortUrl { port: pv.port })
+                        }
+                        v.button_styled("btn_ins_port", "Inspect", pill_st, .InspectSelectedPort)
+                        v.row("btn_free_port", ui.Box { style: kill_st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(.FreeSelectedPort)
+                            icon_kill(mut v, "fp_ico", 13.0, ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+                            v.text("fp_lbl", "Free port", kill_txt_st)
+                        }
+                    }
+                }
+            } else {
+                v.row("port_action_hint", ui.Box { h: .Fixed(30.0), align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.text("phint_l", "Select a port to inspect, open in browser, or free it", dim_st)
+                    v.text("phint_r", "Amber = reachable from other machines", dim_st)
+                }
+            }
+        } else {
+        let list_at = build_list_window(s.proc_scroll_y, s.rows.len(), PROC_ROW_H, view_h)
+        if s.rows.is_empty() {
+            v.col("proc_empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 32.0), align: .Center }) { mut v =>
+                v.text("empty_txt", "No matching processes", dim_st)
+            }
+        } else {
+            v.col("proc_scroll", ui.Box.fill()) { mut v =>
+                v.list("proc_list", ui.Box.fill(), list_at) { mut v =>
+                    for i in list_at.first..list_at.end {
+                        let row = s.rows[i]
+                        let is_sel = if s.selected_key is .Some(sk) { sk == row.row_key } else { false }
+                        let r_st = if is_sel { row_sel_st } else if row.is_child { row_child_st } else { row_plain_st }
+                        v.row_ix(i, ui.Box { style: r_st, h: .Fixed(PROC_ROW_H), align: .Center, gap: 8.0 }) { mut v =>
+                            v.on_click(.SelectRow { row_key: row.row_key.clone() })
+                            v.row("name_col", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                if row.is_group {
+                                    v.row("exp_hit", ui.Box { style: chev_hit_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                                        v.on_click(.ToggleExpand { group_name: row.group_name.clone() })
+                                        icon_chevron(mut v, "chev", 12.0, row.expanded, if row.expanded { ink_secondary() } else { ink_muted() })
+                                    }
+                                } else if !row.is_child {
+                                    v.spacer("exp_sp", .Fixed(18.0), .Fixed(1.0))
+                                }
+                                v.text("nm", xray.model.truncate_text(row.name, 40), if row.is_child { child_name_st } else { name_st })
+                                if !row.ports.is_empty() {
+                                    // Amber when another machine can connect, not just this one.
+                                    v.text("ports", xray.model.format_ports(row.ports, 3), if row.ports_exposed { note_warn_st } else { note_st })
+                                }
+                                if row.grow_bytes > 0 {
+                                    v.text("grow", "growing", note_ice_st)
+                                }
+                            }
+                            v.text_box("pid", row.pid_label, .Fixed(COL_PID_W), .Hug, pid_st)
+                            // Idle and unreported figures stay blank so the busy ones stand out.
+                            let cpu_lbl = if row.is_synthetic || row.cpu_pct < 0.05 { "" } else { xray.model.format_pct(row.cpu_pct) }
+                            v.text_box("cpu", cpu_lbl, .Fixed(COL_CPU_W), .Hug, if row.cpu_pct >= 20.0 { hot_st } else { num_st })
+                            let io_bps = row.io_read_bps + row.io_write_bps
+                            let io_lbl = if !row.io_known || io_bps == 0 { "" } else { xray.model.format_rate(io_bps) }
+                            v.text_box("io", io_lbl, .Fixed(COL_DISK_W), .Hug, if io_bps >= DISK_BUSY_BPS { hot_st } else { num_st })
+                            let ram_lbl = if row.mem_known { xray.model.format_bytes(row.rss_bytes) } else { "—" }
+                            v.text_box("ram", ram_lbl, .Fixed(COL_RAM_W), .Hug, if row.is_high_ram { ram_hi_st } else { ram_st })
+                        }
                     }
                 }
             }
+            v.on_input_masked(ui.InputMask.of(.Wheel), { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.ProcScroll { dy })
+                    _ => .Pass
+                }
+            })
         }
 
         // Selection line
@@ -475,20 +754,31 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                 v.text("info_l", info, dim_st)
             }
         } else if dock_sel is .Some(sel_row) {
+            let pill_st = pill_style(mut v, false)
             let kill_st = danger_button_style(mut v)
             let kill_txt_st = v.style(ui.Style {
                 color: .Some(ui.Color.from_rgb(0xF2A2ADu32, 1.0))
                 font: font_ui(12.0, ui.FACE_SEMIBOLD)
             })
+            let is_paused = sel_row.state == "T" || sel_row.state == "t"
             v.row("action_dock", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                 v.row("sel_text", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                    v.text("sel_summary", xray.model.truncate_text(sel_row.name, 32), name_st)
+                    v.text("sel_summary", xray.model.truncate_text(sel_row.name, 26), name_st)
                     v.text_box("sel_detail", selection_detail(sel_row), .Fill, .Hug, dim_st)
                 }
-                v.row("btn_kill", ui.Box { style: kill_st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    v.on_click(.RequestKill)
-                    icon_kill(mut v, "kill_ico", 13.0, ui.Color.from_rgb(0xF2A2ADu32, 1.0))
-                    v.text("kill_lbl", "Kill", kill_txt_st)
+                v.row("sel_acts", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.button_styled("btn_inspect", "Inspect", pill_st, .InspectSelected)
+                    if is_paused {
+                        v.button_styled("btn_resume", "Resume", pill_st, .SendSignalSelected { kind: .Cont })
+                    } else {
+                        v.button_styled("btn_pause", "Pause", pill_st, .SendSignalSelected { kind: .Stop })
+                    }
+                    v.button_styled("btn_quit", "Quit", pill_st, .SendSignalSelected { kind: .Term })
+                    v.row("btn_kill", ui.Box { style: kill_st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(.RequestKill)
+                        icon_kill(mut v, "kill_ico", 13.0, ui.Color.from_rgb(0xF2A2ADu32, 1.0))
+                        v.text("kill_lbl", "Kill", kill_txt_st)
+                    }
                 }
             }
         } else {
@@ -498,6 +788,7 @@ priv fn draw_process_manager(s: AppState, mut v: ui.View<Msg>) {
                     v.text("hint_r", unreadable_notice(s.snap.mem_unreadable_count), dim_st)
                 }
             }
+        }
         }
     }
 }
@@ -616,6 +907,8 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                     .Overview => {
                         draw_insights(s, mut v)
                         draw_metric_cards(s, mut v)
+                        draw_spike_replay_bar(s, mut v)
+                        draw_events_timeline(s, mut v)
                         draw_process_manager(s, mut v)
                     }
                     .Hardware => {
@@ -624,7 +917,54 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         }
+        draw_inspector_modal(s, mut v)
         draw_confirm_modal(s, mut v)
         draw_delete_modal(s, mut v)
+    }
+}
+
+/// Ultra-compact floating HUD strip shown when Mini HUD mode is active.
+pub fn draw_hud(s: AppState, mut v: ui.View<Msg>) {
+    let strip_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(9.5) })
+    let val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(12.0, ui.FACE_SEMIBOLD) })
+    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    let exp_st = link_style(mut v, accent_ice())
+
+    let hottest: u32 = 0
+    for i in 0..s.snap.thermals.len() {
+        if s.snap.thermals[i].temp_c_x10 > hottest {
+            hottest = s.snap.thermals[i].temp_c_x10
+        }
+    }
+    let has_alert = !visible_insights(s).is_empty()
+    let alert_col = if has_alert { severity_color(visible_insights(s)[0].severity) } else { accent_ice() }
+
+    v.row("hud_root", ui.Box { style: strip_st, w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+        v.row("hud_metrics", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            icon_pulse(mut v, "hud_ico", 13.0, alert_col)
+            v.row("hud_cpu", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("l", "CPU", lbl_st)
+                v.text("v", xray.model.format_pct_int(s.snap.cpu_total_pct), val_st)
+            }
+            v.row("hud_ram", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("l", "RAM", lbl_st)
+                v.text("v", xray.model.format_pct_int(s.snap.mem_pct), val_st)
+            }
+            if hottest > 0 {
+                v.text("hud_tmp", xray.model.format_temp(hottest), dim_st)
+            }
+            if s.snap.battery.present && s.snap.battery.state == 2 {
+                v.text("hud_bat", "${s.snap.battery.pct_x10 / 10}%", dim_st)
+            } else if s.snap.net_rx_bps + s.snap.net_tx_bps >= 10240 {
+                v.text("hud_net", "↓${xray.model.format_rate(s.snap.net_rx_bps)}", dim_st)
+            }
+        }
+        v.button_styled("hud_expand", "Expand", exp_st, .ToggleHud)
     }
 }

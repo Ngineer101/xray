@@ -64,6 +64,16 @@ int64_t xray_sys_sensors(uint8_t *buf, size_t cap);
 int64_t xray_sys_vitals(uint8_t *buf, size_t cap);
 /* Listening TCP ports and the process that owns each. */
 int64_t xray_sys_ports(uint8_t *buf, size_t cap);
+/* On-demand inspector detail for one PID (exe, cwd, cmdline, parent chain, live sockets, open files). */
+int64_t xray_sys_proc_detail(int32_t pid, uint8_t *buf, size_t cap);
+/* Processes holding deleted-but-still-open regular files (>= 1 MiB): pid\tname\tbytes\tcount\n */
+int64_t xray_sys_ghost_files(uint8_t *buf, size_t cap);
+
+#define XRAY_SIG_KILL 0
+#define XRAY_SIG_TERM 1
+#define XRAY_SIG_STOP 2
+#define XRAY_SIG_CONT 3
+int32_t xray_sys_signal(int32_t pid, int32_t sig_kind);
 int32_t xray_sys_kill(int32_t pid);
 
 /* Disk cleanup status / error codes (negative values; 0 = ok, positive = errno). */
@@ -99,11 +109,20 @@ uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len, uint32_t
 /* Cancel all active scans and release all cached in-memory trees (used on exit/tests). */
 void xray_sys_scan_cancel(void);
 
+/* Release completed in-memory scan trees (their binary disk cache remains on disk for fast reload)
+ * and return freed heap pages to the OS where supported. Running scans continue until done. */
+void xray_sys_scan_release_idle(void);
+
 /* Query scan status and direct children of `dir_path`, sorted largest-first.
  * Each line: name\tsize_bytes\titem_count\tunreadable_count\tis_dir\tis_hidden\tis_symlink\tmtime_secs\tfull_path\n
  * Returns bytes written, or XRAY_SYS_OVERFLOW (-2) when `buf` is too small. */
 int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
                            XrayScanStatus *status_out, uint8_t *buf, size_t cap);
+
+/* Summarize safe-to-reclaim regenerable caches & trash found in the active/cached scan for `root_path`.
+ * Each line: label\tcategory\tsize_bytes\titem_count\tfull_path\n (escaped, largest-first, top 12). */
+int64_t xray_sys_scan_reclaimable(const uint8_t *root_path, size_t root_len,
+                                  uint8_t *buf, size_t cap);
 
 /* Remove a file or directory (permanent=0 moves to OS Trash; permanent=1 deletes permanently).
  * Also updates the active scan tree immediately on success.
@@ -114,6 +133,13 @@ int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
 
 /* Reveal a file or directory in Finder (macOS) or the desktop file manager (Linux). */
 int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len);
+
+/* Deliver a non-blocking desktop alert (notify-send on Linux, osascript on macOS). */
+int32_t xray_sys_notify(const uint8_t *title, size_t title_len,
+                        const uint8_t *body, size_t body_len);
+
+/* Open a validated localhost http(s) URL in the user's default browser. */
+int32_t xray_sys_open_url(const uint8_t *url, size_t url_len);
 
 #ifdef __cplusplus
 }

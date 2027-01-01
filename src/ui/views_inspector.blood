@@ -1,0 +1,163 @@
+namespace xray.ui
+
+priv fn draw_inspector_fact(mut v: ui.View<Msg>, key: str, label: str, value: str, lbl_st: ui.StyleId, val_st: ui.StyleId) {
+    if value.is_empty() { return }
+    v.row(key, ui.Box { align: .Start, gap: 10.0 }) { mut v =>
+        v.text_box("l", label, .Fixed(84.0), .Hug, lbl_st)
+        v.text_box("v", value, .Fill, .Hug, val_st)
+    }
+}
+
+pub fn proc_state_word(state: str) -> str {
+    match state {
+        "R" => "Running"
+        "S" => "Sleeping"
+        "D" => "Disk wait"
+        "T" | "t" => "Paused"
+        "Z" => "Zombie"
+        _ => state.clone()
+    }
+}
+
+pub fn draw_inspector_modal(s: AppState, mut v: ui.View<Msg>) {
+    let .Some(ins) = s.inspector else { return }
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(bg_scrim())
+        overlay: true
+        blocks_input: true
+    })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(bg_card())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 14.0
+        corners: .Squircle
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.65
+        overlay: true
+        blocks_input: true
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg_elevated())
+        border: .Some(border_subtle())
+        border_w: 1.0
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let title_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_ui(15.5, ui.FACE_SEMIBOLD) })
+    let lbl_st = v.style(ui.Style { color: .Some(ink_label()), font: font_micro_upper(10.0) })
+    let val_st = v.style(ui.Style { color: .Some(ink_primary()), font: font_num(11.5, ui.FACE_REGULAR) })
+    let sub_st = v.style(ui.Style { color: .Some(ink_secondary()), font: font_num(11.5, ui.FACE_REGULAR) })
+    let dim_st = v.style(ui.Style { color: .Some(ink_muted()), font: font_num(11.0, ui.FACE_REGULAR) })
+    let tag_st = tag_style(mut v, ink_secondary())
+    let paused_tag_st = tag_style(mut v, accent_warn())
+    let pill_st = pill_style(mut v, false)
+    let link_st = link_style(mut v, accent_ice())
+    let danger_st = danger_button_style(mut v)
+
+    let is_paused = ins.state == "T" || ins.state == "t"
+    let d = ins.detail
+    let pid_tag = if ins.pids.len() > 1 {
+        "lead PID ${ins.lead_pid} · ${ins.pids.len()} processes"
+    } else {
+        "PID ${ins.lead_pid}"
+    }
+    let modal_w: f32 = if v.width() < 640.0 { v.width() - 40.0 } else { 580.0 }
+    let max_modal_h: f32 = if v.height() > 140.0 { v.height() - 80.0 } else { 420.0 }
+
+    v.col("ins_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("ins_dialog", ui.Box { style: modal_st, w: .Fixed(modal_w), h: .Hug, max_h: max_modal_h, gap: 12.0 }) { mut v =>
+            v.row("ins_head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.row("ins_hl", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("ins_name", xray.model.truncate_text(ins.name, 30), title_st)
+                    v.text("ins_pid", pid_tag, tag_st)
+                    if !ins.state.is_empty() {
+                        v.text("ins_st", proc_state_word(ins.state), if is_paused { paused_tag_st } else { tag_st })
+                    }
+                }
+                v.button_styled("ins_x", "Close", pill_st, .CloseInspector)
+            }
+
+            let summary_parts = "${ins.user} · ${xray.model.format_bytes(ins.rss_bytes)} RAM"
+            if ins.cpu_pct >= 0.05 {
+                summary_parts.push(" · ${xray.model.format_pct(ins.cpu_pct)} CPU")
+            }
+            if d.open_fds > 0 {
+                summary_parts.push(" · ${xray.model.format_count(d.open_fds)} open FDs")
+            }
+            v.text("ins_sum", summary_parts, sub_st)
+
+            v.col("ins_facts", ui.Box { style: box_st, gap: 6.0 }) { mut v =>
+                if !d.cwd.is_empty() {
+                    v.row("f_cwd", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.text_box("l", "WORKING DIR", .Fixed(84.0), .Hug, lbl_st)
+                        v.text_box("v", truncate_path_middle(d.cwd, 52), .Fill, .Hug, val_st)
+                        v.button_styled("rev", "Reveal", link_st, .RevealPath { path: d.cwd.clone() })
+                    }
+                }
+                draw_inspector_fact(mut v, "f_exe", "EXECUTABLE", truncate_path_middle(d.exe, 58), lbl_st, val_st)
+                if d.cmdline.is_empty() {
+                    draw_inspector_fact(mut v, "f_cmd", "COMMAND", ins.name, lbl_st, sub_st)
+                } else {
+                    draw_inspector_fact(mut v, "f_cmd", "COMMAND", xray.model.truncate_text(d.cmdline, 110), lbl_st, sub_st)
+                }
+                draw_inspector_fact(mut v, "f_par", "PARENT CHAIN", xray.model.truncate_text(d.ancestors, 72), lbl_st, sub_st)
+            }
+
+            if !d.conns.is_empty() {
+                let climit = if d.conns.len() > 6 { 6u64 } else { d.conns.len() }
+                v.col("ins_conns", ui.Box { style: box_st, gap: 5.0 }) { mut v =>
+                    v.row("ch", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("cl", "NETWORK CONNECTIONS (${d.conns.len()})", lbl_st)
+                        if d.conns.len() > climit {
+                            v.text("cm", "showing first ${climit}", dim_st)
+                        }
+                    }
+                    for i in 0..climit {
+                        let c = d.conns[i]
+                        v.row_ix(i, ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            let ep = if c.state == "LISTEN" {
+                                "${c.proto} · ${c.local}"
+                            } else {
+                                "${c.proto} · ${c.local} → ${c.remote}"
+                            }
+                            v.text_box("ep", xray.model.truncate_text(ep, 54), .Fill, .Hug, val_st)
+                            v.text("st", c.state, dim_st)
+                        }
+                    }
+                }
+            }
+
+            if !d.files.is_empty() {
+                let flimit = if d.files.len() > 5 { 5u64 } else { d.files.len() }
+                v.col("ins_files", ui.Box { style: box_st, gap: 4.0 }) { mut v =>
+                    v.text("fl", "NOTABLE OPEN FILES (${d.files.len()})", lbl_st)
+                    for i in 0..flimit {
+                        let f = d.files[i]
+                        v.row_ix(i, ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.text_box("fp", truncate_path_middle(f.path, 54), .Fill, .Hug, sub_st)
+                            let fsz = if f.size_bytes > 0 { xray.model.format_bytes(f.size_bytes) } else { "" }
+                            v.text("fs", fsz, dim_st)
+                        }
+                    }
+                }
+            }
+
+            v.row("ins_actions", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.button_styled("ins_ref", "Refresh", pill_st, .InspectSelected)
+                v.row("ins_sigs", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    if is_paused {
+                        v.button_styled("ins_cont", "Resume", pill_st, .SendSignalSelected { kind: .Cont })
+                    } else {
+                        v.button_styled("ins_stop", "Pause", pill_st, .SendSignalSelected { kind: .Stop })
+                    }
+                    v.button_styled("ins_term", "Quit (SIGTERM)", pill_st, .SendSignalSelected { kind: .Term })
+                    v.button_styled("ins_kill", "Kill (SIGKILL)", danger_st, .RequestKill)
+                }
+            }
+        }
+    }
+}

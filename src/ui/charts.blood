@@ -61,6 +61,7 @@ pub fn draw_sparkline<Msg>(
     values: Vec<f32>,
     max_val: f32,
     ink: ui.Color,
+    cursor_idx: Option<u64> = .None,
 ) {
     let vals = values.clone()
     v.canvas_static(key, ui.Size { w, h }, { mut c =>
@@ -70,6 +71,12 @@ pub fn draw_sparkline<Msg>(
         c.line(ui.canvas.Pt.new(0.0, gh * 0.5), ui.canvas.Pt.new(gw, gh * 0.5), guide)
         c.line(ui.canvas.Pt.new(0.0, gh - 0.5), ui.canvas.Pt.new(gw, gh - 0.5), guide)
         paint_series(mut c, vals, max_val, ink, 0.18, 1.6)
+        if cursor_idx is .Some(ci) && vals.len() > 0 && ci < vals.len() {
+            let n = vals.len()
+            let cx = if n <= 1 { gw * 0.5 } else { (ci.to_f32() / (n - 1).to_f32()) * gw }
+            let cur_st = ui.canvas.StrokeStyle { width: 1.5, ink: accent_ice() }
+            c.line(ui.canvas.Pt.new(cx, 1.0), ui.canvas.Pt.new(cx, gh - 1.0), cur_st)
+        }
     })
 }
 
@@ -83,6 +90,7 @@ pub fn draw_dual_sparkline<Msg>(
     max_val: f32,
     ink_a: ui.Color,
     ink_b: ui.Color,
+    cursor_idx: Option<u64> = .None,
 ) {
     let a = primary.clone()
     let b = secondary.clone()
@@ -94,6 +102,12 @@ pub fn draw_dual_sparkline<Msg>(
         c.line(ui.canvas.Pt.new(0.0, gh - 0.5), ui.canvas.Pt.new(gw, gh - 0.5), guide)
         paint_series(mut c, b, max_val, ink_b, 0.08, 1.25)
         paint_series(mut c, a, max_val, ink_a, 0.18, 1.6)
+        if cursor_idx is .Some(ci) && a.len() > 0 && ci < a.len() {
+            let n = a.len()
+            let cx = if n <= 1 { gw * 0.5 } else { (ci.to_f32() / (n - 1).to_f32()) * gw }
+            let cur_st = ui.canvas.StrokeStyle { width: 1.5, ink: accent_ice() }
+            c.line(ui.canvas.Pt.new(cx, 1.0), ui.canvas.Pt.new(cx, gh - 1.0), cur_st)
+        }
     })
 }
 
