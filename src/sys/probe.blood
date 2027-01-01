@@ -272,7 +272,7 @@ pub const SCAN_DONE: u32 = 2
 pub const SCAN_ERROR: u32 = 3
 
 @repr(C)
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct RawScanStatus {
     pub scan_id: u64 = 0
     pub state: u32 = 0
@@ -283,6 +283,7 @@ pub struct RawScanStatus {
     pub dir_bytes: u64 = 0
     pub dir_items: u64 = 0
     pub dir_unreadable: u64 = 0
+    pub scan_age_secs: u64 = 0
 }
 
 @derive(Eq)
@@ -329,7 +330,7 @@ pub extern service XraySys {
     fn vitals(mut buf: [u8]) -> i64 = "xray_sys_vitals"
     fn ports(mut buf: [u8]) -> i64 = "xray_sys_ports"
     fn kill_pid(pid: i32) -> i32 = "xray_sys_kill"
-    fn scan_start(root_path: [u8]) -> u64 = "xray_sys_scan_start"
+    fn scan_start(root_path: [u8], force_rescan: u32) -> u64 = "xray_sys_scan_start"
     fn scan_cancel() = "xray_sys_scan_cancel"
     fn scan_list(dir_path: [u8], mut status: RawScanStatus, mut buf: [u8]) -> i64 = "xray_sys_scan_list"
     fn fs_delete(path: [u8], mount_path: [u8], permanent: u32) -> i32 = "xray_sys_fs_delete"
@@ -339,7 +340,7 @@ pub extern service XraySys {
 pub service SystemProbe {
     fn sample() -> RawSample
     fn kill_pid(pid: i32) -> SignalOutcome
-    fn scan_start(root_path: str) -> u64
+    fn scan_start(root_path: str, force_rescan: bool) -> u64
     fn scan_cancel()
     fn scan_list(dir_path: str) -> RawScanPage
     fn fs_delete(path: str, mount_path: str, permanent: bool) -> DeleteOutcome
@@ -907,9 +908,10 @@ pub layer SystemProbe.Live: SystemProbe needs { XraySys } {
         decode_signal_errno(XraySys.kill_pid(pid))
     }
 
-    fn scan_start(root_path: str) -> u64 {
+    fn scan_start(root_path: str, force_rescan: bool) -> u64 {
         let b = std.bytes.of_str(root_path)
-        XraySys.scan_start(b.view_of())
+        let force: u32 = if force_rescan { 1u32 } else { 0u32 }
+        XraySys.scan_start(b.view_of(), force)
     }
 
     fn scan_cancel() {

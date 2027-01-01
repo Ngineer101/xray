@@ -804,7 +804,17 @@ static void test_disk_scan_and_delete(void) {
         CHECK(chmod(p_unrd, 0000) == 0, "chmod 0000 failed");
     }
 
-    uint64_t sid = xray_sys_scan_start((const uint8_t *)root, strlen(root));
+    const char *old_cache = getenv("XDG_CACHE_HOME");
+    char saved_cache[PATH_MAX] = "";
+    if (old_cache) snprintf(saved_cache, sizeof(saved_cache), "%s", old_cache);
+    char p_cache[768];
+    snprintf(p_cache, sizeof(p_cache), "%s/cache_home", root);
+    CHECK(mkdir(p_cache, 0700) == 0, "mkdir cache_home failed");
+#if defined(__linux__)
+    setenv("XDG_CACHE_HOME", p_cache, 1);
+#endif
+
+    uint64_t sid = xray_sys_scan_start((const uint8_t *)root, strlen(root), 0);
     CHECK(sid > 0, "xray_sys_scan_start failed");
 
     XrayScanStatus st;
@@ -817,6 +827,36 @@ static void test_disk_scan_and_delete(void) {
     }
     CHECK(st.state == XRAY_SCAN_DONE, "scan did not finish in time (state=%u)", st.state);
     CHECK(st.scan_id == sid, "scan_id mismatch");
+
+    /* Re-opening the same disk without force_rescan must reuse the in-memory cached scan instantly. */
+    uint64_t sid_cached = xray_sys_scan_start((const uint8_t *)root, strlen(root), 0);
+    CHECK(sid_cached == sid, "expected cached scan_id %llu, got %llu",
+          (unsigned long long)sid, (unsigned long long)sid_cached);
+    /* Wait briefly for background cache file write, then wipe RAM and reload from persistent disk cache. */
+#if defined(__linux__)
+    usleep(30000);
+    xray_sys_scan_cancel();
+    uint64_t sid_disk = xray_sys_scan_start((const uint8_t *)root, strlen(root), 0);
+    CHECK(sid_disk > 0 && sid_disk != sid, "disk cache reload failed");
+    memset(&st, 0, sizeof(st));
+    {
+        uint8_t tiny[8];
+        (void)xray_sys_scan_list((const uint8_t *)root, strlen(root), &st, tiny, sizeof(tiny));
+    }
+    CHECK(st.state == XRAY_SCAN_DONE, "persistent cache reload should be immediately SCAN_DONE (got %u)", st.state);
+    sid = sid_disk;
+#endif
+    /* Explicit force_rescan=1 must start a fresh scan with a new scan_id. */
+    uint64_t sid_fresh = xray_sys_scan_start((const uint8_t *)root, strlen(root), 1);
+    CHECK(sid_fresh > 0 && sid_fresh != sid, "force_rescan did not start a fresh scan");
+    sid = sid_fresh;
+    for (int tries = 0; tries < 200; tries++) {
+        uint8_t tiny[8];
+        (void)xray_sys_scan_list((const uint8_t *)root, strlen(root), &st, tiny, sizeof(tiny));
+        if (st.state == XRAY_SCAN_DONE) break;
+        usleep(5000);
+    }
+    CHECK(st.state == XRAY_SCAN_DONE, "forced rescan did not finish in time");
     if (test_unreadable) {
         CHECK(st.unreadable_dirs == 1, "expected 1 unreadable dir, got %llu",
               (unsigned long long)st.unreadable_dirs);
@@ -961,6 +1001,8 @@ static void test_disk_scan_and_delete(void) {
     /* Restore env vars before cleanup. */
     if (saved_home[0]) setenv("HOME", saved_home, 1);
     else unsetenv("HOME");
+    if (saved_cache[0]) setenv("XDG_CACHE_HOME", saved_cache, 1);
+    else unsetenv("XDG_CACHE_HOME");
 #if defined(__linux__)
     if (saved_xdg[0]) setenv("XDG_DATA_HOME", saved_xdg, 1);
     else unsetenv("XDG_DATA_HOME");
@@ -990,7 +1032,7 @@ static void test_disk_scan_and_delete(void) {
             fclose(mf);
         }
         if (dev_root[0] == '/' && strcmp(dev_root, dev_home) == 0) {
-            uint64_t rsid = xray_sys_scan_start((const uint8_t *)"/", 1);
+            uint64_t rsid = xray_sys_scan_start((const uint8_t *)"/", 1, 1);
             CHECK(rsid > 0, "scan_start(/) failed");
             char *rlist = NULL;
             XrayScanStatus rst;
@@ -998,7 +1040,7 @@ static void test_disk_scan_and_delete(void) {
             for (int tries = 0; tries < 200; tries++) {
                 int64_t rlen = 0;
                 rlist = scan_list_dynamic("/", &rst, &rlen);
-                if (rlist && rlen > 0) break;
+                if (rlist && rlen > 0 && rst.scanned_items > 0) break;
                 free(rlist);
                 rlist = NULL;
                 usleep(5000);

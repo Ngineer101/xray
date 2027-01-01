@@ -119,7 +119,7 @@ priv layer FakeProbe: xray.sys.SystemProbe {
         if pid == 2005 { .PermissionDenied } else { .Ok }
     }
 
-    fn scan_start(_root_path: str) -> u64 {
+    fn scan_start(_root_path: str, _force_rescan: bool) -> u64 {
         1u64
     }
 

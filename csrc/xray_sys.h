@@ -87,13 +87,16 @@ typedef struct XrayScanStatus {
     uint64_t dir_bytes;        /* Total bytes of the currently queried directory */
     uint64_t dir_items;        /* Total items under the currently queried directory */
     uint64_t dir_unreadable;   /* Unreadable dirs under the currently queried directory */
+    uint64_t scan_age_secs;    /* Seconds since completion (0 while running or idle) */
 } XrayScanStatus;
 
-/* Start an asynchronous disk usage scan rooted at `root_path` (cancels any prior scan).
- * Returns the new scan_id (>0), or 0 on invalid/unreadable root. */
-uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len);
+/* Open or start an asynchronous disk usage scan rooted at `root_path`.
+ * When force_rescan=0: reuses an existing in-memory scan (running or completed) or loads
+ * a valid on-disk cache if available. When force_rescan=1: starts a fresh scan.
+ * Returns the scan_id (>0), or 0 on invalid/unreadable root. */
+uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len, uint32_t force_rescan);
 
-/* Cancel any active scan and release its in-memory tree. */
+/* Cancel all active scans and release all cached in-memory trees (used on exit/tests). */
 void xray_sys_scan_cancel(void);
 
 /* Query scan status and direct children of `dir_path`, sorted largest-first.

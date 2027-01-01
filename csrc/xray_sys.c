@@ -2949,8 +2949,13 @@ int64_t xray_sys_ports(uint8_t *buf, size_t cap) { (void)buf; (void)cap; return 
 #define XRAY_NODE_LISTED     (1u << 4)
 #define XRAY_NODE_DELETED    (1u << 5)
 
-#define XRAY_SCAN_MAX_NODES  4000000u
+#define XRAY_SCAN_MAX_NODES    2000000u
+#define XRAY_SCAN_CACHE_SLOTS  8
+#define XRAY_SCAN_MAX_WORKERS  6
+#define XRAY_CACHE_MAGIC       0x5852415953434E31ULL /* "XRAYSCN1" */
+#define XRAY_CACHE_VERSION     1u
 
+/* Compact directory-only tree node (~40 bytes). Direct files are read live per folder. */
 typedef struct {
     int32_t parent;
     int32_t first_child;
@@ -2963,6 +2968,18 @@ typedef struct {
     uint32_t unreadable_count;
     uint64_t mtime_secs;
 } ScanNode;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t root_len;
+    uint64_t completed_at;
+    uint64_t scanned_bytes;
+    uint64_t scanned_items;
+    uint64_t unreadable_dirs;
+    uint64_t node_len;
+    uint64_t name_len;
+} ScanCacheHeader;
 
 typedef struct {
     uint64_t dev;
@@ -3063,6 +3080,10 @@ static bool id_stack_push(IdStack *st, int32_t id) {
 #endif
 
 typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t work_cv;
+    pthread_mutex_t dev_mu;
+
     char root_path[PATH_MAX];
     size_t root_len;
     bool root_is_slash;
@@ -3076,10 +3097,14 @@ typedef struct {
 #endif
 
     uint64_t scan_id;
+    uint64_t last_used;
+    uint64_t completed_at;
     uint32_t state;
-    bool cancel;
-    bool has_thread;
-    pthread_t thread;
+    int cancel; /* accessed via __atomic_load_n / __atomic_store_n */
+
+    int worker_count;
+    int active_workers;
+    pthread_t workers[XRAY_SCAN_MAX_WORKERS];
 
     ScanNode *nodes;
     size_t node_len;
@@ -3096,13 +3121,15 @@ typedef struct {
     IdStack work;
     int32_t priority_id;
 
-    DevInoSet seen_dirs;
-    DevInoSet seen_files;
+    DevInoSet seen_dirs;  /* guarded by mu */
+    DevInoSet seen_files; /* guarded by dev_mu */
 } ScanCtx;
 
-static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_next_scan_id = 1;
-static ScanCtx g_scan;
+static uint64_t g_use_clock = 1;
+static ScanCtx *g_slots[XRAY_SCAN_CACHE_SLOTS];
+static ScanCtx *g_active_slot = NULL;
 
 /* Copy a UTF-8 path slice into a clean absolute NUL-terminated buffer.
  * Rejects empty paths, relative paths, embedded NULs, and '.' or '..' segments. */
@@ -3171,8 +3198,9 @@ static uint64_t file_disk_bytes(const struct stat *st) {
 }
 
 static bool path_is_within(const char *path, const char *dir);
+static bool mkdir_p_mode(const char *dir, mode_t mode);
 
-static void scan_add_allowed_dev(ScanCtx *ctx, dev_t dev) {
+static void scan_add_allowed_dev_locked(ScanCtx *ctx, dev_t dev) {
     for (size_t i = 0; i < ctx->allowed_dev_len; i++) {
         if (ctx->allowed_devs[i] == dev) return;
     }
@@ -3181,22 +3209,25 @@ static void scan_add_allowed_dev(ScanCtx *ctx, dev_t dev) {
     }
 }
 
-static bool scan_dev_allowed(const ScanCtx *ctx, dev_t dev) {
+static bool scan_dev_allowed(ScanCtx *ctx, dev_t dev) {
+    pthread_mutex_lock(&ctx->dev_mu);
+    bool ok = false;
     for (size_t i = 0; i < ctx->allowed_dev_len; i++) {
-        if (ctx->allowed_devs[i] == dev) return true;
+        if (ctx->allowed_devs[i] == dev) { ok = true; break; }
     }
-    return false;
+    pthread_mutex_unlock(&ctx->dev_mu);
+    return ok;
 }
 
 #if defined(__linux__)
-static bool scan_dev_rejected(const ScanCtx *ctx, dev_t dev) {
+static bool scan_dev_rejected_locked(const ScanCtx *ctx, dev_t dev) {
     for (size_t i = 0; i < ctx->rejected_dev_len; i++) {
         if (ctx->rejected_devs[i] == dev) return true;
     }
     return false;
 }
 
-static void scan_add_rejected_dev(ScanCtx *ctx, dev_t dev) {
+static void scan_add_rejected_dev_locked(ScanCtx *ctx, dev_t dev) {
     for (size_t i = 0; i < ctx->rejected_dev_len; i++) {
         if (ctx->rejected_devs[i] == dev) return;
     }
@@ -3283,7 +3314,7 @@ static void linux_collect_same_fs_devs(ScanCtx *ctx) {
         if (linux_is_snapshot_mount(mnt, opts)) continue;
         struct stat mst;
         if (lstat(mnt, &mst) == 0 && S_ISDIR(mst.st_mode)) {
-            scan_add_allowed_dev(ctx, mst.st_dev);
+            scan_add_allowed_dev_locked(ctx, mst.st_dev);
         }
     }
     fclose(f);
@@ -3292,9 +3323,14 @@ static void linux_collect_same_fs_devs(ScanCtx *ctx) {
 /* Dynamically allow nested writable Btrfs subvolumes belonging to the same filesystem UUID. */
 static bool linux_probe_nested_btrfs_subvol(ScanCtx *ctx, int dfd, const char *nm, dev_t dev) {
     if (!ctx->has_btrfs_fsid) return false;
-    if (scan_dev_rejected(ctx, dev)) return false;
+    pthread_mutex_lock(&ctx->dev_mu);
+    bool rej = scan_dev_rejected_locked(ctx, dev);
+    pthread_mutex_unlock(&ctx->dev_mu);
+    if (rej) return false;
     if (strcmp(nm, ".snapshots") == 0 || strcmp(nm, "timeshift-btrfs") == 0) {
-        scan_add_rejected_dev(ctx, dev);
+        pthread_mutex_lock(&ctx->dev_mu);
+        scan_add_rejected_dev_locked(ctx, dev);
+        pthread_mutex_unlock(&ctx->dev_mu);
         return false;
     }
     int cfd = openat(dfd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -3315,12 +3351,14 @@ static bool linux_probe_nested_btrfs_subvol(ScanCtx *ctx, int dfd, const char *n
     }
     close(cfd);
 
+    pthread_mutex_lock(&ctx->dev_mu);
     if (ok) {
-        scan_add_allowed_dev(ctx, dev);
-        return true;
+        scan_add_allowed_dev_locked(ctx, dev);
+    } else {
+        scan_add_rejected_dev_locked(ctx, dev);
     }
-    scan_add_rejected_dev(ctx, dev);
-    return false;
+    pthread_mutex_unlock(&ctx->dev_mu);
+    return ok;
 }
 #endif
 
@@ -3463,109 +3501,347 @@ static int32_t scan_find_node_locked(const ScanCtx *ctx, const char *path) {
     return cur;
 }
 
+static uint64_t fnv1a_64(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool scan_cache_file_path(const char *root_path, char *dir_out, size_t dir_cap,
+                                 char *file_out, size_t file_cap) {
+    char base[PATH_MAX] = "";
+#if defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/') return false;
+    char hc[PATH_MAX];
+    if (!copy_clean_path((const uint8_t *)home, strlen(home), hc, sizeof(hc))) return false;
+    int bn = snprintf(base, sizeof(base), "%s/Library/Caches/xray/scans", hc);
+    if (bn <= 0 || (size_t)bn >= sizeof(base)) return false;
+#else
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0] == '/') {
+        char xc[PATH_MAX];
+        if (!copy_clean_path((const uint8_t *)xdg, strlen(xdg), xc, sizeof(xc))) return false;
+        int bn = snprintf(base, sizeof(base), "%s/xray/scans", xc);
+        if (bn <= 0 || (size_t)bn >= sizeof(base)) return false;
+    } else if (home && home[0] == '/') {
+        char hc[PATH_MAX];
+        if (!copy_clean_path((const uint8_t *)home, strlen(home), hc, sizeof(hc))) return false;
+        int bn = snprintf(base, sizeof(base), "%s/.cache/xray/scans", hc);
+        if (bn <= 0 || (size_t)bn >= sizeof(base)) return false;
+    } else {
+        return false;
+    }
+#endif
+    if (snprintf(dir_out, dir_cap, "%s", base) >= (int)dir_cap) return false;
+    uint64_t h = fnv1a_64(root_path, strlen(root_path));
+    int fn = snprintf(file_out, file_cap, "%s/%016llx.bin", base, (unsigned long long)h);
+    return fn > 0 && (size_t)fn < file_cap;
+}
+
+static bool write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t w = write(fd, p, len);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += (size_t)w;
+        len -= (size_t)w;
+    }
+    return true;
+}
+
+static bool read_all_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = read(fd, p, len);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        p += (size_t)r;
+        len -= (size_t)r;
+    }
+    return true;
+}
+
+/* Persist a completed directory tree atomically to the user's private cache folder. */
+static void slot_save_cache(ScanCtx *ctx) {
+    char cdir[PATH_MAX], cfile[PATH_MAX];
+    if (!scan_cache_file_path(ctx->root_path, cdir, sizeof(cdir), cfile, sizeof(cfile))) return;
+    if (!mkdir_p_mode(cdir, 0700)) return;
+
+    char tmp[PATH_MAX];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", cfile, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
+
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->state != XRAY_SCAN_DONE || ctx->node_len == 0 || ctx->name_len == 0) {
+        pthread_mutex_unlock(&ctx->mu);
+        return;
+    }
+    ScanCacheHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = XRAY_CACHE_MAGIC;
+    hdr.version = XRAY_CACHE_VERSION;
+    hdr.root_len = (uint32_t)ctx->root_len;
+    hdr.completed_at = ctx->completed_at;
+    hdr.scanned_bytes = ctx->scanned_bytes;
+    hdr.scanned_items = ctx->scanned_items;
+    hdr.unreadable_dirs = ctx->unreadable_dirs;
+    hdr.node_len = ctx->node_len;
+    hdr.name_len = ctx->name_len;
+
+    size_t nodes_sz = ctx->node_len * sizeof(ScanNode);
+    ScanNode *nodes_copy = (ScanNode *)malloc(nodes_sz);
+    char *names_copy = (char *)malloc(ctx->name_len);
+    if (nodes_copy && names_copy) {
+        memcpy(nodes_copy, ctx->nodes, nodes_sz);
+        memcpy(names_copy, ctx->names, ctx->name_len);
+    }
+    pthread_mutex_unlock(&ctx->mu);
+
+    if (!nodes_copy || !names_copy) {
+        free(nodes_copy);
+        free(names_copy);
+        return;
+    }
+
+    int fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    bool ok = false;
+    if (fd >= 0) {
+        ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
+             write_all_fd(fd, ctx->root_path, hdr.root_len) &&
+             write_all_fd(fd, nodes_copy, nodes_sz) &&
+             write_all_fd(fd, names_copy, hdr.name_len);
+        close(fd);
+    }
+    free(nodes_copy);
+    free(names_copy);
+
+    if (ok) {
+        if (rename(tmp, cfile) != 0) unlink(tmp);
+    } else {
+        unlink(tmp);
+    }
+}
+
+/* Load a previously saved directory tree if intact and matching `ctx->root_path`. */
+static bool slot_try_load_cache(ScanCtx *ctx) {
+    char cdir[PATH_MAX], cfile[PATH_MAX];
+    if (!scan_cache_file_path(ctx->root_path, cdir, sizeof(cdir), cfile, sizeof(cfile))) return false;
+
+    int fd = open(cfile, O_RDONLY);
+    if (fd < 0) return false;
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < (off_t)sizeof(ScanCacheHeader)) {
+        close(fd);
+        return false;
+    }
+
+    ScanCacheHeader hdr;
+    if (!read_all_fd(fd, &hdr, sizeof(hdr)) ||
+        hdr.magic != XRAY_CACHE_MAGIC ||
+        hdr.version != XRAY_CACHE_VERSION ||
+        hdr.root_len != ctx->root_len ||
+        hdr.node_len == 0 || hdr.node_len > XRAY_SCAN_MAX_NODES ||
+        hdr.name_len == 0 || hdr.name_len > 256ULL * 1024ULL * 1024ULL) {
+        close(fd);
+        return false;
+    }
+
+    uint64_t expected_sz = (uint64_t)sizeof(hdr) + (uint64_t)hdr.root_len +
+                           hdr.node_len * (uint64_t)sizeof(ScanNode) + hdr.name_len;
+    if ((uint64_t)fst.st_size != expected_sz) {
+        close(fd);
+        return false;
+    }
+
+    char saved_root[PATH_MAX];
+    if (hdr.root_len >= sizeof(saved_root) ||
+        !read_all_fd(fd, saved_root, hdr.root_len) ||
+        memcmp(saved_root, ctx->root_path, hdr.root_len) != 0) {
+        close(fd);
+        return false;
+    }
+
+    size_t nodes_sz = (size_t)hdr.node_len * sizeof(ScanNode);
+    ScanNode *nodes = (ScanNode *)malloc(nodes_sz);
+    char *names = (char *)malloc((size_t)hdr.name_len);
+    if (!nodes || !names ||
+        !read_all_fd(fd, nodes, nodes_sz) ||
+        !read_all_fd(fd, names, (size_t)hdr.name_len)) {
+        free(nodes);
+        free(names);
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    /* Validate node pointers and string offsets so a corrupt cache can never crash xray. */
+    bool valid = (names[hdr.name_len - 1] == '\0' && nodes[0].parent == -1);
+    for (uint64_t i = 0; valid && i < hdr.node_len; i++) {
+        const ScanNode *nd = &nodes[i];
+        if (nd->parent < -1 || (nd->parent >= 0 && (uint64_t)nd->parent >= hdr.node_len)) valid = false;
+        if (nd->first_child < -1 || (nd->first_child >= 0 && (uint64_t)nd->first_child >= hdr.node_len)) valid = false;
+        if (nd->next_sibling < -1 || (nd->next_sibling >= 0 && (uint64_t)nd->next_sibling >= hdr.node_len)) valid = false;
+        if ((uint64_t)nd->name_off + (uint64_t)nd->name_len >= hdr.name_len) valid = false;
+    }
+    if (!valid) {
+        free(nodes);
+        free(names);
+        return false;
+    }
+
+    ctx->nodes = nodes;
+    ctx->node_len = (size_t)hdr.node_len;
+    ctx->node_cap = (size_t)hdr.node_len;
+    ctx->names = names;
+    ctx->name_len = (size_t)hdr.name_len;
+    ctx->name_cap = (size_t)hdr.name_len;
+    ctx->scanned_bytes = hdr.scanned_bytes;
+    ctx->scanned_items = hdr.scanned_items;
+    ctx->unreadable_dirs = hdr.unreadable_dirs;
+    ctx->completed_at = hdr.completed_at;
+    ctx->state = XRAY_SCAN_DONE;
+    return true;
+}
+
 typedef struct {
     char name[256];
     size_t name_len;
     uint16_t flags;
-    uint64_t size_bytes;
     uint64_t mtime_secs;
-    bool is_dir;
-    bool descend;
-} LocalEntry;
+    uint64_t dev;
+    uint64_t ino;
+} LocalDir;
 
 static void *scan_worker_main(void *arg) {
-    (void)arg;
-    LocalEntry *batch = NULL;
-    size_t batch_cap = 0;
+    ScanCtx *ctx = (ScanCtx *)arg;
+    LocalDir *dir_batch = NULL;
+    size_t dir_batch_cap = 0;
+    bool should_save_cache = false;
 
     for (;;) {
         int32_t dir_id = -1;
         char dir_path[PATH_MAX];
         bool ok_path = false;
 
-        pthread_mutex_lock(&g_scan_mu);
-        if (g_scan.cancel) {
-            pthread_mutex_unlock(&g_scan_mu);
-            break;
-        }
-        /* Pick user-requested priority folder first, otherwise pop work stack. */
-        if (g_scan.priority_id >= 0) {
-            int32_t pid = g_scan.priority_id;
-            g_scan.priority_id = -1;
-            if ((size_t)pid < g_scan.node_len &&
-                (g_scan.nodes[pid].flags & (XRAY_NODE_LISTED | XRAY_NODE_DELETED)) == 0 &&
-                !scan_node_is_deleted_locked(&g_scan, pid)) {
-                dir_id = pid;
+        pthread_mutex_lock(&ctx->mu);
+        for (;;) {
+            if (__atomic_load_n(&ctx->cancel, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&ctx->mu);
+                free(dir_batch);
+                return NULL;
             }
-        }
-        while (dir_id < 0 && g_scan.work.len > 0) {
-            int32_t cand = g_scan.work.items[--g_scan.work.len];
-            if (cand >= 0 && (size_t)cand < g_scan.node_len &&
-                (g_scan.nodes[cand].flags & (XRAY_NODE_LISTED | XRAY_NODE_DELETED)) == 0 &&
-                !scan_node_is_deleted_locked(&g_scan, cand)) {
-                dir_id = cand;
+            if (ctx->priority_id >= 0) {
+                int32_t pid = ctx->priority_id;
+                ctx->priority_id = -1;
+                if ((size_t)pid < ctx->node_len &&
+                    (ctx->nodes[pid].flags & (XRAY_NODE_LISTED | XRAY_NODE_DELETED)) == 0 &&
+                    !scan_node_is_deleted_locked(ctx, pid)) {
+                    dir_id = pid;
+                    break;
+                }
             }
-        }
-        if (dir_id < 0) {
-            g_scan.state = XRAY_SCAN_DONE;
-            pthread_mutex_unlock(&g_scan_mu);
-            break;
-        }
-        g_scan.nodes[dir_id].flags |= XRAY_NODE_LISTED;
-        ok_path = scan_build_path_locked(&g_scan, dir_id, dir_path, sizeof(dir_path));
-        pthread_mutex_unlock(&g_scan_mu);
+            while (ctx->work.len > 0) {
+                int32_t cand = ctx->work.items[--ctx->work.len];
+                if (cand >= 0 && (size_t)cand < ctx->node_len &&
+                    (ctx->nodes[cand].flags & (XRAY_NODE_LISTED | XRAY_NODE_DELETED)) == 0 &&
+                    !scan_node_is_deleted_locked(ctx, cand)) {
+                    dir_id = cand;
+                    break;
+                }
+            }
+            if (dir_id >= 0) break;
 
-        if (!ok_path) continue;
+            if (ctx->active_workers == 0) {
+                if (ctx->state == XRAY_SCAN_RUNNING) {
+                    ctx->state = XRAY_SCAN_DONE;
+                    time_t now = time(NULL);
+                    ctx->completed_at = (now > 0) ? (uint64_t)now : 0ULL;
+                    should_save_cache = !__atomic_load_n(&ctx->cancel, __ATOMIC_ACQUIRE);
+                    pthread_cond_broadcast(&ctx->work_cv);
+                }
+                pthread_mutex_unlock(&ctx->mu);
+                free(dir_batch);
+                if (should_save_cache) slot_save_cache(ctx);
+                return NULL;
+            }
+            pthread_cond_wait(&ctx->work_cv, &ctx->mu);
+        }
+
+        ctx->nodes[dir_id].flags |= XRAY_NODE_LISTED;
+        ctx->active_workers++;
+        ok_path = scan_build_path_locked(ctx, dir_id, dir_path, sizeof(dir_path));
+        pthread_mutex_unlock(&ctx->mu);
+
+        if (!ok_path) {
+            pthread_mutex_lock(&ctx->mu);
+            ctx->active_workers--;
+            pthread_cond_broadcast(&ctx->work_cv);
+            pthread_mutex_unlock(&ctx->mu);
+            continue;
+        }
 
         DIR *d = opendir(dir_path);
         if (!d) {
             int err = errno;
-            if (err == EACCES || err == EPERM) {
-                pthread_mutex_lock(&g_scan_mu);
-                if (!g_scan.cancel && !scan_node_is_deleted_locked(&g_scan, dir_id)) {
-                    g_scan.nodes[dir_id].flags |= XRAY_NODE_UNREADABLE;
-                    g_scan.unreadable_dirs++;
-                    int32_t p = g_scan.nodes[dir_id].parent;
-                    while (p >= 0) {
-                        g_scan.nodes[p].unreadable_count++;
-                        p = g_scan.nodes[p].parent;
-                    }
+            pthread_mutex_lock(&ctx->mu);
+            if ((err == EACCES || err == EPERM) &&
+                !__atomic_load_n(&ctx->cancel, __ATOMIC_RELAXED) &&
+                !scan_node_is_deleted_locked(ctx, dir_id)) {
+                ctx->nodes[dir_id].flags |= XRAY_NODE_UNREADABLE;
+                ctx->unreadable_dirs++;
+                int32_t p = ctx->nodes[dir_id].parent;
+                while (p >= 0) {
+                    ctx->nodes[p].unreadable_count++;
+                    p = ctx->nodes[p].parent;
                 }
-                pthread_mutex_unlock(&g_scan_mu);
             }
+            ctx->active_workers--;
+            pthread_cond_broadcast(&ctx->work_cv);
+            pthread_mutex_unlock(&ctx->mu);
             continue;
         }
 
         int dfd = dirfd(d);
-        size_t batch_len = 0;
+        size_t dir_batch_len = 0;
         size_t dir_len = strlen(dir_path);
+        uint64_t own_file_bytes = 0;
+        uint32_t own_file_items = 0;
         bool cancelled = false;
         size_t iter = 0;
         struct dirent *ent = NULL;
 
         while ((ent = readdir(d)) != NULL) {
-            if ((++iter & 63u) == 0) {
-                pthread_mutex_lock(&g_scan_mu);
-                cancelled = g_scan.cancel;
-                pthread_mutex_unlock(&g_scan_mu);
-                if (cancelled) break;
+            if ((++iter & 63u) == 0 && __atomic_load_n(&ctx->cancel, __ATOMIC_RELAXED)) {
+                cancelled = true;
+                break;
             }
             const char *nm = ent->d_name;
             if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
             size_t nlen = strlen(nm);
-            if (nlen == 0 || nlen >= sizeof(batch[0].name)) continue;
+            if (nlen == 0 || nlen >= sizeof(dir_batch[0].name)) continue;
 
             struct stat st;
             if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
 
             bool is_dir = S_ISDIR(st.st_mode);
-            bool is_link = S_ISLNK(st.st_mode);
 
             /* Stay inside this volume's filesystem boundary (including macOS APFS Data firmlinks
              * and Linux Btrfs subvolumes on the same filesystem). */
-            if (!scan_dev_allowed(&g_scan, st.st_dev)) {
+            if (!scan_dev_allowed(ctx, st.st_dev)) {
 #if defined(__linux__)
-                if (!is_dir || !linux_probe_nested_btrfs_subvol(&g_scan, dfd, nm, st.st_dev)) {
+                if (!is_dir || !linux_probe_nested_btrfs_subvol(ctx, dfd, nm, st.st_dev)) {
                     continue;
                 }
 #else
@@ -3574,13 +3850,13 @@ static void *scan_worker_main(void *arg) {
             }
 
 #if defined(__linux__)
-            if (is_dir && g_scan.has_btrfs_fsid &&
+            if (is_dir && ctx->has_btrfs_fsid &&
                 (strcmp(nm, ".snapshots") == 0 || strcmp(nm, "timeshift-btrfs") == 0)) {
                 continue;
             }
 #endif
 
-            if (is_dir && g_scan.root_is_slash) {
+            if (is_dir && ctx->root_is_slash) {
                 char child_path[PATH_MAX];
                 int cn;
                 if (dir_len == 1 && dir_path[0] == '/') {
@@ -3589,179 +3865,242 @@ static void *scan_worker_main(void *arg) {
                     cn = snprintf(child_path, sizeof(child_path), "%s/%s", dir_path, nm);
                 }
                 if (cn > 0 && (size_t)cn < sizeof(child_path) &&
-                    scan_should_skip_path(&g_scan, child_path)) {
+                    scan_should_skip_path(ctx, child_path)) {
                     continue;
                 }
             }
 
-            bool descend = false;
-            uint64_t bytes = 0;
             if (is_dir) {
-                /* Avoid bind-mount cycles and duplicate directory mounts. */
-                descend = devino_set_insert(&g_scan.seen_dirs, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
-                if (!descend) continue;
-            } else {
-                bytes = file_disk_bytes(&st);
-                if (S_ISREG(st.st_mode) && st.st_nlink > 1 && bytes > 0) {
-                    if (!devino_set_insert(&g_scan.seen_files, (uint64_t)st.st_dev, (uint64_t)st.st_ino)) {
-                        bytes = 0; /* hardlink already counted elsewhere on this volume */
-                    }
-                }
-            }
-
-            uint16_t flags = 0;
-            if (is_dir) flags |= XRAY_NODE_DIR;
-            if (is_link) flags |= XRAY_NODE_SYMLINK;
-            if (nm[0] == '.') flags |= XRAY_NODE_HIDDEN;
+                uint16_t flags = XRAY_NODE_DIR;
+                if (nm[0] == '.') flags |= XRAY_NODE_HIDDEN;
 #if defined(__APPLE__) && defined(UF_HIDDEN)
-            if ((st.st_flags & UF_HIDDEN) != 0) flags |= XRAY_NODE_HIDDEN;
+                if ((st.st_flags & UF_HIDDEN) != 0) flags |= XRAY_NODE_HIDDEN;
 #endif
-
-            if (batch_len == batch_cap) {
-                size_t ncap = batch_cap ? batch_cap * 2 : 256;
-                LocalEntry *nb = (LocalEntry *)realloc(batch, ncap * sizeof(LocalEntry));
-                if (!nb) break;
-                batch = nb;
-                batch_cap = ncap;
+                if (dir_batch_len == dir_batch_cap) {
+                    size_t ncap = dir_batch_cap ? dir_batch_cap * 2 : 64;
+                    LocalDir *nb = (LocalDir *)realloc(dir_batch, ncap * sizeof(LocalDir));
+                    if (!nb) break;
+                    dir_batch = nb;
+                    dir_batch_cap = ncap;
+                }
+                LocalDir *ld = &dir_batch[dir_batch_len++];
+                memcpy(ld->name, nm, nlen + 1);
+                ld->name_len = nlen;
+                ld->flags = flags;
+                ld->mtime_secs = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ULL;
+                ld->dev = (uint64_t)st.st_dev;
+                ld->ino = (uint64_t)st.st_ino;
+            } else {
+                uint64_t bytes = file_disk_bytes(&st);
+                if (S_ISREG(st.st_mode) && st.st_nlink > 1 && bytes > 0) {
+                    pthread_mutex_lock(&ctx->dev_mu);
+                    bool first_link = devino_set_insert(&ctx->seen_files, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+                    pthread_mutex_unlock(&ctx->dev_mu);
+                    if (!first_link) bytes = 0;
+                }
+                own_file_bytes += bytes;
+                own_file_items++;
             }
-            LocalEntry *e = &batch[batch_len++];
-            memcpy(e->name, nm, nlen + 1);
-            e->name_len = nlen;
-            e->flags = flags;
-            e->size_bytes = bytes;
-            e->mtime_secs = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ULL;
-            e->is_dir = is_dir;
-            e->descend = descend;
         }
         closedir(d);
 
-        if (cancelled) break;
-
-        pthread_mutex_lock(&g_scan_mu);
-        if (!g_scan.cancel && !scan_node_is_deleted_locked(&g_scan, dir_id)) {
-            uint64_t add_bytes = 0;
-            uint32_t add_items = 0;
-            for (size_t i = 0; i < batch_len; i++) {
-                const LocalEntry *e = &batch[i];
-                int32_t cid = scan_alloc_node_locked(&g_scan, dir_id, e->name, e->name_len,
-                                                     e->flags, e->size_bytes, e->mtime_secs);
+        pthread_mutex_lock(&ctx->mu);
+        if (!cancelled && !__atomic_load_n(&ctx->cancel, __ATOMIC_RELAXED) &&
+            !scan_node_is_deleted_locked(ctx, dir_id)) {
+            uint32_t added_dirs = 0;
+            for (size_t i = 0; i < dir_batch_len; i++) {
+                const LocalDir *ld = &dir_batch[i];
+                /* Deduplicate directory (dev, ino) to avoid bind-mount loops or double-counting. */
+                if (!devino_set_insert(&ctx->seen_dirs, ld->dev, ld->ino)) continue;
+                int32_t cid = scan_alloc_node_locked(ctx, dir_id, ld->name, ld->name_len,
+                                                     ld->flags, 0, ld->mtime_secs);
                 if (cid < 0) break;
-                add_bytes += e->size_bytes;
-                add_items++;
-                if (e->is_dir && e->descend) {
-                    (void)id_stack_push(&g_scan.work, cid);
-                }
+                (void)id_stack_push(&ctx->work, cid);
+                added_dirs++;
             }
-            g_scan.scanned_bytes += add_bytes;
-            g_scan.scanned_items += add_items;
+            uint32_t add_items = own_file_items + added_dirs;
+            ctx->scanned_bytes += own_file_bytes;
+            ctx->scanned_items += add_items;
             int32_t p = dir_id;
             while (p >= 0) {
-                g_scan.nodes[p].size_bytes += add_bytes;
-                g_scan.nodes[p].item_count += add_items;
-                p = g_scan.nodes[p].parent;
+                ctx->nodes[p].size_bytes += own_file_bytes;
+                ctx->nodes[p].item_count += add_items;
+                p = ctx->nodes[p].parent;
             }
         }
-        pthread_mutex_unlock(&g_scan_mu);
+        ctx->active_workers--;
+        pthread_cond_broadcast(&ctx->work_cv);
+        pthread_mutex_unlock(&ctx->mu);
     }
-
-    free(batch);
-    return NULL;
 }
 
-static void scan_free_locked(ScanCtx *ctx) {
+static void slot_destroy(ScanCtx *ctx) {
+    if (!ctx) return;
+    __atomic_store_n(&ctx->cancel, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&ctx->mu);
+    pthread_cond_broadcast(&ctx->work_cv);
+    pthread_mutex_unlock(&ctx->mu);
+
+    for (int i = 0; i < ctx->worker_count; i++) {
+        pthread_join(ctx->workers[i], NULL);
+    }
+
     free(ctx->nodes);
     free(ctx->names);
     id_stack_free(&ctx->work);
     devino_set_free(&ctx->seen_dirs);
     devino_set_free(&ctx->seen_files);
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->priority_id = -1;
+    pthread_mutex_destroy(&ctx->dev_mu);
+    pthread_cond_destroy(&ctx->work_cv);
+    pthread_mutex_destroy(&ctx->mu);
+    free(ctx);
 }
 
 void xray_sys_scan_cancel(void) {
-    pthread_t tid;
-    bool join_it = false;
+    ScanCtx *to_free[XRAY_SCAN_CACHE_SLOTS];
+    int n = 0;
 
-    pthread_mutex_lock(&g_scan_mu);
-    if (g_scan.has_thread) {
-        g_scan.cancel = true;
-        tid = g_scan.thread;
-        g_scan.has_thread = false;
-        join_it = true;
+    pthread_mutex_lock(&g_cache_mu);
+    for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+        if (g_slots[i]) {
+            to_free[n++] = g_slots[i];
+            g_slots[i] = NULL;
+        }
     }
-    pthread_mutex_unlock(&g_scan_mu);
+    g_active_slot = NULL;
+    pthread_mutex_unlock(&g_cache_mu);
 
-    if (join_it) {
-        pthread_join(tid, NULL);
+    for (int i = 0; i < n; i++) {
+        slot_destroy(to_free[i]);
     }
-
-    pthread_mutex_lock(&g_scan_mu);
-    scan_free_locked(&g_scan);
-    pthread_mutex_unlock(&g_scan_mu);
 }
 
-uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len) {
+static int pick_worker_count(void) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 2) return 2;
+    if (ncpu > XRAY_SCAN_MAX_WORKERS) return XRAY_SCAN_MAX_WORKERS;
+    return (int)ncpu;
+}
+
+uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len, uint32_t force_rescan) {
     char clean[PATH_MAX];
     if (!copy_clean_path(root_path, root_len, clean, sizeof(clean))) return 0;
 
     struct stat root_st;
     if (lstat(clean, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) return 0;
 
-    /* Stop and release any previous scan before starting a fresh one. */
-    xray_sys_scan_cancel();
+    ScanCtx *evicted = NULL;
 
-    pthread_mutex_lock(&g_scan_mu);
-    scan_free_locked(&g_scan);
-    snprintf(g_scan.root_path, sizeof(g_scan.root_path), "%s", clean);
-    g_scan.root_len = strlen(g_scan.root_path);
-    g_scan.root_is_slash = (strcmp(g_scan.root_path, "/") == 0);
-    g_scan.allowed_dev_len = 0;
-    scan_add_allowed_dev(&g_scan, root_st.st_dev);
+    pthread_mutex_lock(&g_cache_mu);
+    for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+        if (g_slots[i] && strcmp(g_slots[i]->root_path, clean) == 0) {
+            if (!force_rescan) {
+                g_slots[i]->last_used = ++g_use_clock;
+                g_active_slot = g_slots[i];
+                uint64_t existing_id = g_slots[i]->scan_id;
+                pthread_mutex_unlock(&g_cache_mu);
+                return existing_id;
+            }
+            evicted = g_slots[i];
+            g_slots[i] = NULL;
+            if (g_active_slot == evicted) g_active_slot = NULL;
+            break;
+        }
+    }
+    if (!evicted) {
+        int free_idx = -1;
+        for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+            if (!g_slots[i]) { free_idx = i; break; }
+        }
+        if (free_idx < 0) {
+            int lru = 0;
+            for (int i = 1; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+                if (g_slots[i]->last_used < g_slots[lru]->last_used) lru = i;
+            }
+            evicted = g_slots[lru];
+            g_slots[lru] = NULL;
+            if (g_active_slot == evicted) g_active_slot = NULL;
+        }
+    }
+    uint64_t id = g_next_scan_id++;
+    uint64_t use_stamp = ++g_use_clock;
+    pthread_mutex_unlock(&g_cache_mu);
 
+    if (evicted) slot_destroy(evicted);
+
+    ScanCtx *ctx = (ScanCtx *)calloc(1, sizeof(ScanCtx));
+    if (!ctx) return 0;
+    pthread_mutex_init(&ctx->mu, NULL);
+    pthread_cond_init(&ctx->work_cv, NULL);
+    pthread_mutex_init(&ctx->dev_mu, NULL);
+    snprintf(ctx->root_path, sizeof(ctx->root_path), "%s", clean);
+    ctx->root_len = strlen(ctx->root_path);
+    ctx->root_is_slash = (strcmp(ctx->root_path, "/") == 0);
+    ctx->scan_id = id;
+    ctx->last_used = use_stamp;
+    ctx->priority_id = -1;
+
+    scan_add_allowed_dev_locked(ctx, root_st.st_dev);
 #if defined(__APPLE__)
-    if (g_scan.root_is_slash) {
+    if (ctx->root_is_slash) {
         struct stat data_st;
         if (lstat("/System/Volumes/Data", &data_st) == 0) {
-            scan_add_allowed_dev(&g_scan, data_st.st_dev);
+            scan_add_allowed_dev_locked(ctx, data_st.st_dev);
         }
     }
 #elif defined(__linux__)
-    linux_collect_same_fs_devs(&g_scan);
+    linux_collect_same_fs_devs(ctx);
 #endif
 
-    uint64_t id = g_next_scan_id++;
-    g_scan.scan_id = id;
-    g_scan.state = XRAY_SCAN_RUNNING;
-    g_scan.cancel = false;
-    g_scan.priority_id = -1;
+    /* Fast path: reuse a validated persistent cache from disk unless the user clicked Rescan. */
+    if (!force_rescan && slot_try_load_cache(ctx)) {
+        pthread_mutex_lock(&g_cache_mu);
+        for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+            if (!g_slots[i]) { g_slots[i] = ctx; break; }
+        }
+        g_active_slot = ctx;
+        pthread_mutex_unlock(&g_cache_mu);
+        return id;
+    }
 
-    (void)devino_set_insert(&g_scan.seen_dirs, (uint64_t)root_st.st_dev, (uint64_t)root_st.st_ino);
-    int32_t root_id = scan_alloc_node_locked(&g_scan, -1, "", 0, XRAY_NODE_DIR, 0,
+    ctx->state = XRAY_SCAN_RUNNING;
+    (void)devino_set_insert(&ctx->seen_dirs, (uint64_t)root_st.st_dev, (uint64_t)root_st.st_ino);
+    int32_t root_id = scan_alloc_node_locked(ctx, -1, "", 0, XRAY_NODE_DIR, 0,
                                              root_st.st_mtime > 0 ? (uint64_t)root_st.st_mtime : 0ULL);
-    if (root_id < 0 || !id_stack_push(&g_scan.work, root_id)) {
-        scan_free_locked(&g_scan);
-        pthread_mutex_unlock(&g_scan_mu);
+    if (root_id < 0 || !id_stack_push(&ctx->work, root_id)) {
+        slot_destroy(ctx);
         return 0;
     }
 
-    if (pthread_create(&g_scan.thread, NULL, scan_worker_main, NULL) != 0) {
-        scan_free_locked(&g_scan);
-        pthread_mutex_unlock(&g_scan_mu);
+    int want = pick_worker_count();
+    for (int i = 0; i < want; i++) {
+        if (pthread_create(&ctx->workers[ctx->worker_count], NULL, scan_worker_main, ctx) == 0) {
+            ctx->worker_count++;
+        }
+    }
+    if (ctx->worker_count == 0) {
+        slot_destroy(ctx);
         return 0;
     }
-    g_scan.has_thread = true;
-    pthread_mutex_unlock(&g_scan_mu);
+
+    pthread_mutex_lock(&g_cache_mu);
+    for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+        if (!g_slots[i]) { g_slots[i] = ctx; break; }
+    }
+    g_active_slot = ctx;
+    pthread_mutex_unlock(&g_cache_mu);
     return id;
 }
 
 typedef struct {
-    const char *name;
+    char name[256];
     size_t name_len;
     uint64_t size_bytes;
     uint32_t item_count;
     uint32_t unreadable_count;
     uint16_t flags;
     uint64_t mtime_secs;
+    bool live_verified;
 } ChildSnap;
 
 static int cmp_child_snap(const void *a, const void *b) {
@@ -3783,25 +4122,47 @@ int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
     char clean[PATH_MAX];
     if (!copy_clean_path(dir_path, dir_len, clean, sizeof(clean))) return 0;
 
+    pthread_mutex_lock(&g_cache_mu);
+    ScanCtx *ctx = NULL;
+    if (g_active_slot && path_is_within(clean, g_active_slot->root_path)) {
+        ctx = g_active_slot;
+    } else {
+        for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+            if (g_slots[i] && path_is_within(clean, g_slots[i]->root_path)) {
+                ctx = g_slots[i];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+
+    if (!ctx) return 0;
+
     OutBuf o;
     out_init(&o, buf, cap);
 
-    pthread_mutex_lock(&g_scan_mu);
+    pthread_mutex_lock(&ctx->mu);
     if (status_out) {
-        status_out->scan_id = g_scan.scan_id;
-        status_out->state = g_scan.state;
-        status_out->scanned_bytes = g_scan.scanned_bytes;
-        status_out->scanned_items = g_scan.scanned_items;
-        status_out->unreadable_dirs = g_scan.unreadable_dirs;
+        status_out->scan_id = ctx->scan_id;
+        status_out->state = ctx->state;
+        status_out->scanned_bytes = ctx->scanned_bytes;
+        status_out->scanned_items = ctx->scanned_items;
+        status_out->unreadable_dirs = ctx->unreadable_dirs;
+        if (ctx->state == XRAY_SCAN_DONE && ctx->completed_at > 0) {
+            time_t now = time(NULL);
+            if (now > 0 && (uint64_t)now > ctx->completed_at) {
+                status_out->scan_age_secs = (uint64_t)now - ctx->completed_at;
+            }
+        }
     }
 
-    int32_t nid = scan_find_node_locked(&g_scan, clean);
+    int32_t nid = scan_find_node_locked(ctx, clean);
     if (nid < 0) {
-        pthread_mutex_unlock(&g_scan_mu);
+        pthread_mutex_unlock(&ctx->mu);
         return 0;
     }
 
-    const ScanNode *dir_nd = &g_scan.nodes[nid];
+    const ScanNode *dir_nd = &ctx->nodes[nid];
     if (status_out) {
         status_out->dir_bytes = dir_nd->size_bytes;
         status_out->dir_items = dir_nd->item_count;
@@ -3809,44 +4170,113 @@ int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
                                      ((dir_nd->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
     }
 
-    /* If user opened an unlisted subfolder mid-scan, tell worker to list it next. */
-    if ((dir_nd->flags & XRAY_NODE_LISTED) == 0 && g_scan.state == XRAY_SCAN_RUNNING) {
-        g_scan.priority_id = nid;
+    /* If user opened an unlisted subfolder mid-scan, tell workers to list it next. */
+    if ((dir_nd->flags & XRAY_NODE_LISTED) == 0 && ctx->state == XRAY_SCAN_RUNNING) {
+        ctx->priority_id = nid;
+        pthread_cond_broadcast(&ctx->work_cv);
     }
 
-    size_t cnt = 0;
-    for (int32_t c = dir_nd->first_child; c >= 0; c = g_scan.nodes[c].next_sibling) {
-        if ((g_scan.nodes[c].flags & XRAY_NODE_DELETED) == 0) cnt++;
-    }
-    if (cnt == 0) {
-        pthread_mutex_unlock(&g_scan_mu);
-        return 0;
+    size_t dir_cnt = 0;
+    for (int32_t c = dir_nd->first_child; c >= 0; c = ctx->nodes[c].next_sibling) {
+        if ((ctx->nodes[c].flags & XRAY_NODE_DELETED) == 0) dir_cnt++;
     }
 
-    ChildSnap *snaps = (ChildSnap *)malloc(cnt * sizeof(ChildSnap));
+    size_t snap_cap = dir_cnt + 64;
+    ChildSnap *snaps = (ChildSnap *)malloc(snap_cap * sizeof(ChildSnap));
     if (!snaps) {
-        pthread_mutex_unlock(&g_scan_mu);
+        pthread_mutex_unlock(&ctx->mu);
         return -1;
     }
-    size_t idx = 0;
-    for (int32_t c = dir_nd->first_child; c >= 0; c = g_scan.nodes[c].next_sibling) {
-        const ScanNode *cn = &g_scan.nodes[c];
+    size_t snap_len = 0;
+    for (int32_t c = dir_nd->first_child; c >= 0; c = ctx->nodes[c].next_sibling) {
+        const ScanNode *cn = &ctx->nodes[c];
         if ((cn->flags & XRAY_NODE_DELETED) != 0) continue;
-        ChildSnap *s = &snaps[idx++];
-        s->name = g_scan.names + cn->name_off;
-        s->name_len = cn->name_len;
+        size_t nlen = cn->name_len;
+        if (nlen == 0 || nlen >= sizeof(snaps[0].name)) continue;
+        ChildSnap *s = &snaps[snap_len++];
+        memcpy(s->name, ctx->names + cn->name_off, nlen);
+        s->name[nlen] = '\0';
+        s->name_len = nlen;
         s->size_bytes = cn->size_bytes;
         s->item_count = cn->item_count;
         s->unreadable_count = cn->unreadable_count + ((cn->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
         s->flags = cn->flags;
         s->mtime_secs = cn->mtime_secs;
+        s->live_verified = false;
     }
-    qsort(snaps, idx, sizeof(ChildSnap), cmp_child_snap);
+    pthread_mutex_unlock(&ctx->mu);
+
+    /* Read direct files of `clean` live (takes <1 ms) and filter out stale cached dirs. */
+    size_t cached_dirs = snap_len;
+    DIR *d = opendir(clean);
+    if (d) {
+        int dfd = dirfd(d);
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            const char *nm = ent->d_name;
+            if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+            size_t nlen = strlen(nm);
+            if (nlen == 0 || nlen >= sizeof(snaps[0].name)) continue;
+
+            struct stat st;
+            if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+
+            if (S_ISDIR(st.st_mode)) {
+                for (size_t i = 0; i < cached_dirs; i++) {
+                    if (snaps[i].name_len == nlen && memcmp(snaps[i].name, nm, nlen) == 0) {
+                        snaps[i].live_verified = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if (snap_len == snap_cap) {
+                size_t ncap = snap_cap * 2;
+                ChildSnap *ns = (ChildSnap *)realloc(snaps, ncap * sizeof(ChildSnap));
+                if (!ns) break;
+                snaps = ns;
+                snap_cap = ncap;
+            }
+            uint16_t flags = 0;
+            if (S_ISLNK(st.st_mode)) flags |= XRAY_NODE_SYMLINK;
+            if (nm[0] == '.') flags |= XRAY_NODE_HIDDEN;
+#if defined(__APPLE__) && defined(UF_HIDDEN)
+            if ((st.st_flags & UF_HIDDEN) != 0) flags |= XRAY_NODE_HIDDEN;
+#endif
+            ChildSnap *s = &snaps[snap_len++];
+            memcpy(s->name, nm, nlen + 1);
+            s->name_len = nlen;
+            s->size_bytes = file_disk_bytes(&st);
+            s->item_count = 0;
+            s->unreadable_count = 0;
+            s->flags = flags;
+            s->mtime_secs = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0ULL;
+            s->live_verified = true;
+        }
+        closedir(d);
+
+        /* Drop cached subdirectories that no longer exist on disk. */
+        size_t kept = 0;
+        for (size_t i = 0; i < snap_len; i++) {
+            if (i < cached_dirs && !snaps[i].live_verified) continue;
+            if (kept != i) snaps[kept] = snaps[i];
+            kept++;
+        }
+        snap_len = kept;
+    }
+
+    if (snap_len == 0) {
+        free(snaps);
+        return 0;
+    }
+
+    qsort(snaps, snap_len, sizeof(ChildSnap), cmp_child_snap);
 
     size_t clean_len = strlen(clean);
     bool clean_is_slash = (clean_len == 1 && clean[0] == '/');
 
-    for (size_t i = 0; i < idx; i++) {
+    for (size_t i = 0; i < snap_len; i++) {
         const ChildSnap *s = &snaps[i];
         int is_dir = (s->flags & XRAY_NODE_DIR) ? 1 : 0;
         int is_hidden = (s->flags & XRAY_NODE_HIDDEN) ? 1 : 0;
@@ -3871,47 +4301,73 @@ int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,
     }
 
     free(snaps);
-    pthread_mutex_unlock(&g_scan_mu);
     return out_finish(&o);
 }
 
-/* Remove a deleted path from the active in-memory scan tree and subtract its size from ancestors. */
-static void scan_remove_path_locked(const char *path) {
-    int32_t nid = scan_find_node_locked(&g_scan, path);
-    if (nid <= 0) return; /* never remove root node 0 */
+/* Remove a deleted directory or subtract a deleted file from a cached scan tree. */
+static void scan_apply_delete_to_slot(ScanCtx *ctx, const char *path, bool was_dir, uint64_t file_bytes) {
+    bool modified = false;
+    bool save_after = false;
 
-    ScanNode *nd = &g_scan.nodes[nid];
-    if ((nd->flags & XRAY_NODE_DELETED) != 0) return;
-    nd->flags |= XRAY_NODE_DELETED;
-
-    int32_t parent = nd->parent;
-    if (parent >= 0) {
-        int32_t *link = &g_scan.nodes[parent].first_child;
-        while (*link >= 0) {
-            if (*link == nid) {
-                *link = nd->next_sibling;
-                break;
+    pthread_mutex_lock(&ctx->mu);
+    if (was_dir) {
+        int32_t nid = scan_find_node_locked(ctx, path);
+        if (nid > 0 && (ctx->nodes[nid].flags & XRAY_NODE_DELETED) == 0) {
+            ScanNode *nd = &ctx->nodes[nid];
+            nd->flags |= XRAY_NODE_DELETED;
+            int32_t parent = nd->parent;
+            if (parent >= 0) {
+                int32_t *link = &ctx->nodes[parent].first_child;
+                while (*link >= 0) {
+                    if (*link == nid) {
+                        *link = nd->next_sibling;
+                        break;
+                    }
+                    link = &ctx->nodes[*link].next_sibling;
+                }
             }
-            link = &g_scan.nodes[*link].next_sibling;
+            uint64_t sub_bytes = nd->size_bytes;
+            uint32_t sub_items = nd->item_count + 1u;
+            uint32_t sub_unrd = nd->unreadable_count + ((nd->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
+            ctx->scanned_bytes = (ctx->scanned_bytes > sub_bytes) ? (ctx->scanned_bytes - sub_bytes) : 0;
+            ctx->scanned_items = (ctx->scanned_items > sub_items) ? (ctx->scanned_items - sub_items) : 0;
+            ctx->unreadable_dirs = (ctx->unreadable_dirs > sub_unrd) ? (ctx->unreadable_dirs - sub_unrd) : 0;
+            int32_t p = parent;
+            while (p >= 0) {
+                ScanNode *pn = &ctx->nodes[p];
+                pn->size_bytes = (pn->size_bytes > sub_bytes) ? (pn->size_bytes - sub_bytes) : 0;
+                pn->item_count = (pn->item_count > sub_items) ? (pn->item_count - sub_items) : 0;
+                pn->unreadable_count = (pn->unreadable_count > sub_unrd) ? (pn->unreadable_count - sub_unrd) : 0;
+                p = pn->parent;
+            }
+            modified = true;
+        }
+    } else {
+        char parent_path[PATH_MAX];
+        snprintf(parent_path, sizeof(parent_path), "%s", path);
+        char *slash = strrchr(parent_path, '/');
+        if (slash) {
+            if (slash == parent_path) parent_path[1] = '\0';
+            else *slash = '\0';
+            int32_t pid = scan_find_node_locked(ctx, parent_path);
+            if (pid >= 0) {
+                ctx->scanned_bytes = (ctx->scanned_bytes > file_bytes) ? (ctx->scanned_bytes - file_bytes) : 0;
+                if (ctx->scanned_items > 0) ctx->scanned_items--;
+                int32_t p = pid;
+                while (p >= 0) {
+                    ScanNode *pn = &ctx->nodes[p];
+                    pn->size_bytes = (pn->size_bytes > file_bytes) ? (pn->size_bytes - file_bytes) : 0;
+                    if (pn->item_count > 0) pn->item_count--;
+                    p = pn->parent;
+                }
+                modified = true;
+            }
         }
     }
+    save_after = modified && (ctx->state == XRAY_SCAN_DONE);
+    pthread_mutex_unlock(&ctx->mu);
 
-    uint64_t sub_bytes = nd->size_bytes;
-    uint32_t sub_items = nd->item_count + 1u;
-    uint32_t sub_unrd = nd->unreadable_count + ((nd->flags & XRAY_NODE_UNREADABLE) ? 1u : 0u);
-
-    g_scan.scanned_bytes = (g_scan.scanned_bytes > sub_bytes) ? (g_scan.scanned_bytes - sub_bytes) : 0;
-    g_scan.scanned_items = (g_scan.scanned_items > sub_items) ? (g_scan.scanned_items - sub_items) : 0;
-    g_scan.unreadable_dirs = (g_scan.unreadable_dirs > sub_unrd) ? (g_scan.unreadable_dirs - sub_unrd) : 0;
-
-    int32_t p = parent;
-    while (p >= 0) {
-        ScanNode *pn = &g_scan.nodes[p];
-        pn->size_bytes = (pn->size_bytes > sub_bytes) ? (pn->size_bytes - sub_bytes) : 0;
-        pn->item_count = (pn->item_count > sub_items) ? (pn->item_count - sub_items) : 0;
-        pn->unreadable_count = (pn->unreadable_count > sub_unrd) ? (pn->unreadable_count - sub_unrd) : 0;
-        p = pn->parent;
-    }
+    if (save_after) slot_save_cache(ctx);
 }
 
 static bool path_is_within(const char *path, const char *dir) {
@@ -4364,11 +4820,25 @@ int32_t xray_sys_fs_delete(const uint8_t *path, size_t path_len,
 
     if (is_protected_fs_path(clean, clean_mount)) return XRAY_FS_PROTECTED;
 
+    struct stat pre_st;
+    bool has_pre = (lstat(clean, &pre_st) == 0);
+    bool was_dir = has_pre && S_ISDIR(pre_st.st_mode);
+    uint64_t file_bytes = (has_pre && !was_dir) ? file_disk_bytes(&pre_st) : 0ULL;
+
     int32_t rc = permanent ? remove_permanent(clean) : move_to_trash(clean, clean_mount);
     if (rc == 0) {
-        pthread_mutex_lock(&g_scan_mu);
-        scan_remove_path_locked(clean);
-        pthread_mutex_unlock(&g_scan_mu);
+        ScanCtx *matched[XRAY_SCAN_CACHE_SLOTS];
+        int mn = 0;
+        pthread_mutex_lock(&g_cache_mu);
+        for (int i = 0; i < XRAY_SCAN_CACHE_SLOTS; i++) {
+            if (g_slots[i] && path_is_within(clean, g_slots[i]->root_path)) {
+                matched[mn++] = g_slots[i];
+            }
+        }
+        pthread_mutex_unlock(&g_cache_mu);
+        for (int i = 0; i < mn; i++) {
+            scan_apply_delete_to_slot(matched[i], clean, was_dir, file_bytes);
+        }
     }
     return rc;
 }
@@ -4423,8 +4893,8 @@ int32_t xray_sys_fs_reveal(const uint8_t *path, size_t path_len) {
 }
 
 #else
-uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len) {
-    (void)root_path; (void)root_len; return 0;
+uint64_t xray_sys_scan_start(const uint8_t *root_path, size_t root_len, uint32_t force_rescan) {
+    (void)root_path; (void)root_len; (void)force_rescan; return 0;
 }
 void xray_sys_scan_cancel(void) {}
 int64_t xray_sys_scan_list(const uint8_t *dir_path, size_t dir_len,

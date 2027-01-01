@@ -44,6 +44,7 @@ pub struct DiskCleanupState {
     pub dir_bytes: u64 = 0
     pub dir_items: u64 = 0
     pub dir_unreadable: u64 = 0
+    pub scan_age_secs: u64 = 0
     pub raw_entries: Vec<xray.sys.RawFsEntry> = []
     pub rows: Vec<xray.model.FsRow> = []
     pub total_count: u64 = 0
@@ -265,14 +266,13 @@ priv fn refresh_disk_listing(mut s: AppState) needs { xray.sys.SystemProbe } {
     s.disk_cleanup.dir_bytes = page.status.dir_bytes
     s.disk_cleanup.dir_items = page.status.dir_items
     s.disk_cleanup.dir_unreadable = page.status.dir_unreadable
+    s.disk_cleanup.scan_age_secs = page.status.scan_age_secs
     s.disk_cleanup.raw_entries = move page.entries
     rebuild_disk_rows(mut s)
 }
 
-priv fn close_disk_cleanup(mut s: AppState) needs { xray.sys.SystemProbe } {
-    if s.disk_cleanup.active {
-        xray.sys.SystemProbe.scan_cancel()
-    }
+priv fn close_disk_cleanup(mut s: AppState) {
+    // Keep any running or completed scan cached in the background so returning is instant.
     let back_tab = s.disk_cleanup.return_tab
     s.disk_cleanup = DiskCleanupState {
         return_tab: back_tab
@@ -296,7 +296,7 @@ priv fn open_disk_cleanup(mut s: AppState, mount: str) needs { xray.sys.SystemPr
             break
         }
     }
-    let sid = xray.sys.SystemProbe.scan_start(mount)
+    let sid = xray.sys.SystemProbe.scan_start(mount, false)
     s.pending_delete = .None
     s.pending_kill = .None
     s.disk_cleanup = DiskCleanupState {
@@ -395,7 +395,7 @@ priv fn execute_pending_delete(mut s: AppState, move pd: PendingDelete, permanen
             })
         }
         .Partial => {
-            let sid = xray.sys.SystemProbe.scan_start(s.disk_cleanup.disk_mount)
+            let sid = xray.sys.SystemProbe.scan_start(s.disk_cleanup.disk_mount, true)
             s.disk_cleanup.scan_id = sid
             s.disk_cleanup.scan_state = if sid > 0 { xray.sys.SCAN_RUNNING } else { xray.sys.SCAN_ERROR }
             s.disk_cleanup.selected_path = .None
@@ -614,7 +614,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs
         .DiskRescan => {
             if s.disk_cleanup.active {
                 let keep_path = s.disk_cleanup.current_path.clone()
-                let sid = xray.sys.SystemProbe.scan_start(s.disk_cleanup.disk_mount)
+                let sid = xray.sys.SystemProbe.scan_start(s.disk_cleanup.disk_mount, true)
                 s.disk_cleanup.scan_id = sid
                 s.disk_cleanup.scan_state = if sid > 0 { xray.sys.SCAN_RUNNING } else { xray.sys.SCAN_ERROR }
                 s.disk_cleanup.current_path = move keep_path

@@ -141,10 +141,19 @@ priv fn draw_disk_volume_header(s: AppState, mut v: ui.View<Msg>) {
             }
             let status = "Scanning… ${xray.model.format_bytes(dc.scanned_bytes)} across ${xray.model.format_count(dc.scanned_items)} items${skip_note}"
             v.text("scan_live", status, scan_st)
-        } else if dc.unreadable_dirs > 0 {
-            let noun = if dc.unreadable_dirs == 1 { "folder" } else { "folders" }
-            let note = "Scanned ${xray.model.format_bytes(dc.scanned_bytes)} across ${xray.model.format_count(dc.scanned_items)} items · ${dc.unreadable_dirs} protected ${noun} skipped (needs root)"
-            v.text("scan_note", note, dim_st)
+        } else if dc.scan_state == xray.sys.SCAN_DONE && (dc.unreadable_dirs > 0 || dc.scan_age_secs >= 60) {
+            let prefix = if dc.scan_age_secs >= 60 {
+                "Cached ${xray.model.format_span(dc.scan_age_secs)} ago · ${xray.model.format_bytes(dc.scanned_bytes)} across ${xray.model.format_count(dc.scanned_items)} items"
+            } else {
+                "Scanned ${xray.model.format_bytes(dc.scanned_bytes)} across ${xray.model.format_count(dc.scanned_items)} items"
+            }
+            let skip = if dc.unreadable_dirs > 0 {
+                let noun = if dc.unreadable_dirs == 1 { "folder" } else { "folders" }
+                " · ${dc.unreadable_dirs} protected ${noun} skipped (needs root)"
+            } else {
+                ""
+            }
+            v.text("scan_note", "${prefix}${skip}", dim_st)
         }
     }
 }
